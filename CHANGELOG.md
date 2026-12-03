@@ -25,6 +25,10 @@
   `llm-records` 再做一次已知凭据/通用凭据模式脱敏（`task_credentials` 密文保持原样）；跳板管理器首次创建时
   将所有无对应会话的 `active` 立足点标记为 `lost`，避免进程重启后旧观测继续授权；`target_health` 将
   `credential_obtained` 计入目标级推进；`llm_usage.error_code` 记录 `http_429`/`provider_overloaded`/`timeout` 等稳定错误分类。
+- **L2 工具层验收与实例指纹（`agent/lab_l2_test.go`、`internal/pivot/pivot.go`、`agent/tools_db.go`）**：L2 测试改为走
+  `pivot_open → net_probe → db_inspect → ssh_exec` 真实工具链，并在重建 app/重传桥接令牌后断言旧立足点 `superseded`；
+  `EntryFingerprint` 纳入桥接 URL/令牌与 SSH host/port/user；`db_inspect` 的 MySQL 驱动改用 `Config.DialFunc`，修复自定义
+  `artex_ctx` 网络名在真实桥接下回退直连导致的 10 秒超时，并移除 MySQL 8 不接受的 `charset` 启动参数。
 - **L2 四容器集成靶场与 HTTP 半双工修复（`docker-compose.lab.yml`、`internal/pivot/halfconn.go`）**：新增
   Nginx+PHP-FPM（`pm.max_children=5`、请求/响应缓冲开启）、限流 SSHD、MySQL 与独立业务容器的真实 Docker 靶场，
   `go test -tags l2lab ./agent -run TestL2DockerLab` 验证自动模式协商、`net_probe`、MySQL 与 SSH 穿透；修复真实

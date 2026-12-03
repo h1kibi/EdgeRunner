@@ -8,7 +8,6 @@ import (
 	"net"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -29,24 +28,6 @@ const (
 	dbMaxFieldBytes  = 2 << 10
 	dbStatementLimit = 15 * time.Second
 )
-
-// mysqlDialers maps a target address to the dialer for the in-flight call. The
-// driver registers one context-based DialContext at package init; this registry
-// only supplies the pivot/direct choice per address, so a new name is never
-// registered per connection.
-var mysqlDialers sync.Map
-
-func init() {
-	mysql.RegisterDialContext("artex_ctx", func(ctx context.Context, addr string) (net.Conn, error) {
-		if v, ok := mysqlDialers.Load(addr); ok {
-			if fn, ok := v.(func(context.Context, string) (net.Conn, error)); ok {
-				return fn(ctx, addr)
-			}
-		}
-		d := net.Dialer{Timeout: 10 * time.Second}
-		return d.DialContext(ctx, "tcp", addr)
-	})
-}
 
 func (t *ToolSet) dbInspect() actool.CoreTool {
 	return writeTool("db_inspect",
@@ -179,10 +160,9 @@ func dbInspectRef(kind, host string, port int, database string) string {
 
 func (t *ToolSet) dbInspectMySQL(ctx context.Context, dial func(context.Context, string, string) (net.Conn, error), host string, port int, database, username, password, mode, query string, limit int, ref string) (map[string]any, error) {
 	addr := net.JoinHostPort(host, strconv.Itoa(port))
-	mysqlDialers.Store(addr, dial)
-	defer mysqlDialers.Delete(addr)
 	cfg := mysql.NewConfig()
-	cfg.Net = "artex_ctx"
+	cfg.Net = "tcp"
+	cfg.DialFunc = dial
 	cfg.Addr = addr
 	cfg.User = username
 	cfg.Passwd = password
@@ -191,7 +171,6 @@ func (t *ToolSet) dbInspectMySQL(ctx context.Context, dial func(context.Context,
 	cfg.ReadTimeout = dbStatementLimit
 	cfg.WriteTimeout = dbStatementLimit
 	cfg.AllowNativePasswords = true
-	cfg.Params = map[string]string{"charset": "utf8mb4"}
 	connector, err := mysql.NewConnector(cfg)
 	if err != nil {
 		return nil, err

@@ -240,7 +240,10 @@ func dbTaskFoothold(taskID, assetID int64, sess *pivot.Session, privilege, note 
 	case pivot.ModePortForward:
 		kind = "rce_shell"
 	}
-	fingerprint := strings.TrimSpace(sess.Mode + "|" + sess.TransportMode + "|" + note)
+	fingerprint := strings.TrimSpace(sess.EntryFingerprint)
+	if fingerprint == "" {
+		fingerprint = strings.TrimSpace(sess.Mode + "|" + sess.TransportMode + "|" + note)
+	}
 	return db.TaskFoothold{
 		TaskID: taskID, AssetID: assetID, Kind: kind, Privilege: privilege,
 		PivotName: sess.Name, State: "active", HealthNote: note,

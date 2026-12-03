@@ -4,12 +4,15 @@ package pivot
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -129,6 +132,10 @@ type Session struct {
 	TransportMode     string
 	SupportsStreaming *bool
 	HealthDetail      string
+	// EntryFingerprint hashes the entry identity material (bridge URL/token for
+	// HTTP, host/port/user for SSH) so a re-uploaded or rebuilt entry with a new
+	// token creates a new instance instead of reusing a stale foothold.
+	EntryFingerprint string
 
 	port  int
 	token string
@@ -273,6 +280,15 @@ func (m *Manager) Open(ctx context.Context, spec Spec) (*Session, error) {
 }
 
 // OpenWithAuth 使用显式认证信息建立会话。
+func entryFingerprint(spec Spec) string {
+	material := strings.Join([]string{
+		spec.Mode, spec.ViaPivot, spec.Host, strconv.Itoa(spec.Port), spec.User,
+		spec.BridgeURL, spec.BridgeToken, spec.BridgeLang, spec.TargetHint,
+	}, "\x00")
+	sum := sha256.Sum256([]byte(material))
+	return hex.EncodeToString(sum[:])
+}
+
 func (m *Manager) OpenWithAuth(ctx context.Context, spec Spec, auth Auth) (*Session, error) {
 	if spec.Name == "" {
 		return nil, errors.New("跳板名称不能为空")
@@ -368,6 +384,7 @@ func (m *Manager) OpenWithAuth(ctx context.Context, spec Spec, auth Auth) (*Sess
 		TransportMode:     caps.TransportMode,
 		SupportsStreaming: caps.SupportsStreaming,
 		HealthDetail:      caps.HealthDetail,
+		EntryFingerprint:  entryFingerprint(spec),
 
 		port:  addr.Port,
 		token: token,
