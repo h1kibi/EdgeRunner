@@ -107,6 +107,46 @@ VALUES ($1,$2,$3,$4)`, expID, intentA2, milestone, RelYields); err != nil {
 	}
 }
 
+func TestTargetHealthSeparatesFootholdInstances(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	task, _ := newFootholdCredentialTestTask(t, d, "targethealth-instance")
+	defer d.DeleteTask(task.ID)
+	expID, err := d.CreateExploration("target health instance", "aggregate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := d.Exploration(expID)
+	var ids []int64
+	for _, zone := range []string{"task:1:via:fh:1", "task:1:via:fh:2"} {
+		var assetID int64
+		if err := d.QueryRow(`INSERT INTO assets(type, task_ids, ip, network_zone)
+VALUES ('ip', ARRAY[$1]::bigint[], '10.9.9.9', $2) RETURNING id`, task.ID, zone).Scan(&assetID); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, assetID)
+	}
+	for _, assetID := range ids {
+		intentID, err := s.AddIntent(map[string]any{"summary": "instance"}, 0, []int64{assetID}, "agent")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SetNodeState(intentID, "done"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	health, err := s.TargetHealthAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(health) != 2 || health[0].TargetKey != health[1].TargetKey || health[0].InstanceKey == health[1].InstanceKey {
+		t.Fatalf("instances not separated: %+v", health)
+	}
+}
+
 func TestTargetHealthCredentialCountsAsTargetProgress(t *testing.T) {
 	d, err := Open(testDSN(t))
 	if err != nil {

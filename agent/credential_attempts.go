@@ -42,6 +42,23 @@ func (t *ToolSet) recordCredentialOutcome(credID int64, host string, port int, p
 // classifySSHFailure separates definite authentication rejections from transport
 // failures without echoing server banners or credential material.
 func classifySSHFailure(err error) (status, detail string) {
+	return classifySSHFailureWithMethods(err, nil, false, false)
+}
+
+// classifySSHFailureWithMethods uses the server methods captured by
+// ClientAuthCallback to distinguish "this credential was rejected" from "this
+// server offers no authentication method the caller can use".
+func classifySSHFailureWithMethods(err error, allowed []string, passwordAttempt, keyAttempt bool) (status, detail string) {
+	if len(allowed) > 0 {
+		canPassword := containsAuthMethod(allowed, "password") || containsAuthMethod(allowed, "keyboard-interactive")
+		canKey := containsAuthMethod(allowed, "publickey")
+		if passwordAttempt && !keyAttempt && !canPassword {
+			return db.AttemptMethodUnsupported, "SSH 服务端不接受口令/键盘交互认证"
+		}
+		if keyAttempt && !passwordAttempt && !canKey {
+			return db.AttemptMethodUnsupported, "SSH 服务端不接受公钥认证"
+		}
+	}
 	lower := strings.ToLower(err.Error())
 	switch {
 	// x/crypto/ssh emits "no supported methods remain" for ANY failed auth
@@ -109,7 +126,7 @@ func (t *ToolSet) targetHealthOverview(limit int) []map[string]any {
 	}
 	out := make([]map[string]any, 0, limit)
 	for _, target := range targets {
-		out = append(out, map[string]any{
+		item := map[string]any{
 			"target":                     target.TargetKey,
 			"worker_seconds":             target.WorkerSeconds,
 			"worker_share":               target.WorkerShare,
@@ -119,10 +136,23 @@ func (t *ToolSet) targetHealthOverview(limit int) []map[string]any {
 			"human_involved":             target.HumanInvolved,
 			"state":                      target.State,
 			"reason":                     target.Reason,
-		})
+		}
+		if target.InstanceKey != "" {
+			item["instance"] = target.InstanceKey
+		}
+		out = append(out, item)
 		if len(out) >= limit {
 			break
 		}
 	}
 	return out
+}
+
+func containsAuthMethod(values []string, want string) bool {
+	for _, value := range values {
+		if strings.EqualFold(value, want) {
+			return true
+		}
+	}
+	return false
 }

@@ -43,6 +43,15 @@ func TestClassifySSHFailure(t *testing.T) {
 			t.Fatalf("classifySSHFailure(%q)=%q/%q want %q", tc.message, status, detail, tc.status)
 		}
 	}
+	if status, _ := classifySSHFailureWithMethods(errors.New("unable to authenticate"), []string{"publickey"}, true, false); status != db.AttemptMethodUnsupported {
+		t.Fatalf("password on publickey-only server = %q", status)
+	}
+	if status, _ := classifySSHFailureWithMethods(errors.New("unable to authenticate"), []string{"password"}, true, false); status != db.AttemptFail {
+		t.Fatalf("wrong password on password server = %q", status)
+	}
+	if status, _ := classifySSHFailureWithMethods(errors.New("unable to authenticate"), []string{"publickey"}, false, true); status != db.AttemptFail {
+		t.Fatalf("key attempt = %q", status)
+	}
 }
 
 func TestRecordCredentialOutcomeKeepsTransportOutOfBreaker(t *testing.T) {

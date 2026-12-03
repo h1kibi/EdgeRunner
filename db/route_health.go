@@ -340,6 +340,7 @@ func (s *ExplorationStore) NodesOutsideRoute(routeID int64, nodeIDs []int64) (bo
 // any anchor fall into "unowned" so their effort is not silently dropped.
 type TargetHealth struct {
 	TargetKey               string  `json:"target_key"`
+	InstanceKey             string  `json:"instance_key,omitempty"`
 	WorkerSeconds           int64   `json:"worker_seconds"`
 	WorkerShare             float64 `json:"worker_share"`
 	FinishedIntents         int     `json:"finished_intents"`
@@ -358,12 +359,13 @@ const (
 )
 
 type targetIntent struct {
-	id        int64
-	routeID   int64
-	origin    string
-	state     string
-	workerMS  int64
-	targetKey string
+	id          int64
+	routeID     int64
+	origin      string
+	state       string
+	workerMS    int64
+	targetKey   string
+	instanceKey string
 }
 
 // TargetHealthAll aggregates per-target worker time, finished runs and the tail
@@ -381,10 +383,12 @@ SELECT n.id,
        COALESCE(n.origin,''),
        n.state,
        GREATEST(COALESCE(n.worker_ms,0),0),
-       COALESCE(rep.host,'')
+       COALESCE(rep.host,''),
+       COALESCE(rep.instance,'')
   FROM exploration_nodes n
   LEFT JOIN LATERAL (
-       SELECT COALESCE(NULLIF(a.ip,''), NULLIF(a.root_domain,''), NULLIF(a.domain,''), 'asset:'||a.id) AS host
+       SELECT COALESCE(NULLIF(a.ip,''), NULLIF(a.root_domain,''), NULLIF(a.domain,''), 'asset:'||a.id) AS host,
+              CASE WHEN a.network_zone LIKE 'task:%:via:fh:%' THEN a.network_zone ELSE '' END AS instance
          FROM exploration_anchors ea
          JOIN assets a ON a.id = ea.asset_id
         WHERE ea.node_id = n.id
@@ -400,7 +404,7 @@ SELECT n.id,
 	intents := make([]targetIntent, 0, 64)
 	for rows.Next() {
 		var it targetIntent
-		if err := rows.Scan(&it.id, &it.routeID, &it.origin, &it.state, &it.workerMS, &it.targetKey); err != nil {
+		if err := rows.Scan(&it.id, &it.routeID, &it.origin, &it.state, &it.workerMS, &it.targetKey, &it.instanceKey); err != nil {
 			return nil, err
 		}
 		if strings.TrimSpace(it.targetKey) == "" {
@@ -478,10 +482,11 @@ SELECT DISTINCT w.intent_id FROM watchdog_requests w
 	groups := map[string]*group{}
 	var totalWorkerMS int64
 	for _, it := range intents {
-		g := groups[it.targetKey]
+		groupKey := it.targetKey + "\x00" + it.instanceKey
+		g := groups[groupKey]
 		if g == nil {
-			g = &group{health: TargetHealth{TargetKey: it.targetKey}, routes: map[int64]bool{}}
-			groups[it.targetKey] = g
+			g = &group{health: TargetHealth{TargetKey: it.targetKey, InstanceKey: it.instanceKey}, routes: map[int64]bool{}}
+			groups[groupKey] = g
 		}
 		g.workerMS += it.workerMS
 		totalWorkerMS += it.workerMS
@@ -502,7 +507,7 @@ SELECT DISTINCT w.intent_id FROM watchdog_requests w
 	for _, g := range groups {
 		g.health.Routes = len(g.routes)
 		for _, it := range intents {
-			if it.targetKey != g.health.TargetKey {
+			if it.targetKey != g.health.TargetKey || it.instanceKey != g.health.InstanceKey {
 				continue
 			}
 			switch it.state {
@@ -586,9 +591,25 @@ func (s *ExplorationStore) TargetHealthForHosts(hosts []string) (map[string]Targ
 	}
 	out := make(map[string]TargetHealth, len(wanted))
 	for _, health := range all {
-		if wanted[health.TargetKey] {
+		if !wanted[health.TargetKey] {
+			continue
+		}
+		if existing, ok := out[health.TargetKey]; !ok || targetStateSeverity(health.State) > targetStateSeverity(existing.State) {
 			out[health.TargetKey] = health
 		}
 	}
 	return out, nil
+}
+
+func targetStateSeverity(state string) int {
+	switch state {
+	case TargetStateClosed:
+		return 3
+	case TargetStateParked:
+		return 2
+	case TargetStateSoft:
+		return 1
+	default:
+		return 0
+	}
 }

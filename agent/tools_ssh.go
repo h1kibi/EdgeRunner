@@ -119,9 +119,9 @@ func (t *ToolSet) sshExec() actool.CoreTool {
 				}
 				auth = append(auth, ssh.PublicKeys(signer))
 			}
-			client, _, err := t.sshClient(ctx, pivotName, host, port, username, timeout, auth)
+			client, _, allowedMethods, err := t.sshClient(ctx, pivotName, host, port, username, timeout, auth)
 			if err != nil {
-				status, detail := classifySSHFailure(err)
+				status, detail := classifySSHFailureWithMethods(err, allowedMethods, password != "", len(privateKey) > 0)
 				t.recordCredentialOutcome(a.CredentialID, host, port, "ssh", status, detail)
 				return actool.Errorf("SSH 连接失败：" + err.Error()), nil
 			}
@@ -159,25 +159,30 @@ func (t *ToolSet) sshExec() actool.CoreTool {
 		})
 }
 
-func (t *ToolSet) sshClient(ctx context.Context, pivotName, host string, port int, username string, timeout time.Duration, auth []ssh.AuthMethod) (*ssh.Client, string, error) {
+func (t *ToolSet) sshClient(ctx context.Context, pivotName, host string, port int, username string, timeout time.Duration, auth []ssh.AuthMethod) (*ssh.Client, string, []string, error) {
 	addr := fmt.Sprintf("%s:%d", host, port)
 	dialCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	conn, err := t.dialTarget(dialCtx, pivotName, "tcp", addr)
 	if err != nil {
-		return nil, "", fmt.Errorf("拨号 %s 失败：%w", addr, err)
+		return nil, "", nil, fmt.Errorf("拨号 %s 失败：%w", addr, err)
 	}
+	var allowedMethods []string
 	cfg := &ssh.ClientConfig{
 		User: username, Auth: auth,
 		HostKeyCallback: ssh.InsecureIgnoreHostKey(), // 内网一次性目标，无法预置已知主机
 		Timeout:         timeout,
+		AuthCallback: func(actx *ssh.ClientAuthContext) (ssh.AuthMethod, error) {
+			allowedMethods = append([]string(nil), actx.AllowedMethods...)
+			return nil, nil
+		},
 	}
 	sshConn, chans, reqs, err := ssh.NewClientConn(conn, addr, cfg)
 	if err != nil {
 		conn.Close()
-		return nil, "", err
+		return nil, "", allowedMethods, err
 	}
-	return ssh.NewClient(sshConn, chans, reqs), addr, nil
+	return ssh.NewClient(sshConn, chans, reqs), addr, allowedMethods, nil
 }
 
 func looksLikeAuthFailure(err error) bool {
