@@ -357,6 +357,7 @@ target AS (
          OR lower(regexp_replace(COALESCE(a.app_icp,''), '[[:space:]]+', '', 'g')) = ts.value
        ) AND (a.network_zone = 'global' OR a.network_zone = ts.network_zone OR $1 = ANY(a.task_ids)))
   )
+  WHERE (` + legacyAssetShareableSQL + ` OR $1 = ANY(a.task_ids))
 ),
 tested AS (
   SELECT DISTINCT ea.asset_id

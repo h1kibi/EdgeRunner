@@ -41,6 +41,21 @@ func (t *ToolSet) taskRoot() string {
 	return ""
 }
 
+// intentSubdir returns the intent directory relative to taskRoot when workers
+// register [intentDir, taskDir]. Planner runs register only the task root, so
+// this is empty and read_output keeps its single-root behaviour.
+func (t *ToolSet) intentSubdir(taskRoot string) string {
+	if len(t.artifactRoots) < 2 || taskRoot == "" {
+		return ""
+	}
+	rel, err := filepath.Rel(taskRoot, t.artifactRoots[0])
+	if err != nil || rel == "." || filepath.IsAbs(rel) ||
+		rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return ""
+	}
+	return filepath.ToSlash(rel)
+}
+
 // pythonExec runs a Python script without a shell. Code is written to
 // shared/exec and removed after the run; file mode resolves a path inside the
 // task directory or its shared/ subtree.
@@ -459,6 +474,15 @@ func (t *ToolSet) readOutput() actool.CoreTool {
 			if rel == "" {
 				return actool.Errorf("file 必填"), nil
 			}
+			cleaned := filepath.Clean(filepath.FromSlash(rel))
+			if filepath.IsAbs(cleaned) {
+				inside, err := filepath.Rel(root, cleaned)
+				if err != nil || inside == "." || inside == ".." ||
+					strings.HasPrefix(inside, ".."+string(filepath.Separator)) || filepath.IsAbs(inside) {
+					return actool.Errorf("file 必须是任务目录内的相对路径"), nil
+				}
+				rel = inside
+			}
 			offset := a.Offset
 			if offset <= 0 {
 				offset = 1
@@ -482,7 +506,15 @@ func (t *ToolSet) readOutput() actool.CoreTool {
 			if filepath.IsAbs(rel) || cleanSlash == ".." || strings.HasPrefix(cleanSlash, "../") {
 				return actool.Errorf("file 必须是任务目录内的相对路径"), nil
 			}
-			f, err := opened.Open(cleanSlash)
+			openRel := cleanSlash
+			if subdir := t.intentSubdir(root); subdir != "" && !strings.HasPrefix(cleanSlash, subdir+"/") {
+				openRel = subdir + "/" + cleanSlash
+			}
+			f, err := opened.Open(openRel)
+			if err != nil && openRel != cleanSlash && errors.Is(err, os.ErrNotExist) {
+				openRel = cleanSlash
+				f, err = opened.Open(openRel)
+			}
 			if err != nil {
 				return actool.Errorf("读取文件失败（路径越界、符号链接逃逸或文件不存在）：" + err.Error()), nil
 			}
@@ -493,13 +525,13 @@ func (t *ToolSet) readOutput() actool.CoreTool {
 				return actool.Errorf("读取文件失败：" + err.Error()), nil
 			}
 			body := strings.Join(window, "\n")
-			if isUntrustedArtifactPath(cleanSlash) {
-				body = WrapUntrustedOutput(cleanSlash, body)
+			if isUntrustedArtifactPath(openRel) {
+				body = WrapUntrustedOutput(openRel, body)
 			}
 			if len(window) == 0 {
-				return actool.Text(fmt.Sprintf("file: %s\noffset: %d\nlines: 0（文件在起始行之前结束，共 %d 行）", cleanSlash, offset, lastLine)), nil
+				return actool.Text(fmt.Sprintf("file: %s\noffset: %d\nlines: 0（文件在起始行之前结束，共 %d 行）", openRel, offset, lastLine)), nil
 			}
-			return actool.Text(fmt.Sprintf("file: %s\nlines: %d-%d\n\n%s", cleanSlash, offset, offset+len(window)-1, body)), nil
+			return actool.Text(fmt.Sprintf("file: %s\nlines: %d-%d\n\n%s", openRel, offset, offset+len(window)-1, body)), nil
 		})
 }
 

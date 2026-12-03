@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -25,7 +26,60 @@ var progressEvents = map[string]bool{
 	"privilege_change": true, "lateral_progress": true,
 	"objective_milestone": true, "finding_written": true,
 	"cleanup_completed": true, "duplicate_action": true,
+	"target_closed": true, "target_reopened": true,
 	"provider_failure": true,
+}
+
+// assetClosureHost picks the stable host identity of an asset: IP, then domain,
+// then root domain.
+func assetClosureHost(a *db.Asset) string {
+	if a == nil {
+		return ""
+	}
+	for _, value := range []string{a.IP, a.Domain, a.RootDomain} {
+		if host := strings.TrimSpace(value); host != "" {
+			return host
+		}
+	}
+	return ""
+}
+
+// assetClosureHosts lists every key a closure may have been recorded under for
+// this asset. A service asset carries both an IP and a domain; closing either
+// must block the same target on the next intent.
+func assetClosureHosts(a *db.Asset) []string {
+	if a == nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	out := make([]string, 0, 3)
+	for _, value := range []string{a.IP, a.Domain, a.RootDomain} {
+		host := normalizeClosureTargetHost(value)
+		if host == "" || seen[host] {
+			continue
+		}
+		seen[host] = true
+		out = append(out, host)
+	}
+	return out
+}
+
+// normalizeClosureTargetHost drops an optional port. net.SplitHostPort handles
+// bracketed IPv6 correctly; a bare IPv6 or domain is left as-is.
+func normalizeClosureTargetHost(raw string) string {
+	host := strings.TrimSpace(raw)
+	if host == "" {
+		return ""
+	}
+	if value, _, err := net.SplitHostPort(host); err == nil {
+		return strings.Trim(value, "[]")
+	}
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		if ip := net.ParseIP(strings.Trim(host, "[]")); ip != nil {
+			return ip.String()
+		}
+	}
+	return host
 }
 
 func IsHighValueProgress(event string) bool {
@@ -177,6 +231,25 @@ func (t *ToolSet) normalizeFactInput(ctx context.Context, it factItem, defaultIn
 	if progressEvent != "" && !progressEvents[progressEvent] {
 		return nil, 0, fmt.Errorf("未知 progress_event %q", progressEvent)
 	}
+	if progressEvent == "target_closed" || progressEvent == "target_reopened" {
+		host := strings.TrimSpace(it.TargetHost)
+		if host == "" {
+			if ids := pidList(it.AssetIDs); len(ids) > 0 && t.as != nil {
+				rows, err := t.as.GetByIDs(ids[:1])
+				if err != nil {
+					return nil, 0, fmt.Errorf("读取目标资产失败：%w", err)
+				}
+				if len(rows) > 0 {
+					host = assetClosureHost(rows[0])
+				}
+			}
+		}
+		host = normalizeClosureTargetHost(host)
+		if host == "" {
+			return nil, 0, fmt.Errorf("target_host 不能为空")
+		}
+		it.TargetHost = host
+	}
 	observedAt := strings.TrimSpace(it.ObservedAt)
 	if observedAt == "" {
 		observedAt = time.Now().UTC().Format(time.RFC3339)
@@ -244,6 +317,9 @@ func (t *ToolSet) normalizeFactInput(ctx context.Context, it factItem, defaultIn
 	}
 	if progressEvent != "" {
 		payload["progress_event"] = progressEvent
+	}
+	if it.TargetHost != "" {
+		payload["target_host"] = it.TargetHost
 	}
 	if it.NeedHuman {
 		// Recorded so the hand-off survives a restart and is visible to the planner
@@ -343,6 +419,13 @@ func anchorableFactType(ft string) bool {
 	}
 }
 
+// factReportsEnvironmentTermination reports whether a fact's text records the
+// platform or evaluation environment shutting down rather than a target result.
+func factReportsEnvironmentTermination(p db.FactPayload) bool {
+	text := strings.ToLower(p.Summary + "\n" + p.Detail)
+	return strings.Contains(text, "invalid_state") && strings.Contains(text, "already finished")
+}
+
 // validateProofAnchor verifies an evidence/parent node is confirmed knowledge and,
 // when inherited from a source task, passes the cross-task inheritance policy.
 func (t *ToolSet) validateProofAnchor(n *db.Node) error {
@@ -379,6 +462,9 @@ func (t *ToolSet) validateProofAnchor(n *db.Node) error {
 	}
 	if db.IsFactExpired(db.ParseFactPayload(n.Payload), time.Now()) {
 		return fmt.Errorf("节点 #%d 已超过 valid_until 有效期，不能作为已确认证据", n.ID)
+	}
+	if factReportsEnvironmentTermination(db.ParseFactPayload(n.Payload)) {
+		return fmt.Errorf("节点 #%d 的证据是环境终止或平台关停状态，不能证明目标达成", n.ID)
 	}
 	// A claim whose only provenance is tool activities must rest on a step that
 	// actually succeeded. Without this check a timed-out probe, a platform block or
@@ -849,6 +935,9 @@ func RevalidateProofEvidence(kind, state string, payload []byte) error {
 		}
 		if db.IsFactExpired(db.ParseFactPayload(payload), time.Now()) {
 			return fmt.Errorf("已超过 valid_until 有效期")
+		}
+		if factReportsEnvironmentTermination(db.ParseFactPayload(payload)) {
+			return fmt.Errorf("证据是环境终止或平台关停状态，不能作为已确认证据")
 		}
 		return nil
 	default:

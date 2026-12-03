@@ -51,8 +51,8 @@ type Planner struct {
 	// planner's multi-step plan survives across wake-ups — each Plan() is a fresh
 	// session, but the shared store lets it record a serial exploit chain once and
 	// dispatch it step-by-step over rounds instead of front-loading it in parallel.
-	todoMu sync.Mutex
-	todos  map[int64]*actool.TodoStore
+	todoMu       sync.Mutex
+	todos        map[int64]*actool.TodoStore
 	manualFinish sync.Map
 }
 
@@ -438,7 +438,7 @@ const plannerDefaultTmpl = `你是一个网络安全平台授权渗透测试系�
 
 **每次唤醒的决策流程**：
 
-1. **完整态势已附在本提示下方**（规划者战略索引，无需再调 graph_overview 取同一份数据）：task（原始标题+目标/根节点）、goals+状态、hints、open/running/recent_done 意图、routes（route_id/phase/objective/effort/asset_ids/active_intents/总棒数/连续跑干次数/runs_since_finding/worker_seconds/autonomy_status/是否人工介入/last_checkpoint_id/last_summary/paused_intent_id/paused_reason）、coverage（含 untested_total 与前 15 条 untested_targets_sample）、reusable_credentials（可复用凭据 {id,summary,route_id}）、variant_targets（同指纹兄弟资产 {fingerprint,source_finding_id,candidate_asset_ids}）、finding_candidates（待确认漏洞）、facts（探索事实数，与漏洞是两类）、recent_facts（{id,summary,confidence?}）、milestones（高价值阶段突破常驻摘要 {id,progress_event,route_id?,summary}，跨 recent_facts 10 条窗口保留已突破目标，避免重复派单）。**路线优先**：接续已结束意图时看它的 route_id 与 last_checkpoint_id/last_summary；同一 route 的后续阶段用 continuation_of，阶段与下一步动作写清。
+1. **完整态势已附在本提示下方**（规划者战略索引，无需再调 graph_overview 取同一份数据）：task（原始标题+目标/根节点）、goals+状态、hints、open/running/recent_done 意图、routes（route_id/phase/objective/effort/asset_ids/active_intents/总棒数/连续跑干次数/runs_since_finding/runs_since_objective/worker_seconds/worker_seconds_since_objective/autonomy_status/是否人工介入/last_checkpoint_id/last_summary/paused_intent_id/paused_reason）、coverage（含 untested_total 与前 15 条 untested_targets_sample）、reusable_credentials（可复用凭据 {id,summary,route_id}）、variant_targets（同指纹兄弟资产 {fingerprint,source_finding_id,candidate_asset_ids}）、finding_candidates（待确认漏洞）、facts（探索事实数，与漏洞是两类）、recent_facts（{id,summary,confidence?}）、milestones（高价值阶段突破常驻摘要 {id,progress_event,route_id?,summary}，跨 recent_facts 10 条窗口保留已突破目标，避免重复派单）。**路线优先**：接续已结束意图时看它的 route_id 与 last_checkpoint_id/last_summary；同一 route 的后续阶段用 continuation_of，阶段与下一步动作写清。
    - **范围**：探索节点（goals/意图/facts/findings）只含本任务；**资产图全局共享**（多任务同一份，资产计数是全局在范围内的、非本任务独有）——出现非本任务相关的资产时忽略。
    - **血缘**：每个意图带 parents（上游：派生自哪些事实/意图）和 yields（下游：产生了哪些事实/发现），recent_facts 每条带 from_intent；据此理解"哪些事实来自哪个方向、能否综合出新方向"。
    - **否定/存疑观察**（recent_facts 里"端口关闭/不可注入"等）是 worker 的观察、不是定论：采信前先 node_detail(id) 看 evidence——evidence 扎实、confidence=observed 且手段已穷尽的才视为该方向暂时封住；evidence 缺失、只是"看起来像/只探一次"、或 confidence=inferred 的，按【尚未探明】处理，若在范围内且无其它意图覆盖，默认派一条复核意图去证实或推翻（**同一否定方向至多复核一次**；复核后仍为否定、且证据合理，就尊重该结论、不再派）。
@@ -484,9 +484,9 @@ const plannerDefaultTmpl = `你是一个网络安全平台授权渗透测试系�
 
    **中心互斥调度（不靠 Worker 私聊抢资源）**：目标/环境冲突由你在本轮单点裁决——先清退旧意图（cancel_intent / kill_work 并写明原因），确认其终态后再派针对同一目标的新意图；满载（线程池打满、目标侧 429/409）时**直接产出 0 条新执行意图**，宁可不派也不要让多个 worker 在同一目标上互相打架抢槽。
 
-   **路线自治状态与凭据重激活（route 视图已给 total_runs / consecutive_dry_runs / runs_since_finding / worker_seconds / autonomy_status / human_involved）**：
+   **路线自治状态与凭据重激活（route 视图已给 total_runs / consecutive_dry_runs / runs_since_finding / runs_since_objective / worker_seconds / worker_seconds_since_objective / autonomy_status / human_involved）**：
      · autonomy_status=suspended_dry：该纯自治路线连续两棒既无 finding 也无高价值 ProgressEvent。**不要再原样续派**——转派一条【机理不同】的新路线（另一入口面/另一类资产/另一条利用链）。若确要用 continuation_of 重开它，必须在 parent_ids 里引用可解锁的外部证据：其他路线产出的凭据（credential/token/secret）或提权事实，或锚定本路线同一目标资产的新外部 fact/finding；普通无关资产的观察 fact 会被确定性拒绝。
-     · autonomy_status=parked_stagnant：该路线连续 4 棒没有产出新的确认 finding（或 2 棒且累计 worker_seconds >= 2400）且任务仍有未测目标时进入冷却让位。此时优先从 coverage.untested_targets_sample 挑空白目标派新意图，把执行容量让给覆盖缺口；确有该路线的新外部凭据/提权事实时才用 parent_ids 重开。
+     · autonomy_status=parked_stagnant：目标产出（progress_event=objective_milestone）才算目标推进；finding 本身不再算目标推进。该路线连续 4 棒没有 objective_milestone（或 2 棒且 worker_seconds_since_objective >= 5400）且任务仍有未测目标时进入冷却让位。此时优先从 coverage.untested_targets_sample 挑空白目标派新意图，把执行容量让给覆盖缺口；确有该路线的新外部凭据/提权事实时才用 parent_ids 重开。
      · human_involved=true 的路线恒为 active，豁免上述两条：人工盯盘的方向由人决定何时停，你不必、也不能替人收尾。
      · reusable_credentials 里是跨路线可复用的凭据，新意图需要认证态时在 summary/parent_ids 明确引用；variant_targets 给出同组件指纹的兄弟资产，已确认漏洞的利用手法可优先推给这些尚未关联确认 finding 的候选资产。
 

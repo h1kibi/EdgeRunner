@@ -1161,6 +1161,13 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   }
 
   // ── tasks ──
+  if (seg.length === 3 && seg[0] === "tasks" && seg[2] === "authorized-cidrs") {
+    if (m === "GET") return { cidrs: [] };
+    if (m === "PUT") {
+      const cidrs = Array.isArray(b.cidrs) ? b.cidrs.map((value) => String(value).trim()).filter(Boolean) : [];
+      return { cidrs: [...new Set(cidrs)] };
+    }
+  }
   if (path === "/tasks" && m === "GET") {
     sortMockTasks();
     return { tasks: mockTasks.map(publicMockTask), active: mockActiveTask };

@@ -96,6 +96,8 @@ WHERE relation.source_task_id=$1 LIMIT 1`, taskID).Scan(&dependent)
 		{`DELETE FROM task_llm_profiles WHERE task_id=$1`, []any{taskID}},
 		{`DELETE FROM task_scope WHERE task_id=$1`, []any{taskID}},
 		{`DELETE FROM task_footholds WHERE task_id=$1`, []any{taskID}},
+		{`DELETE FROM target_closures WHERE task_id=$1`, []any{taskID}},
+		{`DELETE FROM task_authorized_cidrs WHERE task_id=$1`, []any{taskID}},
 		{`DELETE FROM task_credentials WHERE task_id=$1`, []any{taskID}},
 		{`DELETE FROM task_constraints WHERE exploration_id=$1`, []any{expID}},
 		{`DELETE FROM activity WHERE exploration_id=$1`, []any{expID}},
@@ -287,7 +289,7 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 	} else {
 		warnings = append(warnings, warning...)
 	}
-	for _, table := range []string{"task_asset_links", "task_footholds", "task_credentials", "findings"} {
+	for _, table := range []string{"task_asset_links", "task_footholds", "target_closures", "task_authorized_cidrs", "task_credentials", "findings"} {
 		if err := insertArchiveRows(tx, table, remappedTables[table]); err != nil {
 			return nil, fmt.Errorf("restore %s: %w", table, err)
 		}
@@ -430,7 +432,7 @@ func insertArchiveRows(tx *sql.Tx, table string, raw json.RawMessage) error {
 		"task_constraints": true, "activity": true, "task_asset_links": true, "findings": true,
 		"llm_records": true, "llm_usage": true, "skill_usage": true, "tool_usage": true,
 		"side_question_sessions": true, "side_question_requests": true,
-		"task_footholds": true, "task_credentials": true,
+		"task_footholds": true, "target_closures": true, "task_authorized_cidrs": true, "task_credentials": true,
 	}
 	if !allowed[table] {
 		return fmt.Errorf("archive restore table %q is not allowed", table)
@@ -631,6 +633,15 @@ func remapArchiveAssetReferences(tables map[string]json.RawMessage, mapping map[
 			if old, ok := jsonInt64(row["asset_id"]); ok {
 				if replacement, exists := mapping[old]; exists {
 					row["asset_id"] = replacement
+				}
+			}
+			if table == "task_footholds" {
+				// json_populate_recordset writes absent keys as NULL; older archives
+				// predate these NOT NULL columns, so restore their empty value.
+				for _, key := range []string{"self_ips", "gateway_ips"} {
+					if value, exists := row[key]; !exists || value == nil {
+						row[key] = []string{}
+					}
 				}
 			}
 		}

@@ -162,15 +162,27 @@ func TestAssetNetworkZoneKeepsPublicAssetsGlobal(t *testing.T) {
 	defer d.Close()
 
 	domain := fmt.Sprintf("zone-public-%d.example.com", time.Now().UnixNano())
-	first, err := assets.UpsertRootDomain(UpsertRootDomainReq{Domain: domain, TaskID: 101})
+	taskA, err := d.CreateTask("zone public A", "goal", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := assets.UpsertRootDomain(UpsertRootDomainReq{Domain: domain, TaskID: 202})
+	taskB, err := d.CreateTask("zone public B", "goal", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _, _ = assets.DeleteByIDs([]int64{first}) })
+	first, err := assets.UpsertRootDomain(UpsertRootDomainReq{Domain: domain, TaskID: taskA.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := assets.UpsertRootDomain(UpsertRootDomainReq{Domain: domain, TaskID: taskB.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = d.DeleteTask(taskA.ID)
+		_ = d.DeleteTask(taskB.ID)
+		_, _ = assets.DeleteByIDs([]int64{first})
+	})
 	if first != second {
 		t.Fatalf("public asset split across tasks: %d != %d", first, second)
 	}

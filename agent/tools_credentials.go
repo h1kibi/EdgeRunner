@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -68,7 +69,7 @@ func (t *ToolSet) credentialList() actool.CoreTool {
 
 func (t *ToolSet) credentialAdd() actool.CoreTool {
 	return writeTool("credential_add",
-		"按来源引用登记一条凭据候选：只接受 source_ref（activity:<id>）或 source_activity_id 与角色/类型/用户名/地址等元数据，由受控路径逐字核对并加密写入；不接受任何明文秘密参数。",
+		"登记一条凭据候选：可显式给 source_ref（activity:<id>）或 source_activity_id；省略来源时自动检索本意图最近 20 条执行步骤与产物文件，逐字核对后加密写入。不接受任何明文秘密参数。",
 		obj(map[string]any{
 			"source_ref":         str("来源引用，目前支持 activity:<id>"),
 			"source_activity_id": idp("来源执行步骤 id"),
@@ -111,18 +112,34 @@ func (t *ToolSet) credentialAdd() actool.CoreTool {
 					activityID = n
 				}
 			}
-			if activityID <= 0 {
-				return actool.Errorf("必须提供 source_activity_id 或 source_ref=activity:<id>"), nil
-			}
-			cred, err := t.creds.AddReferenced(ctx, t.taskID, db.TaskCredential{
+			fields := credentialCaptureFields{
 				Role: strings.TrimSpace(a.Role), Kind: strings.TrimSpace(a.Kind),
 				Username: strings.TrimSpace(a.Username), Endpoint: strings.TrimSpace(a.Endpoint),
-				Protocol: strings.TrimSpace(a.Protocol), Health: "unknown",
-			}, activityID)
-			if err != nil {
-				return actool.Errorf("登记凭据失败：" + err.Error()), nil
+				Protocol: strings.TrimSpace(a.Protocol),
 			}
-			return jsonResult(map[string]any{"credential_id": cred.ID, "health": cred.Health, "note": "候选已加密入库；需一次真实轻量认证才会标记 ok"})
+			if activityID > 0 {
+				cred, err := t.creds.AddReferenced(ctx, t.taskID, db.TaskCredential{
+					Role: fields.Role, Kind: fields.Kind,
+					Username: fields.Username, Endpoint: fields.Endpoint,
+					Protocol: fields.Protocol, Health: "unknown",
+				}, activityID)
+				if err != nil {
+					return actool.Errorf("登记凭据失败：" + err.Error()), nil
+				}
+				return jsonResult(map[string]any{
+					"credential_id": cred.ID, "health": cred.Health,
+					"source_ref": fmt.Sprintf("activity:%d", activityID),
+					"note":       "候选已加密入库；需一次真实轻量认证才会标记 ok",
+				})
+			}
+			cred, sourceRef, err := t.autoCaptureCredential(fields)
+			if err != nil {
+				return actool.Errorf("自动检索凭据失败：" + err.Error()), nil
+			}
+			return jsonResult(map[string]any{
+				"credential_id": cred.ID, "health": cred.Health, "source_ref": sourceRef,
+				"note": "未指定来源，已按最近步骤/产物逐字核对并加密入库；需一次真实轻量认证才会标记 ok",
+			})
 		})
 }
 
@@ -150,7 +167,7 @@ func (t *ToolSet) sessionLogin() actool.CoreTool {
 			"credential_id":      idp("任务账本凭据 id"),
 			"endpoint":           str("登录地址，必须与凭据的 endpoint 同主机"),
 			"session":            str("Cookie 会话名，默认 default"),
-			"method":             str("HTTP 方法，默认 POST"),
+			"method":             str("HTTP 方法，默认 POST；不允许 GET、HEAD 或 CONNECT"),
 			"username_field":     str("用户名字段名，默认 username"),
 			"password_field":     str("口令字段名，默认 password"),
 			"totp_field":         str("动态口令字段名；填写时配合 totp_credential_id"),
@@ -184,6 +201,13 @@ func (t *ToolSet) sessionLogin() actool.CoreTool {
 			}
 			if a.CredentialID <= 0 {
 				return actool.Errorf("credential_id 必填"), nil
+			}
+			method := strings.ToUpper(strings.TrimSpace(a.Method))
+			switch method {
+			case "":
+				method = http.MethodPost
+			case http.MethodGet, http.MethodHead, http.MethodConnect:
+				return actool.Errorf("登录方法必须通过请求体提交凭据"), nil
 			}
 			u, err := parseHTTPURL(a.Endpoint)
 			if err != nil {
@@ -273,51 +297,52 @@ func (t *ToolSet) sessionLogin() actool.CoreTool {
 				jar = newRecordingCookieJar()
 			}
 			defer unlock()
-			method := strings.ToUpper(strings.TrimSpace(a.Method))
-			if method == "" {
-				method = http.MethodPost
-			}
 			reqCtx, cancel := context.WithTimeout(withHTTPProxyURL(ctx, cfg.Proxy), time.Duration(timeout)*time.Second)
 			defer cancel()
-			var req *http.Request
-			if method == http.MethodGet {
-				q := u.Query()
-				for k, vs := range form {
-					for _, v := range vs {
-						q.Set(k, v)
-					}
-				}
-				u.RawQuery = q.Encode()
-				req, err = http.NewRequestWithContext(reqCtx, method, u.String(), nil)
-			} else {
-				req, err = http.NewRequestWithContext(reqCtx, method, u.String(), strings.NewReader(form.Encode()))
-				if err == nil {
-					req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-				}
-			}
+			req, err := http.NewRequestWithContext(reqCtx, method, u.String(), strings.NewReader(form.Encode()))
 			if err != nil {
-				return actool.Errorf("构造登录请求失败：" + err.Error()), nil
+				return actool.Errorf("构造登录请求失败"), nil
 			}
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 			if req.Header.Get("User-Agent") == "" {
 				req.Header.Set("User-Agent", defaultHTTPUserAgent)
 			}
-			client := newHTTPClient(cfg, a.InsecureTLS, true, jar, "")
+			client := newHTTPClient(cfg, a.InsecureTLS, false, jar, "")
 			resp, err := client.Do(req)
 			if err != nil {
-				return actool.Errorf("登录请求失败：" + err.Error()), nil
+				loginHost, loginPort := u.Hostname(), 80
+				if u.Scheme == "https" {
+					loginPort = 443
+				}
+				if p := u.Port(); p != "" {
+					if parsed, err := strconv.Atoi(p); err == nil {
+						loginPort = parsed
+					}
+				}
+				t.recordCredentialOutcome(a.CredentialID, loginHost, loginPort, u.Scheme, db.AttemptNetErr, "登录请求失败")
+				return actool.Errorf("登录请求失败"), nil
 			}
 			defer resp.Body.Close()
 			status := resp.StatusCode
 			out := map[string]any{
-				"credential_id": a.CredentialID, "endpoint": u.Redacted(),
-				"status": status, "cookies_saved": jar.savedNames(),
+				"credential_id": a.CredentialID,
+				"status":        status, "cookies_saved": jar.savedNames(),
+			}
+			loginHost, loginPort := u.Hostname(), 80
+			if u.Scheme == "https" {
+				loginPort = 443
+			}
+			if p := u.Port(); p != "" {
+				if parsed, err := strconv.Atoi(p); err == nil {
+					loginPort = parsed
+				}
 			}
 			switch {
 			case status == http.StatusUnauthorized || status == http.StatusForbidden:
-				_ = t.creds.RecordResult(t.taskID, a.CredentialID, "auth_failed", time.Now())
+				t.recordCredentialOutcome(a.CredentialID, loginHost, loginPort, u.Scheme, db.AttemptFail, fmt.Sprintf("HTTP %d", status))
 				out["health"] = "auth_failed"
-			case status >= 200 && status < 400:
-				_ = t.creds.RecordResult(t.taskID, a.CredentialID, "ok", time.Now())
+			case status >= 200 && status < 300:
+				t.recordCredentialOutcome(a.CredentialID, loginHost, loginPort, u.Scheme, db.AttemptOK, "")
 				out["health"] = "ok"
 			default:
 				out["health"] = cred.Health
@@ -326,9 +351,6 @@ func (t *ToolSet) sessionLogin() actool.CoreTool {
 				if err := jar.save(cookiePath); err != nil {
 					out["cookie_save_error"] = err.Error()
 				}
-			}
-			if loc := resp.Header.Get("Location"); loc != "" {
-				out["location"] = loc
 			}
 			return jsonResult(out)
 		})

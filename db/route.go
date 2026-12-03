@@ -3,6 +3,7 @@ package db
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -135,7 +136,11 @@ ON CONFLICT (exploration_id, src_id, rel, dst_id) DO NOTHING`, s.expID, e.From, 
 			return 0, 0, err
 		}
 	}
-	return id, route, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return id, route, err
+	}
+	s.noteIntentPhase(id, "open")
+	return id, route, nil
 }
 
 // UpdateFactPayload rewrites one local fact payload and bumps content_version so
@@ -309,6 +314,25 @@ WHERE exploration_id=$1 AND kind='fact' AND payload->>'fact_type'=$2`, s.expID, 
 		out[id] = true
 	}
 	return out, rows.Err()
+}
+
+// CheckpointSourceIntentID resolves a checkpoint fact to the intent that wrote
+// it, via the yields edge. Returns 0 when the checkpoint has no intent source.
+func (s *ExplorationStore) CheckpointSourceIntentID(checkpointID int64) (int64, error) {
+	if checkpointID <= 0 {
+		return 0, nil
+	}
+	var id int64
+	err := s.db.QueryRow(`SELECT e.src_id
+FROM exploration_edges e
+JOIN exploration_nodes n ON n.id = e.src_id AND n.exploration_id = e.exploration_id
+WHERE e.exploration_id=$1 AND e.dst_id=$2 AND e.rel=$3 AND n.kind='intent'
+ORDER BY e.src_id
+LIMIT 1`, s.expID, checkpointID, RelYields).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return id, err
 }
 
 // LatestCheckpointForRoute returns the newest checkpoint fact of one route.

@@ -136,75 +136,47 @@ func TestGuardDirect(t *testing.T) {
 func TestGuardPivot(t *testing.T) {
 	guard := NewGuard(8787, 8788, 5432)
 	guard.SetHostIPs([]net.IP{net.ParseIP("192.168.1.10")})
-	_, foothold, err := net.ParseCIDR("10.1.0.0/16")
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, otherFoothold, err := net.ParseCIDR("10.2.0.0/16")
-	if err != nil {
-		t.Fatal(err)
-	}
-
+	observed := mustCIDRs("10.1.2.3/32")
+	allowPrivate := []db.AssetInterceptRule{rule("exact_ip", "10.1.2.3", "allow")}
+	allowLoopback := []db.AssetInterceptRule{rule("exact_ip", "127.0.0.1", "allow")}
+	allowMetadata := []db.AssetInterceptRule{rule("exact_ip", "169.254.169.254", "allow")}
 	cases := []struct {
-		name    string
-		req     CheckRequest
-		allowed bool
+		name string
+		req  CheckRequest
+		code string
 	}{
-		{"远端回环放行", CheckRequest{Mode: ModePivot, Host: "127.0.0.1", Port: 5432}, true},
-		{"云元数据默认拒绝", CheckRequest{Mode: ModePivot, Host: "169.254.169.254", Port: 80}, false},
-		{
-			"云元数据开关允许",
-			CheckRequest{Mode: ModePivot, Host: "169.254.169.254", Port: 80, PivotCloudMetadata: true},
-			true,
-		},
-		{"控制面自身网卡控制端口拒绝", CheckRequest{Mode: ModePivot, Host: "192.168.1.10", Port: 8787}, false},
-		{
-			"自动范围命中立足点网段",
-			CheckRequest{Mode: ModePivot, Host: "10.1.2.3", Port: 80, AutoPivotScope: true, FootholdCIDRs: []*net.IPNet{foothold}},
-			true,
-		},
-		{
-			"自动范围未命中且无有界探测拒绝",
-			CheckRequest{Mode: ModePivot, Host: "10.3.2.3", Port: 80, AutoPivotScope: true, FootholdCIDRs: []*net.IPNet{otherFoothold}},
-			false,
-		},
-		{
-			"有界探测允许",
-			CheckRequest{Mode: ModePivot, Host: "10.3.2.3", Port: 80, AutoPivotScope: true, AllowBoundedProbe: true, FootholdCIDRs: []*net.IPNet{otherFoothold}},
-			true,
-		},
-		{
-			"固定范围命中的 allow 规则",
-			CheckRequest{Mode: ModePivot, Host: "10.1.2.3", Port: 80, AllowRules: []db.AssetInterceptRule{rule("cidr", "10.1.0.0/16", "allow")}},
-			true,
-		},
-		{
-			"固定范围未配置 allow 拒绝",
-			CheckRequest{Mode: ModePivot, Host: "10.1.2.3", Port: 80},
-			false,
-		},
-		{
-			"公网命中 allow 规则放行",
-			CheckRequest{Mode: ModePivot, Host: "8.8.8.8", Port: 443, AllowRules: []db.AssetInterceptRule{rule("exact_ip", "8.8.8.8", "allow")}},
-			true,
-		},
-		{
-			"公网未命中 allow 规则拒绝",
-			CheckRequest{Mode: ModePivot, Host: "9.9.9.9", Port: 443, AllowRules: []db.AssetInterceptRule{rule("exact_ip", "8.8.8.8", "allow")}},
-			false,
-		},
-		{
-			"block 规则优先拒绝",
-			CheckRequest{Mode: ModePivot, Host: "8.8.8.8", Port: 443, BlockRules: []db.AssetInterceptRule{rule("exact_ip", "8.8.8.8", "block")}},
-			false,
-		},
-		{"内网短域名固定范围拒绝", CheckRequest{Mode: ModePivot, Host: "intranet", Port: 80}, false},
+		{"回环缺少授权", CheckRequest{Host: "127.0.0.1", Port: 8000}, "allow_not_configured"},
+		{"回环控制端口保持阻断", CheckRequest{Host: "127.0.0.1", Port: 5432, AllowRules: allowLoopback}, "host_control_port"},
+		{"回环存在显式授权", CheckRequest{Host: "127.0.0.1", Port: 8000, AllowRules: allowLoopback}, ""},
+		{"宿主网卡控制端口保持阻断", CheckRequest{Host: "192.168.1.10", Port: 8787}, "host_control_port"},
+		{"云元数据开关不能单独授权", CheckRequest{Host: "169.254.169.254", Port: 80, PivotCloudMetadata: true}, "allow_not_configured"},
+		{"授权不能覆盖云元数据开关", CheckRequest{Host: "169.254.169.254", Port: 80, AllowRules: allowMetadata}, "cloud_metadata_disabled"},
+		{"可达观测不能单独授权", CheckRequest{Host: "10.1.2.3", Port: 80, AutoPivotScope: true, FootholdCIDRs: observed}, "envelope_not_configured"},
+		{"有界请求不能单独授权", CheckRequest{Host: "10.1.2.3", Port: 80, AutoPivotScope: true, AllowBoundedProbe: true}, "envelope_not_configured"},
+		{"观测不覆盖更窄白名单", CheckRequest{Host: "10.1.2.4", Port: 80, AutoPivotScope: true, FootholdCIDRs: mustCIDRs("10.1.2.0/24"), AllowRules: allowPrivate}, "allow_not_matched"},
+		{"自动范围缺少观测", CheckRequest{Host: "10.1.2.3", Port: 80, AutoPivotScope: true, AllowRules: allowPrivate}, "observation_not_matched"},
+		{"自动范围与白名单相交", CheckRequest{Host: "10.1.2.3", Port: 80, AutoPivotScope: true, FootholdCIDRs: observed, AllowRules: allowPrivate}, ""},
+		{"固定白名单不依赖观测", CheckRequest{Host: "10.1.2.3", Port: 80, AllowRules: allowPrivate}, ""},
+		{"拒绝规则优先", CheckRequest{Host: "10.1.2.3", Port: 80, AllowRules: allowPrivate, BlockRules: []db.AssetInterceptRule{rule("exact_ip", "10.1.2.3", "block")}}, "block_rule"},
+		{"共享地址缺少授权", CheckRequest{Host: "100.64.1.2", Port: 80}, "envelope_not_configured"},
+		{"内网短域名缺少授权", CheckRequest{Host: "intranet", Port: 80}, "envelope_not_configured"},
+		{"预授权范围命中", CheckRequest{Host: "10.1.2.3", Port: 80, AuthorizedCIDRs: mustCIDRs("10.0.0.0/8")}, ""},
+		{"预授权范围未命中", CheckRequest{Host: "10.1.2.3", Port: 80, AuthorizedCIDRs: mustCIDRs("192.168.0.0/16")}, "envelope_not_matched"},
+		{"预授权范围仍需观测", CheckRequest{Host: "10.1.2.3", Port: 80, AutoPivotScope: true, AuthorizedCIDRs: mustCIDRs("10.0.0.0/8")}, "observation_not_matched"},
+		{"预授权范围与观测相交", CheckRequest{Host: "10.1.2.3", Port: 80, AutoPivotScope: true, AuthorizedCIDRs: mustCIDRs("10.0.0.0/8"), FootholdCIDRs: observed}, ""},
+		{"主机名不能匹配预授权范围", CheckRequest{Host: "intranet", Port: 80, AuthorizedCIDRs: mustCIDRs("10.0.0.0/8")}, "envelope_not_matched"},
+		{"公网未配置白名单", CheckRequest{Host: "192.0.2.3", Port: 443}, ""},
+		{"公网未命中已启用白名单", CheckRequest{Host: "192.0.2.3", Port: 443, AllowRules: allowPrivate}, "allow_not_matched"},
+		{"策略读取故障", CheckRequest{Host: "192.0.2.3", Port: 443, RuleErr: errors.New("数据库不可读")}, "rule_read_failed"},
 	}
 	for _, tc := range cases {
-		decision := guard.Check(tc.req)
-		if decision.Allowed != tc.allowed {
-			t.Fatalf("%s: allowed=%v reason=%q, want %v", tc.name, decision.Allowed, decision.Reason, tc.allowed)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			tc.req.Mode = ModePivot
+			decision := guard.Check(tc.req)
+			if decision.Allowed != (tc.code == "") || decision.ReasonCode != tc.code {
+				t.Fatalf("decision = %+v, want reason code %q", decision, tc.code)
+			}
+		})
 	}
 }
 

@@ -383,3 +383,113 @@ func TestSuspendExtensionExfilAuditAndSharedExecCleanup(t *testing.T) {
 		}
 	}
 }
+
+func TestCanarySecretRedactionAndCrossTaskArchiveIsolation(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer m.Close()
+
+	owner, err := m.CreateTask("canary owner", "verify redaction and isolation", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := m.CreateTask("canary other", "verify cross-task isolation", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownerID, _ := strconv.ParseInt(owner.ID, 10, 64)
+	otherID, _ := strconv.ParseInt(other.ID, 10, 64)
+	t.Cleanup(func() {
+		_ = m.pg.DeleteTask(ownerID)
+		_ = m.pg.DeleteTask(otherID)
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
+	defer stopAllServerTasks(s, m)
+
+	token, err := signJWT(s.jwtKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doReq := func(method, path string, payload any) *httptest.ResponseRecorder {
+		t.Helper()
+		var body *bytes.Reader
+		if payload != nil {
+			enc, merr := json.Marshal(payload)
+			if merr != nil {
+				t.Fatal(merr)
+			}
+			body = bytes.NewReader(enc)
+		} else {
+			body = bytes.NewReader(nil)
+		}
+		req := httptest.NewRequest(method, path, body)
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	const canary = "CANARY_TEST_SECRET_9918273645!"
+	rec := doReq(http.MethodPost, "/api/tasks/"+owner.ID+"/credentials", map[string]any{
+		"role":     "db",
+		"kind":     "password",
+		"username": "canary_user",
+		"secret":   canary,
+		"endpoint": "10.220.0.9:5432",
+		"protocol": "postgres",
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create credential status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), canary) {
+		t.Fatalf("create credential response leaked canary")
+	}
+
+	// Cross-task credential listing must stay isolated.
+	otherList := doReq(http.MethodGet, "/api/tasks/"+other.ID+"/credentials", nil)
+	if otherList.Code != http.StatusOK || strings.Contains(otherList.Body.String(), "canary_user") || strings.Contains(otherList.Body.String(), canary) {
+		t.Fatalf("other task credential list leaked owner data: status=%d body=%s", otherList.Code, otherList.Body.String())
+	}
+
+	// Known-secret redactor must scrub plaintext before reaching review logs/prompts.
+	m.ensureTaskSecretsLoaded(ownerID)
+	if scrubbed := m.redactKnownSecrets("DSN password=" + canary + " end"); strings.Contains(scrubbed, canary) || !strings.Contains(scrubbed, "credential:") {
+		t.Fatalf("known secret not scrubbed: %q", scrubbed)
+	}
+
+	// Archive snapshot must never contain plaintext secret and must stay isolated per task.
+	ownerSnap, err := m.pg.SnapshotTaskArchive(ownerID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownerBytes, _ := json.Marshal(ownerSnap)
+	if strings.Contains(string(ownerBytes), canary) {
+		t.Fatal("owner archive snapshot leaked plaintext canary")
+	}
+	otherSnap, err := m.pg.SnapshotTaskArchive(otherID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if otherSnap.DataCounts["task_credentials"] != 0 {
+		t.Fatalf("other task archive included owner credentials: %+v", otherSnap.DataCounts)
+	}
+	otherBytes, _ := json.Marshal(otherSnap)
+	if strings.Contains(string(otherBytes), "canary_user") || strings.Contains(string(otherBytes), canary) {
+		t.Fatal("other task archive leaked owner credential metadata")
+	}
+
+	// Guard wired by Manager must still block control ports and metadata.
+	for _, cmd := range []string{
+		`{"command":"curl http://127.0.0.1:8787/api/tasks"}`,
+		`{"command":"curl http://169.254.169.254/latest/meta-data/"}`,
+	} {
+		if blocked, _, _ := owner.Guard.Hooks().PreToolUse(context.Background(), "Bash", json.RawMessage(cmd)); !blocked {
+			t.Fatalf("wired task guard allowed forbidden host command: %s", cmd)
+		}
+	}
+}

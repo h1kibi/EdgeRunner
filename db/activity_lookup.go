@@ -1,5 +1,7 @@
 package db
 
+import "database/sql"
+
 // ActivitiesByIDs loads execution steps by id, limited to the current
 // exploration and its direct source tasks. Anything else returns no row, which
 // keeps a proof check from reading another task's trace by guessing ids.
@@ -34,6 +36,45 @@ ORDER BY a.id`, ids, s.expID)
 			&a.IsError, &a.Summary, &a.Detail, &a.Metadata, &a.CreatedAt); err != nil {
 			return nil, err
 		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// RecentActivities returns the newest execution steps (detail included) for one
+// node, or for the whole exploration when nodeID <= 0. Used by zero-friction
+// credential capture to locate a verbatim secret in recent tool output.
+func (s *ExplorationStore) RecentActivities(nodeID int64, limit int) ([]Activity, error) {
+	if s == nil {
+		return nil, nil
+	}
+	if limit <= 0 || limit > 50 {
+		limit = 20
+	}
+	const cols = `id, COALESCE(node_id,0), COALESCE(worker,''), COALESCE(kind,''), COALESCE(tool,''),
+ COALESCE(summary,''), COALESCE(detail,''), is_error, created_at`
+	var rows *sql.Rows
+	var err error
+	if nodeID > 0 {
+		rows, err = s.db.Query(`SELECT `+cols+` FROM activity
+WHERE exploration_id=$1 AND node_id=$2 ORDER BY id DESC LIMIT $3`, s.expID, nodeID, limit)
+	} else {
+		rows, err = s.db.Query(`SELECT `+cols+` FROM activity
+WHERE exploration_id=$1 ORDER BY id DESC LIMIT $2`, s.expID, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]Activity, 0, limit)
+	for rows.Next() {
+		var a Activity
+		var node int64
+		if err := rows.Scan(&a.ID, &node, &a.Worker, &a.Kind, &a.Tool,
+			&a.Summary, &a.Detail, &a.IsError, &a.CreatedAt); err != nil {
+			return nil, err
+		}
+		a.NodeID = &node
 		out = append(out, a)
 	}
 	return out, rows.Err()

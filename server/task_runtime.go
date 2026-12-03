@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -122,6 +123,66 @@ func parseProxyAuthTag(h http.Header) (taskID int64, pivotIndex int) {
 	return taskID, pivotIndex
 }
 
+var descriptionSecretPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)(BENCHMARK_TOKEN|api[_-]?key|access[_-]?token|secret|password|passwd|token)\s*[:=：]\s*["']?([A-Za-z0-9][A-Za-z0-9._-]{7,})`),
+	regexp.MustCompile(`凭据\s*[:：]?\s*([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})`),
+}
+
+// extractDescriptionSecrets 从任务描述中提取显式令牌，返回去重后的值。
+func extractDescriptionSecrets(text string) []string {
+	if strings.TrimSpace(text) == "" {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	add := func(value string) {
+		value = strings.TrimSpace(value)
+		if value == "" || seen[value] {
+			return
+		}
+		seen[value] = true
+		out = append(out, value)
+	}
+	for _, match := range descriptionSecretPatterns[0].FindAllStringSubmatch(text, -1) {
+		if len(match) > 2 {
+			add(match[2])
+		}
+	}
+	for _, match := range descriptionSecretPatterns[1].FindAllStringSubmatch(text, -1) {
+		if len(match) > 1 {
+			add(match[1])
+		}
+	}
+	return out
+}
+
+func (m *Manager) rememberDescriptionSecrets(taskID int64, description string) {
+	if m == nil || taskID <= 0 {
+		return
+	}
+	found := extractDescriptionSecrets(description)
+	if len(found) == 0 {
+		return
+	}
+	m.secretMu.Lock()
+	if m.descriptionSecrets == nil {
+		m.descriptionSecrets = make(map[int64][]string)
+	}
+	existing := m.descriptionSecrets[taskID]
+	seen := make(map[string]bool, len(existing)+len(found))
+	for _, value := range existing {
+		seen[value] = true
+	}
+	for _, value := range found {
+		if !seen[value] {
+			seen[value] = true
+			existing = append(existing, value)
+		}
+	}
+	m.descriptionSecrets[taskID] = existing
+	m.secretMu.Unlock()
+}
+
 func (m *Manager) rememberTaskSecret(taskID, credID int64, secret string) {
 	if m == nil || taskID <= 0 || credID <= 0 {
 		return
@@ -159,6 +220,7 @@ func (m *Manager) forgetTaskSecrets(taskID int64) {
 	m.secretMu.Lock()
 	delete(m.knownSecrets, taskID)
 	delete(m.secretsLoaded, taskID)
+	delete(m.descriptionSecrets, taskID)
 	m.secretMu.Unlock()
 }
 
@@ -225,8 +287,12 @@ func (m *Manager) redactKnownSecrets(text string) string {
 			}
 		}
 	}
+	descriptionValues := make([]string, 0)
+	for _, values := range m.descriptionSecrets {
+		descriptionValues = append(descriptionValues, values...)
+	}
 	m.secretMu.RUnlock()
-	if len(pairs) == 0 {
+	if len(pairs) == 0 && len(descriptionValues) == 0 {
 		return text
 	}
 	sort.Slice(pairs, func(i, j int) bool {
@@ -239,6 +305,12 @@ func (m *Manager) redactKnownSecrets(text string) string {
 	for _, p := range pairs {
 		if strings.Contains(out, p.secret) {
 			out = strings.ReplaceAll(out, p.secret, fmt.Sprintf("credential:%d", p.credID))
+		}
+	}
+	sort.Slice(descriptionValues, func(i, j int) bool { return len(descriptionValues[i]) > len(descriptionValues[j]) })
+	for _, secret := range descriptionValues {
+		if strings.Contains(out, secret) {
+			out = strings.ReplaceAll(out, secret, "[REDACTED]")
 		}
 	}
 	return out
@@ -263,23 +335,19 @@ func (m *Manager) buildPivotConfig(t *Task, taskID int64) pivot.Config {
 		autoPivotScope = snap.AutoPivotScope
 		pivotCloudMeta = snap.PivotCloudMetadata
 	}
-	var blockRules, allowRules []pgdb.AssetInterceptRule
-	if m != nil && taskID > 0 {
-		blockRules, allowRules, _ = m.taskAssetRules(taskID)
-	}
-	var footholdCIDRs []*net.IPNet
+	var footholdCIDRs, authorizedCIDRs []*net.IPNet
 	if m != nil && m.pg != nil && taskID > 0 {
 		footholdCIDRs, _ = m.pg.ListActiveFootholdCIDRs(taskID, "")
+		authorizedCIDRs, _ = m.pg.ListTaskAuthorizedCIDRs(taskID)
 	}
 	creds := m.credService()
 	return pivot.Config{
 		TaskID:             taskID,
 		Guard:              m.egressGuard,
-		BlockRules:         blockRules,
-		AllowRules:         allowRules,
 		AutoPivotScope:     autoPivotScope,
 		PivotCloudMetadata: pivotCloudMeta,
 		FootholdCIDRs:      footholdCIDRs,
+		AuthorizedCIDRs:    authorizedCIDRs,
 		HostKeys:           m.pivotHostKeys,
 		CredentialLoader: func(_ context.Context, credID int64) (pivot.Auth, error) {
 			if creds == nil {
@@ -303,6 +371,11 @@ func (m *Manager) buildPivotConfig(t *Task, taskID int64) pivot.Config {
 		},
 		OnDegraded: func(sess pivot.Session) {
 			m.notifyPivotDegraded(taskID, sess)
+		},
+		OnClosed: func(name, reason string) {
+			if m.pg != nil && taskID > 0 {
+				_ = m.pg.UpdateTaskFootholdState(taskID, name, "lost", "会话已关闭："+reason)
+			}
 		},
 	}
 }
@@ -335,12 +408,12 @@ func (m *Manager) refreshTaskPivotPolicy(taskID int64) {
 		return
 	}
 	snap := t.lifecycleSnapshot()
-	blockRules, allowRules, _ := m.taskAssetRules(taskID)
-	var footholdCIDRs []*net.IPNet
+	var footholdCIDRs, authorizedCIDRs []*net.IPNet
 	if m.pg != nil {
 		footholdCIDRs, _ = m.pg.ListActiveFootholdCIDRs(taskID, "")
+		authorizedCIDRs, _ = m.pg.ListTaskAuthorizedCIDRs(taskID)
 	}
-	pm.UpdatePolicy(blockRules, allowRules, snap.AutoPivotScope, snap.PivotCloudMetadata, footholdCIDRs)
+	pm.UpdateScope(snap.AutoPivotScope, snap.PivotCloudMetadata, footholdCIDRs, authorizedCIDRs)
 }
 
 func (m *Manager) attachTaskRuntime(t *Task) {
@@ -376,6 +449,19 @@ func (m *Manager) taskRuntimeFor(_ context.Context, taskID int64) agent.TaskRunt
 	}
 	if t, ok := m.Task(strconv.FormatInt(taskID, 10)); ok && t != nil {
 		m.refreshTaskPivotPolicy(taskID)
+		snap := t.lifecycleSnapshot()
+		svc.AutoPivotScope = snap.AutoPivotScope
+		svc.PivotCloudMetadata = snap.PivotCloudMetadata
+		if snap.AutoPivotScope && m.pg != nil {
+			if _, warned := m.authorizedCIDRWarned.Load(taskID); !warned {
+				if cidrs, err := m.pg.ListTaskAuthorizedCIDRs(taskID); err == nil {
+					m.authorizedCIDRWarned.Store(taskID, true)
+					if len(cidrs) == 0 {
+						log.Printf("[egress] WARN task %d auto_pivot_scope 已开启但未配置预授权内网范围，请在任务详情设置", taskID)
+					}
+				}
+			}
+		}
 		svc.Pivots = t.PivotManager()
 		if t.TimeoutSeconds > 0 {
 			total := float64(t.TimeoutSeconds)

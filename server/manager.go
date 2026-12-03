@@ -525,8 +525,11 @@ type Manager struct {
 	closed          atomic.Bool
 
 	secretMu      sync.RWMutex
-	knownSecrets  map[int64]map[int64]string
-	secretsLoaded map[int64]bool
+	knownSecrets       map[int64]map[int64]string
+	secretsLoaded      map[int64]bool
+	descriptionSecrets map[int64][]string
+	// authorizedCIDRWarned 避免同一任务每次运行时重复提示未配置预授权范围。
+	authorizedCIDRWarned sync.Map
 }
 
 // Settings keys the UI toggles at runtime.
@@ -677,13 +680,20 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		tasks:         map[string]*Task{},
 		interceptor:   intercept.New(pg),
 		vault:         v,
-		egressGuard:   egress.NewGuard(8787, 8788, pgPort, proxyPort),
 		authLimiter:   egress.NewAuthLimiter(60*time.Second, 40),
 		listeners:     agent.NewListenerManager(),
 		pivotHostKeys: pivot.NewHostKeyStore(filepath.Join(dir, "_system", "pivot_known_hosts")),
-		knownSecrets:  make(map[int64]map[int64]string),
-		secretsLoaded: make(map[int64]bool),
+		knownSecrets:       make(map[int64]map[int64]string),
+		secretsLoaded:      make(map[int64]bool),
+		descriptionSecrets: make(map[int64][]string),
 	}
+	m.egressGuard = egress.NewTaskGuard(m.taskForwardRules, 8787, 8788, pgPort, proxyPort)
+	m.egressGuard.SetAuthorizedCIDRsLoader(func(taskID int64) ([]*net.IPNet, error) {
+		if m.pg == nil || taskID <= 0 {
+			return nil, nil
+		}
+		return m.pg.ListTaskAuthorizedCIDRs(taskID)
+	})
 	intercept.RegisterSecretRedactor(m.redactKnownSecrets)
 	if proxyAddr != "" {
 		// TLS policy is a config-file decision (see config.Traffic): the proxy is the
@@ -1360,7 +1370,17 @@ func unixNanoOrZero(t *time.Time) int64 {
 // per call: an operator adding a .gov exclusion must take effect immediately, and
 // the same source feeds the recording proxy's egress gate.
 func (m *Manager) wireTaskAssetRules(t *Task) {
-	if t == nil || t.Guard == nil || m.assets == nil {
+	if t == nil || t.Guard == nil {
+		return
+	}
+	t.Guard.SetEgressGuard(m.egressGuard)
+	t.Guard.SetAllowedLoopbackPorts(func() map[int]struct{} {
+		if pm := t.PeekPivotManager(); pm != nil {
+			return pm.ActivePorts()
+		}
+		return nil
+	})
+	if m.assets == nil {
 		return
 	}
 	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
@@ -1382,10 +1402,9 @@ func (m *Manager) wireTaskAssetRules(t *Task) {
 //   - block rules still apply to the host (a global .gov exclusion must refuse the
 //     tunnel outright, not merely the decrypted request inside it);
 //   - a host-only allow list is the caller's stated scope and must pass;
-//   - a URL-only allow list cannot be satisfied by a CONNECT at all. Refusing here
-//     would break every HTTPS request under such a policy, so the handshake is
-//     allowed and the inner request is filtered by its full URL — which is exactly
-//     what CONNECT is for.
+//   - on the direct recording path, URL-only allow rules are evaluated after
+//     CONNECT, on the decrypted request. Forwarding requires a rule that can
+//     authorize the destination before the CONNECT goes out.
 func (m *Manager) checkEgressAllowed(taskID int64, host string, req *http.Request) (bool, string) {
 	if strings.TrimSpace(host) == "" {
 		return true, ""
@@ -1409,7 +1428,6 @@ func (m *Manager) checkEgressAllowed(taskID int64, host string, req *http.Reques
 		}
 	}
 
-	block, allow, ruleErr := m.taskAssetRules(taskID)
 	isConnect := true
 	rawURL := ""
 	port := 0
@@ -1436,7 +1454,7 @@ func (m *Manager) checkEgressAllowed(taskID int64, host string, req *http.Reques
 	mode := egress.ModeDirect
 	autoPivotScope := true
 	pivotCloudMeta := false
-	var footholdCIDRs []*net.IPNet
+	var footholdCIDRs, authorizedCIDRs []*net.IPNet
 	if pivotIndex > 0 {
 		mode = egress.ModePivot
 		pivotName := ""
@@ -1461,18 +1479,23 @@ func (m *Manager) checkEgressAllowed(taskID int64, host string, req *http.Reques
 			}
 			if m.pg != nil {
 				footholdCIDRs, _ = m.pg.ListActiveFootholdCIDRs(taskID, pivotName)
+				authorizedCIDRs, _ = m.pg.ListTaskAuthorizedCIDRs(taskID)
 			}
 		}
 	}
 
-	effectiveAllow := allow
-	if isConnect && !allowHasHostRules(allow) && (mode == egress.ModeDirect || pgdb.HasEnabledAssetRule(allow)) {
-		effectiveAllow = nil
+	var block, effectiveAllow []pgdb.AssetInterceptRule
+	var ruleErr error
+	if mode == egress.ModeDirect {
+		block, effectiveAllow, ruleErr = m.taskAssetRules(taskID)
+		if isConnect && !allowHasHostRules(effectiveAllow) {
+			effectiveAllow = nil
+		}
 	}
 
 	eg := m.egressGuard
 	if eg == nil {
-		eg = egress.NewGuard(8787, 8788)
+		eg = egress.NewTaskGuard(m.taskForwardRules, 8787, 8788)
 	}
 	decision := eg.Check(egress.CheckRequest{
 		Mode:               mode,
@@ -1486,6 +1509,7 @@ func (m *Manager) checkEgressAllowed(taskID int64, host string, req *http.Reques
 		AutoPivotScope:     autoPivotScope,
 		PivotCloudMetadata: pivotCloudMeta,
 		FootholdCIDRs:      footholdCIDRs,
+		AuthorizedCIDRs:    authorizedCIDRs,
 	})
 	if !decision.Allowed {
 		return false, decision.Reason
@@ -1564,6 +1588,13 @@ func (m *Manager) taskAssetRules(taskID int64) (block, allow []pgdb.AssetInterce
 	return block, allow, nil
 }
 
+func (m *Manager) taskForwardRules(taskID int64) ([]pgdb.AssetInterceptRule, []pgdb.AssetInterceptRule, error) {
+	if task, ok := m.Task(strconv.FormatInt(taskID, 10)); !ok || task == nil || m.assets == nil {
+		return nil, nil, errors.New("任务或规则存储不可用")
+	}
+	return m.taskAssetRules(taskID)
+}
+
 func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Interceptor) *Task {
 	return &Task{
 		ID: strconv.FormatInt(pt.ID, 10), ExpID: pt.ExplorationID,
@@ -1600,6 +1631,7 @@ func (m *Manager) UpdateTaskMetadata(taskID string, patch pgdb.TaskPatch) (*Task
 	if err != nil || updated == nil {
 		return nil, err
 	}
+	m.rememberDescriptionSecrets(updated.ID, updated.Description)
 	m.mu.RLock()
 	task := m.tasks[taskID]
 	m.mu.RUnlock()
@@ -1634,6 +1666,7 @@ func (m *Manager) CreateTaskWithOptions(description, goal string, opts pgdb.Task
 	if err != nil {
 		return nil, err
 	}
+	m.rememberDescriptionSecrets(pt.ID, pt.Description)
 	t := taskFromPG(pt, m.pg.Exploration(pt.ExplorationID), m.interceptor)
 	m.attachTaskRuntime(t)
 	m.mu.Lock()

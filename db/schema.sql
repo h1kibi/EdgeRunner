@@ -76,6 +76,7 @@ CREATE TABLE IF NOT EXISTS assets (
     method          TEXT,
     params          JSONB[] NOT NULL DEFAULT '{}',
     extra           JSONB   NOT NULL DEFAULT '{}',
+    via_foothold_id BIGINT,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     last_seen       TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -83,8 +84,11 @@ CREATE TABLE IF NOT EXISTS assets (
 -- 网络域：存量行默认 global，新私网写入由写入端显式指定任务域。
 ALTER TABLE assets ADD COLUMN IF NOT EXISTS network_zone TEXT NOT NULL DEFAULT 'global';
 ALTER TABLE assets ADD COLUMN IF NOT EXISTS via_asset_id BIGINT REFERENCES assets(id) ON DELETE SET NULL;
+-- 立足点实例：同址资产按发现它的 foothold 行区分；存量行保持 NULL。
+ALTER TABLE assets ADD COLUMN IF NOT EXISTS via_foothold_id BIGINT;
 CREATE INDEX IF NOT EXISTS idx_av3_zone ON assets(network_zone, type);
 CREATE INDEX IF NOT EXISTS idx_av3_via ON assets(via_asset_id) WHERE via_asset_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_assets_via_foothold ON assets(via_foothold_id);
 DROP INDEX IF EXISTS uq_av2_root_domain;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_av3_root_domain
     ON assets(domain, network_zone) WHERE type = 'root_domain';
@@ -275,6 +279,23 @@ CREATE INDEX IF NOT EXISTS idx_expnodes_route_id ON exploration_nodes(exploratio
 DROP TRIGGER IF EXISTS trg_expnodes_upd ON exploration_nodes;
 CREATE TRIGGER trg_expnodes_upd BEFORE UPDATE ON exploration_nodes
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+-- Five-segment intent timing. Buckets are mutually exclusive; current_phase is
+-- the single open interval. Historical intents without a row are not segmentable.
+CREATE TABLE IF NOT EXISTS intent_phase_timing (
+    exploration_id   BIGINT NOT NULL REFERENCES explorations(id) ON DELETE CASCADE,
+    intent_id        BIGINT PRIMARY KEY REFERENCES exploration_nodes(id) ON DELETE CASCADE,
+    queued_ms        BIGINT NOT NULL DEFAULT 0,
+    paused_ms        BIGINT NOT NULL DEFAULT 0,
+    retry_wait_ms    BIGINT NOT NULL DEFAULT 0,
+    active_ms        BIGINT NOT NULL DEFAULT 0,
+    settling_ms      BIGINT NOT NULL DEFAULT 0,
+    wall_started_at  TIMESTAMPTZ,
+    wall_ended_at    TIMESTAMPTZ,
+    current_phase    TEXT NOT NULL DEFAULT '',
+    phase_started_at TIMESTAMPTZ,
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 
 CREATE TABLE IF NOT EXISTS exploration_edges (
     exploration_id BIGINT NOT NULL REFERENCES explorations(id) ON DELETE CASCADE,
@@ -1571,6 +1592,8 @@ CREATE TABLE IF NOT EXISTS task_footholds (
     privilege      TEXT NOT NULL DEFAULT 'user'
                    CHECK (privilege IN ('user','root','system','container','unknown')),
     internal_nics  JSONB NOT NULL DEFAULT '[]',
+    self_ips       JSONB NOT NULL DEFAULT '[]',
+    gateway_ips    JSONB NOT NULL DEFAULT '[]',
     pivot_name     TEXT NOT NULL DEFAULT '',
     state          TEXT NOT NULL DEFAULT 'active'
                    CHECK (state IN ('active','degraded','lost')),
@@ -1580,11 +1603,22 @@ CREATE TABLE IF NOT EXISTS task_footholds (
     updated_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (task_id, asset_id, kind, pivot_name)
 );
+ALTER TABLE task_footholds ADD COLUMN IF NOT EXISTS self_ips JSONB NOT NULL DEFAULT '[]';
+ALTER TABLE task_footholds ADD COLUMN IF NOT EXISTS gateway_ips JSONB NOT NULL DEFAULT '[]';
 CREATE INDEX IF NOT EXISTS idx_footholds_task ON task_footholds(task_id, state);
 CREATE INDEX IF NOT EXISTS idx_footholds_asset ON task_footholds(asset_id);
 DROP TRIGGER IF EXISTS trg_task_footholds_upd ON task_footholds;
 CREATE TRIGGER trg_task_footholds_upd BEFORE UPDATE ON task_footholds
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+CREATE TABLE IF NOT EXISTS target_closures (
+    id         BIGSERIAL PRIMARY KEY,
+    task_id    BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    target_key TEXT NOT NULL,
+    reason     TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (task_id, target_key)
+);
 
 CREATE TABLE IF NOT EXISTS task_credentials (
     id                 BIGSERIAL PRIMARY KEY,
@@ -1615,3 +1649,31 @@ CREATE INDEX IF NOT EXISTS idx_tc_task ON task_credentials(task_id, health);
 DROP TRIGGER IF EXISTS trg_task_credentials_upd ON task_credentials;
 CREATE TRIGGER trg_task_credentials_upd BEFORE UPDATE ON task_credentials
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+CREATE TABLE IF NOT EXISTS credential_attempts (
+    id            BIGSERIAL PRIMARY KEY,
+    task_id       BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    credential_id BIGINT NOT NULL REFERENCES task_credentials(id) ON DELETE CASCADE,
+    target_host   TEXT NOT NULL,
+    target_port   INTEGER NOT NULL DEFAULT 0,
+    protocol      TEXT NOT NULL,
+    status        TEXT NOT NULL
+                  CHECK (status IN ('untested','auth_ok','auth_fail','net_err','auth_method_unsupported','locked')),
+    last_error    TEXT NOT NULL DEFAULT '',
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (task_id, credential_id, target_host, target_port, protocol)
+);
+CREATE INDEX IF NOT EXISTS idx_cred_attempts_task ON credential_attempts(task_id, status);
+ALTER TABLE credential_attempts DROP CONSTRAINT IF EXISTS credential_attempts_status_check;
+ALTER TABLE credential_attempts ADD CONSTRAINT credential_attempts_status_check
+    CHECK (status IN ('untested','auth_ok','auth_fail','net_err','auth_method_unsupported','locked'));
+
+CREATE TABLE IF NOT EXISTS task_authorized_cidrs (
+    id BIGSERIAL PRIMARY KEY,
+    task_id BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    cidr CIDR NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (task_id, cidr)
+);
+CREATE INDEX IF NOT EXISTS idx_task_authorized_cidrs_task ON task_authorized_cidrs(task_id);

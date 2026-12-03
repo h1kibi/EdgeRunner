@@ -346,7 +346,7 @@ func TestValidateIntentAnchorAllowsTentativeKnowledge(t *testing.T) {
 	}
 }
 
-func TestAddIntentAcceptsTentativeParentsButNotCheckpoint(t *testing.T) {
+func TestAddIntentAcceptsTentativeParentsAndDropsCheckpoint(t *testing.T) {
 	d := testDB(t)
 	defer d.Close()
 	task, err := d.CreateTask("intent anchors", "fixture", nil, 0, 0)
@@ -375,8 +375,8 @@ func TestAddIntentAcceptsTentativeParentsButNotCheckpoint(t *testing.T) {
 		"bookkeeping", "path_stage", "fixture", "validation", "run-a", "completed",
 		0, 0, nil, nil, nil, nil, nil, nil, db.RouteBudgetUsed{ToolCalls: 1},
 	))
-	if _, err := ts.addOneIntent(intentItem{Summary: "bad parent", ParentIDs: []json.RawMessage{checkpoint}}); err == nil {
-		t.Fatal("checkpoint was accepted as intent parent")
+	if _, err := ts.addOneIntent(intentItem{Summary: "checkpoint during bookkeeping", ParentIDs: []json.RawMessage{checkpoint}}); err != nil {
+		t.Fatalf("checkpoint parent should be dropped, not rejected: %v", err)
 	}
 }
 
@@ -959,9 +959,47 @@ func TestAddIntentSingleTargetForValidationTiers(t *testing.T) {
 	if err := store.SetIntentState(probeID, "done"); err != nil {
 		t.Fatal(err)
 	}
-	promoted := callWrite(t, ts.addIntent(), `{"continuation_of":`+itoa(probeID)+`,"effort":"standard","summary":"promote multi-target probe route"}`)
-	if !promoted.IsError || !strings.Contains(promoted.Flatten(), "禁止沿用多目标路线接续") || !strings.Contains(promoted.Flatten(), "新建独立路线") {
-		t.Fatalf("multi-target probe continuation promoted to standard: %s", promoted.Flatten())
+	missingTarget := callWrite(t, ts.addIntent(), `{"continuation_of":`+itoa(probeID)+`,"effort":"standard","summary":"promote multi-target probe route"}`)
+	if !missingTarget.IsError || !strings.Contains(missingTarget.Flatten(), "单个 asset_id") {
+		t.Fatalf("auto-fork without a target should be rejected: %s", missingTarget.Flatten())
+	}
+	promoted := callWrite(t, ts.addIntent(), fmt.Sprintf(
+		`{"continuation_of":%d,"effort":"standard","summary":"promote multi-target probe route","asset_ids":[%d]}`,
+		probeID, first))
+	if promoted.IsError {
+		t.Fatalf("multi-target probe continuation should auto-fork, got: %s", promoted.Flatten())
+	}
+	if !strings.Contains(promoted.Flatten(), "auto-forked from #"+itoa(probeID)) {
+		t.Fatalf("auto-fork note missing: %s", promoted.Flatten())
+	}
+	fields := strings.Fields(strings.TrimPrefix(promoted.Flatten(), "intent created: "))
+	if len(fields) == 0 {
+		t.Fatalf("auto-fork result has no id: %s", promoted.Flatten())
+	}
+	forkID, err := strconv.ParseInt(fields[0], 10, 64)
+	if err != nil || forkID <= 0 {
+		t.Fatalf("auto-fork id decode: %v %q", err, promoted.Flatten())
+	}
+	forkNode, err := store.GetNodeWithSources(forkID)
+	if err != nil || forkNode == nil {
+		t.Fatalf("fork node: %v", err)
+	}
+	if got := db.ParseIntentRoute(forkNode).RouteID; got != forkID || got == probeID {
+		t.Fatalf("fork route=%d want its own %d (parent %d)", got, forkID, probeID)
+	}
+	var forkPayload map[string]any
+	if err := json.Unmarshal(forkNode.Payload, &forkPayload); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := forkPayload["auto_forked_from"].(float64); int64(v) != probeID {
+		t.Fatalf("auto_forked_from = %v want %d", forkPayload["auto_forked_from"], probeID)
+	}
+	if _, ok := forkPayload["continuation_of"]; ok {
+		t.Fatalf("fork must not keep continuation_of: %+v", forkPayload)
+	}
+	parentIDs, _ := forkPayload["parent_ids"].([]any)
+	if len(parentIDs) != 1 || int64(parentIDs[0].(float64)) != probeID {
+		t.Fatalf("fork parent_ids = %+v want [%d]", forkPayload["parent_ids"], probeID)
 	}
 	if res := callWrite(t, ts.addIntent(), fmt.Sprintf(
 		`{"summary":"duplicate ids collapse to one target","asset_ids":[%d,%d],"effort":%q}`,
@@ -1311,5 +1349,29 @@ func TestRevalidateProofEvidenceInTxWithSources(t *testing.T) {
 	payload := []byte(fmt.Sprintf(`{"fact_type":"claim","summary":"结论","source_activity_ids":[%d]}`, badID))
 	if err := RevalidateProofEvidenceInTxWithSources(db.KindFact, "confirmed", payload, false, store.ActivitiesByIDs); err == nil {
 		t.Fatal("transaction revalidation accepted a failed source activity")
+	}
+}
+
+func TestProofEvidenceRejectsEnvironmentTermination(t *testing.T) {
+	ts := &ToolSet{}
+	terminated := []byte(`{"fact_type":"observation","summary":"扫描中止","detail":"平台返回 INVALID_STATE: Already Finished"}`)
+	if err := ts.validateProofAnchor(&db.Node{ID: 17245, Kind: db.KindFact, State: "confirmed", Payload: terminated}); err == nil {
+		t.Fatal("environment termination proved a goal")
+	} else if !strings.Contains(err.Error(), "环境终止") {
+		t.Fatalf("error does not name the environment termination: %v", err)
+	}
+	if err := RevalidateProofEvidence(db.KindFact, "confirmed", terminated); err == nil {
+		t.Fatal("transaction revalidation accepted environment termination")
+	}
+	if err := RevalidateProofEvidenceInTxWithSources(db.KindFact, "confirmed", terminated, false, nil); err == nil {
+		t.Fatal("source-aware revalidation accepted environment termination")
+	}
+
+	normal := []byte(`{"fact_type":"observation","summary":"端口 8080 返回管理后台登录页"}`)
+	if err := ts.validateProofAnchor(&db.Node{ID: 17246, Kind: db.KindFact, State: "confirmed", Payload: normal}); err != nil {
+		t.Fatalf("ordinary observation rejected: %v", err)
+	}
+	if err := RevalidateProofEvidence(db.KindFact, "confirmed", normal); err != nil {
+		t.Fatalf("ordinary observation rejected by revalidation: %v", err)
 	}
 }

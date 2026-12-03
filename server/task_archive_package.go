@@ -26,6 +26,15 @@ const (
 	maxArchiveBytes = int64(1 << 47) // 128 TiB safety ceiling for corrupt headers.
 )
 
+// taskArchiveInstallTarget identifies the task an extracted package may restore
+// into. The ids come from the manifest identity check, so file names inside the
+// package cannot widen the destination.
+type taskArchiveInstallTarget struct {
+	TaskID        int64
+	ExplorationID int64
+	ArchiveID     int64
+}
+
 type archiveFileMove struct {
 	Source   string `json:"source"`
 	Relative string `json:"relative"`
@@ -227,12 +236,12 @@ func (s *taskArchiveFileStage) commit() error {
 	return os.RemoveAll(s.root)
 }
 
-func installTaskArchiveFiles(dataDir, extractedDir, taskID string, archiveID int64) (*taskArchiveRestoreFiles, error) {
-	stage := &taskArchiveRestoreFiles{extracted: extractedDir}
-	numericTaskID, err := strconv.ParseInt(taskID, 10, 64)
-	if err != nil || numericTaskID <= 0 {
-		return nil, fmt.Errorf("invalid restore task id %q", taskID)
+func installTaskArchiveFiles(dataDir, extractedDir string, target taskArchiveInstallTarget) (*taskArchiveRestoreFiles, error) {
+	if target.TaskID <= 0 || target.ExplorationID <= 0 || target.ArchiveID <= 0 {
+		return nil, errors.New("restore target requires task, exploration and archive ids")
 	}
+	stage := &taskArchiveRestoreFiles{extracted: extractedDir}
+	taskID := strconv.FormatInt(target.TaskID, 10)
 	sources := []restoredArchivePath{}
 	workspace := filepath.Join(extractedDir, "files", "tasks", taskID)
 	if _, err := os.Lstat(workspace); err == nil {
@@ -245,9 +254,14 @@ func installTaskArchiveFiles(dataDir, extractedDir, taskID string, archiveID int
 	if err != nil && !os.IsNotExist(err) {
 		return nil, err
 	}
+	prefix := fmt.Sprintf("exp%d-", target.ExplorationID)
 	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, prefix) {
+			return nil, fmt.Errorf("archive transcript %q does not belong to task %d", name, target.TaskID)
+		}
 		sources = append(sources, restoredArchivePath{
-			Source: filepath.Join(transcripts, entry.Name()), Destination: filepath.Join(dataDir, "transcripts", entry.Name()),
+			Source: filepath.Join(transcripts, name), Destination: filepath.Join(dataDir, "transcripts", name),
 		})
 	}
 	for _, move := range sources {
@@ -258,7 +272,7 @@ func installTaskArchiveFiles(dataDir, extractedDir, taskID string, archiveID int
 		}
 	}
 	stage.moves = sources
-	journal := archiveRestoreJournal{ArchiveID: archiveID, TaskID: numericTaskID, Moves: sources}
+	journal := archiveRestoreJournal{ArchiveID: target.ArchiveID, TaskID: target.TaskID, Moves: sources}
 	if err := writeArchiveJournal(filepath.Join(extractedDir, "restore-journal.json"), journal); err != nil {
 		return nil, err
 	}

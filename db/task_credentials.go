@@ -107,7 +107,7 @@ func (d *DB) UpsertTaskCredential(in TaskCredential) (TaskCredential, error) {
 	if strings.TrimSpace(in.Role) == "" || strings.TrimSpace(in.Kind) == "" {
 		return TaskCredential{}, fmt.Errorf("credential requires role and kind")
 	}
-	return scanTaskCredential(d.QueryRow(`INSERT INTO task_credentials(
+	out, err := scanTaskCredential(d.QueryRow(`INSERT INTO task_credentials(
  task_id, role, kind, username, secret_cipher, secret_hint, endpoint, protocol,
  source_asset_id, source_fact_id, source_activity_id, secret_hash, health)
 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,COALESCE(NULLIF($13,''),'unknown'))
@@ -132,6 +132,11 @@ RETURNING `+taskCredentialCols,
 		in.TaskID, in.Role, in.Kind, in.Username, in.SecretCipher, in.SecretHint,
 		in.Endpoint, in.Protocol, in.SourceAssetID, in.SourceFactID, in.SourceActivityID,
 		in.SecretHash, in.Health))
+	if err != nil {
+		return out, err
+	}
+	d.noteCredentialUntested(out)
+	return out, nil
 }
 
 // GetTaskCredential returns one credential including its ciphertext. Callers

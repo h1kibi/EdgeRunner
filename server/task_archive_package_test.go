@@ -76,7 +76,9 @@ func TestTaskArchivePackageFilesRoundTrip(t *testing.T) {
 	if got, err := os.ReadFile(filepath.Join(extracted, filepath.FromSlash(pgdb.TaskArchiveLLMRecordsPath))); err != nil || !bytes.Equal(got, streamBody) {
 		t.Fatalf("streamed LLM archive payload=%q err=%v", got, err)
 	}
-	installed, err := installTaskArchiveFiles(dataDir, extracted, taskID, 1)
+	installed, err := installTaskArchiveFiles(dataDir, extracted, taskArchiveInstallTarget{
+		TaskID: 42, ExplorationID: explorationID, ArchiveID: 1,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,7 +177,9 @@ func TestTaskArchiveRestoreJournalRollsBackInterruptedInstall(t *testing.T) {
 	if err := os.WriteFile(source, []byte("evidence"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_, err := installTaskArchiveFiles(dataDir, extracted, "42", 11)
+	_, err := installTaskArchiveFiles(dataDir, extracted, taskArchiveInstallTarget{
+		TaskID: 42, ExplorationID: 73, ArchiveID: 11,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -203,6 +207,35 @@ func TestTaskArchiveRestoreJournalRollsBackInterruptedInstall(t *testing.T) {
 	}
 	if got, err := os.ReadFile(source); err != nil || string(got) != "evidence" {
 		t.Fatalf("restore source=%q err=%v", got, err)
+	}
+}
+
+// A package whose transcript set belongs to another exploration must not install,
+// even when its workspace directory matches the restoring task.
+func TestTaskArchiveRestoreRejectsForeignTranscript(t *testing.T) {
+	dataDir := t.TempDir()
+	extracted := filepath.Join(dataDir, "extract")
+	taskFile := filepath.Join(extracted, "files", "tasks", "42", "evidence.txt")
+	foreign := filepath.Join(extracted, "files", "transcripts", "exp74-worker-1.jsonl")
+	for path, body := range map[string]string{taskFile: "evidence", foreign: "foreign"} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, err := installTaskArchiveFiles(dataDir, extracted, taskArchiveInstallTarget{
+		TaskID: 42, ExplorationID: 73, ArchiveID: 9,
+	})
+	if err == nil {
+		t.Fatal("foreign transcript was accepted")
+	}
+	if _, statErr := os.Stat(filepath.Join(dataDir, "tasks", "42")); !os.IsNotExist(statErr) {
+		t.Fatalf("rejected restore still installed the task workspace: %v", statErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(dataDir, "transcripts", "exp74-worker-1.jsonl")); !os.IsNotExist(statErr) {
+		t.Fatalf("rejected restore still installed the foreign transcript: %v", statErr)
 	}
 }
 

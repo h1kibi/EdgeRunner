@@ -4,9 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -51,15 +54,16 @@ func (t *ToolSet) checkEgress(ctx context.Context, pivotName, host string, port 
 		return fmt.Errorf("出站保护未配置，已拒绝连接 %s:%d", host, port)
 	}
 	req := egress.CheckRequest{
-		TaskID:            t.taskID,
-		Host:              host,
-		Port:              port,
-		RawURL:            rawURL,
-		AllowBoundedProbe: bounded,
+		TaskID:             t.taskID,
+		Host:               host,
+		Port:               port,
+		RawURL:             rawURL,
+		AllowBoundedProbe:  bounded,
+		AutoPivotScope:     t.autoPivotScope,
+		PivotCloudMetadata: t.pivotCloudMetadata,
 	}
 	if pivotName != "" {
 		req.Mode = egress.ModePivot
-		req.AutoPivotScope = true
 		if t.footholds != nil && t.taskID > 0 {
 			if cidrs, err := t.footholds.ListActiveFootholdCIDRs(t.taskID, pivotName); err == nil {
 				req.FootholdCIDRs = cidrs
@@ -120,20 +124,116 @@ func hostPort(host string, port, fallback int) (string, int, error) {
 	return host, port, nil
 }
 
-// recordPivotFoothold upserts the task_footholds row for an opened session.
-func (t *ToolSet) recordPivotFoothold(ctx context.Context, sess *pivot.Session, assetID int64, privilege, targetHint string) {
+// openVerifiedBridge opens one HTTP bridge mode and proves the tunnel carries
+// bytes. A failed attempt is closed before returning so no session survives.
+func (t *ToolSet) openVerifiedBridge(ctx context.Context, base pivot.Spec, bridgeMode, verifyTarget string, auth pivot.Auth) (*pivot.Session, error) {
+	mode := strings.ToLower(strings.TrimSpace(bridgeMode))
+	if mode == "" || mode == pivot.BridgeModeAuto {
+		var failures []string
+		for _, candidate := range []string{pivot.BridgeModeFull, pivot.BridgeModeHalf, pivot.BridgeModeOneshot} {
+			sess, err := t.openVerifiedBridge(ctx, base, candidate, verifyTarget, auth)
+			if err == nil {
+				return sess, nil
+			}
+			failures = append(failures, err.Error())
+		}
+		return nil, fmt.Errorf("http_bridge 自动协商失败：%s", strings.Join(failures, "；"))
+	}
+	spec := base
+	spec.Mode, spec.BridgeMode = pivot.ModeHTTPBridge, mode
+	sess, err := t.pivots.OpenWithAuth(ctx, spec, auth)
+	if err != nil {
+		return nil, err
+	}
+	if err := pivot.VerifyTunnel(ctx, sess, verifyTarget, pivot.DefaultVerifyTimeout); err != nil {
+		_, _ = t.pivots.Close(sess.Name)
+		return nil, fmt.Errorf("%s 模式验证失败：%w", mode, err)
+	}
+	return sess, nil
+}
+
+// bridgeEgressTarget returns the host and port the host dials to reach the
+// bridge endpoint. The bridge URL is the only destination named by an HTTP
+// bridge, so it must be checked by the same outbound gate as every other dial.
+func bridgeEgressTarget(bridgeURL string) (string, int, error) {
+	u, err := url.Parse(strings.TrimSpace(bridgeURL))
+	if err != nil || u.Hostname() == "" {
+		return "", 0, fmt.Errorf("bridge_url 无效：%q", bridgeURL)
+	}
+	port := 0
+	if raw := u.Port(); raw != "" {
+		port, err = strconv.Atoi(raw)
+		if err != nil || port < 1 || port > 65535 {
+			return "", 0, fmt.Errorf("bridge_url 端口无效：%q", raw)
+		}
+	} else if strings.EqualFold(u.Scheme, "https") {
+		port = 443
+	} else {
+		port = 80
+	}
+	return u.Hostname(), port, nil
+}
+
+// defaultVerifyTarget picks the target-side loopback port that serves the bridge.
+// The bridge URL path is reachable on the same web server, so verifying that
+// port proves the tunnel without guessing an application port.
+func defaultVerifyTarget(bridgeURL string) string {
+	const fallback = "127.0.0.1:80"
+	u, err := url.Parse(strings.TrimSpace(bridgeURL))
+	if err != nil || u.Host == "" {
+		return fallback
+	}
+	port := u.Port()
+	if port == "" {
+		if strings.EqualFold(u.Scheme, "https") {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	return net.JoinHostPort("127.0.0.1", port)
+}
+
+func pivotSessionCapabilities(sess *pivot.Session) pivot.DriverCapabilities {
+	if sess == nil {
+		return pivot.DriverCapabilities{}
+	}
+	if reporter, ok := sess.Driver().(pivot.CapabilityReporter); ok {
+		return reporter.Capabilities()
+	}
+	return pivot.DriverCapabilities{
+		HealthStatus:      sess.HealthStatus,
+		TransportMode:     sess.TransportMode,
+		SupportsStreaming: sess.SupportsStreaming,
+		HealthDetail:      sess.HealthDetail,
+	}
+}
+
+// recordPivotFoothold persists the task_footholds row for an opened session.
+func (t *ToolSet) recordPivotFoothold(sess *pivot.Session, assetID int64, privilege, targetHint string) error {
 	if t.footholds == nil || t.taskID <= 0 || assetID <= 0 || sess == nil {
-		return
+		return nil
 	}
 	if strings.TrimSpace(privilege) == "" {
 		privilege = "user"
 	}
-	_, _ = t.footholds.UpsertTaskFoothold(dbTaskFoothold(t.taskID, assetID, sess, privilege, targetHint))
+	if _, err := t.footholds.UpsertTaskFoothold(dbTaskFoothold(t.taskID, assetID, sess, privilege, targetHint)); err != nil {
+		log.Printf("[egress] 台账写入失败 task_id=%d session_id=%d", t.taskID, sess.ID)
+		return err
+	}
+	return nil
 }
 
 func dbTaskFoothold(taskID, assetID int64, sess *pivot.Session, privilege, note string) db.TaskFoothold {
+	kind := sess.Mode
+	switch sess.Mode {
+	case pivot.ModeHTTPBridge:
+		kind = "webshell"
+	case pivot.ModePortForward:
+		kind = "rce_shell"
+	}
 	return db.TaskFoothold{
-		TaskID: taskID, AssetID: assetID, Kind: sess.Mode, Privilege: privilege,
+		TaskID: taskID, AssetID: assetID, Kind: kind, Privilege: privilege,
 		PivotName: sess.Name, State: "active", HealthNote: note,
 	}
 }
@@ -142,12 +242,16 @@ func dbTaskFoothold(taskID, assetID int64, sess *pivot.Session, privilege, note 
 // included only through pivot_env, never in listings.
 func sessionSummary(s pivot.Session, footholds []db.TaskFoothold) map[string]any {
 	m := map[string]any{
-		"name":       s.Name,
-		"mode":       s.Mode,
-		"index":      s.Index,
-		"healthy":    s.Healthy,
-		"rtt_ms":     s.RTT.Milliseconds(),
-		"started_at": s.StartedAt.UTC().Format(time.RFC3339),
+		"name":               s.Name,
+		"mode":               s.Mode,
+		"index":              s.Index,
+		"healthy":            s.Healthy,
+		"rtt_ms":             s.RTT.Milliseconds(),
+		"started_at":         s.StartedAt.UTC().Format(time.RFC3339),
+		"health_status":      s.HealthStatus,
+		"transport_mode":     s.TransportMode,
+		"supports_streaming": s.SupportsStreaming,
+		"health_detail":      s.HealthDetail,
 	}
 	for _, f := range footholds {
 		if f.PivotName == s.Name {
@@ -177,7 +281,7 @@ func (t *ToolSet) pivotOpen() actool.CoreTool {
 		"建立一个任务级跳板会话（ssh / http_bridge / port_forward），随后 pivot_env 给出外部 CLI 的 socks5h 地址，net_probe / ssh_exec / db_inspect / tcp_send / http_request / python_exec 可传 pivot 复用同一出口。凭据只按 credential_id 从任务账本解密；指定 asset_id 时同步登记 task_footholds。",
 		obj(map[string]any{
 			"name":          str("跳板名称，任务内唯一"),
-			"mode":          map[string]any{"type": "string", "enum": []string{pivot.ModeSSH, pivot.ModeHTTPBridge, pivot.ModePortForward}, "description": "通道类型"},
+			"mode":          map[string]any{"type": "string", "enum": []string{pivot.ModeAuto, pivot.ModeSSH, pivot.ModeHTTPBridge, pivot.ModePortForward}, "description": "通道类型；auto 按可用输入依次尝试 ssh、http_bridge、port_forward"},
 			"via_pivot":     str("上级跳板名称（多级内网时填写）"),
 			"host":          str("跳板主机或端口转发目标"),
 			"port":          intp("跳板端口"),
@@ -188,6 +292,8 @@ func (t *ToolSet) pivotOpen() actool.CoreTool {
 			"bridge_url":    str("HTTP 桥接地址（mode=http_bridge）"),
 			"bridge_token":  str("桥接令牌（mode=http_bridge）"),
 			"bridge_lang":   str("桥接语言：php/jsp/aspx/node/python"),
+			"bridge_mode":   map[string]any{"type": "string", "enum": []string{pivot.BridgeModeAuto, pivot.BridgeModeFull, pivot.BridgeModeHalf, pivot.BridgeModeOneshot}, "description": "桥接传输模式；auto 按 full→half→oneshot 协商（未指定时同 auto），oneshot 仅 php 模板、HTTP 与短探测；half 为半双工有状态通道"},
+			"verify_target": str("会话建立后的隧道验证目标 host:port，默认 127.0.0.1:80"),
 			"target_hint":   str("目标侧提示，用于选择回连地址与登记说明"),
 		}, "name", "mode"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
@@ -210,6 +316,8 @@ func (t *ToolSet) pivotOpen() actool.CoreTool {
 				BridgeURL    string `json:"bridge_url"`
 				BridgeToken  string `json:"bridge_token"`
 				BridgeLang   string `json:"bridge_lang"`
+				BridgeMode   string `json:"bridge_mode"`
+				VerifyTarget string `json:"verify_target"`
 				TargetHint   string `json:"target_hint"`
 			}
 			if err := json.Unmarshal(in, &a); err != nil {
@@ -222,15 +330,9 @@ func (t *ToolSet) pivotOpen() actool.CoreTool {
 			mode := strings.TrimSpace(a.Mode)
 			host := strings.TrimSpace(a.Host)
 			port := a.Port
-			if mode == pivot.ModeSSH || mode == pivot.ModePortForward {
-				var err error
-				host, port, err = hostPort(host, port, map[bool]int{true: 22}[mode == pivot.ModeSSH])
-				if err != nil {
-					return actool.Errorf(err.Error()), nil
-				}
-			}
-			if err := t.checkEgress(ctx, strings.TrimSpace(a.ViaPivot), host, port, "", false); err != nil {
-				return actool.Errorf("pivot_open 被出站检查拒绝：" + err.Error()), nil
+			verifyTarget := strings.TrimSpace(a.VerifyTarget)
+			if verifyTarget == "" {
+				verifyTarget = defaultVerifyTarget(a.BridgeURL)
 			}
 			auth := pivot.Auth{}
 			if a.CredentialID > 0 {
@@ -247,26 +349,127 @@ func (t *ToolSet) pivotOpen() actool.CoreTool {
 					auth.Password = secret
 				}
 			}
-			spec := pivot.Spec{
-				Name: name, Mode: mode, ViaPivot: strings.TrimSpace(a.ViaPivot),
-				Host: host, Port: port, User: strings.TrimSpace(a.User),
-				BridgeURL: a.BridgeURL, BridgeToken: a.BridgeToken, BridgeLang: a.BridgeLang,
+			base := pivot.Spec{
+				Name: name, ViaPivot: strings.TrimSpace(a.ViaPivot),
+				User: strings.TrimSpace(a.User), BridgeURL: strings.TrimSpace(a.BridgeURL),
+				BridgeToken: a.BridgeToken, BridgeLang: a.BridgeLang,
 				TargetHint: a.TargetHint,
 			}
-			sess, err := t.pivots.OpenWithAuth(ctx, spec, auth)
-			if err != nil {
-				return actool.Errorf("建立跳板失败：" + err.Error()), nil
+			finish := func(sess *pivot.Session) (actool.Result, error) {
+				if err := t.recordPivotFoothold(sess, a.AssetID, a.Privilege, a.TargetHint); err != nil {
+					_, _ = t.pivots.Close(sess.Name)
+					return actool.Errorf("台账写入失败，未保留会话"), nil
+				}
+				caps := pivotSessionCapabilities(sess)
+				return jsonResult(map[string]any{
+					"pivot_id":           sess.ID,
+					"name":               sess.Name,
+					"index":              sess.Index,
+					"healthy":            sess.Healthy,
+					"rtt_ms":             sess.RTT.Milliseconds(),
+					"health_status":      caps.HealthStatus,
+					"transport_mode":     caps.TransportMode,
+					"supports_streaming": caps.SupportsStreaming,
+					"health_detail":      caps.HealthDetail,
+					"note":               "内部 Go 工具传 pivot=" + sess.Name + "；外部 CLI 用 pivot_env 取 socks5h 地址",
+				})
 			}
-			t.recordPivotFoothold(ctx, sess, a.AssetID, a.Privilege, a.TargetHint)
-			return jsonResult(map[string]any{
-				"pivot_id":     sess.ID,
-				"name":         sess.Name,
-				"index":        sess.Index,
-				"local_socks5": sess.InternalProxyURL(),
-				"healthy":      sess.Healthy,
-				"rtt_ms":       sess.RTT.Milliseconds(),
-				"note":         "内部 Go 工具传 pivot=" + sess.Name + "；外部 CLI 用 pivot_env 取 socks5h 地址",
-			})
+			open := func(spec pivot.Spec) (*pivot.Session, error) {
+				return t.pivots.OpenWithAuth(ctx, spec, auth)
+			}
+
+			switch mode {
+			case pivot.ModeAuto:
+				var failures []string
+				if a.CredentialID > 0 && host != "" {
+					h, p, err := hostPort(host, port, 22)
+					if err != nil {
+						failures = append(failures, "ssh: "+err.Error())
+					} else if checkErr := t.checkEgress(ctx, base.ViaPivot, h, p, "", false); checkErr != nil {
+						failures = append(failures, "ssh: "+checkErr.Error())
+					} else {
+						spec := base
+						spec.Mode, spec.Host, spec.Port = pivot.ModeSSH, h, p
+						sess, err := open(spec)
+						if err == nil {
+							return finish(sess)
+						}
+						failures = append(failures, "ssh: "+err.Error())
+					}
+				}
+				if base.BridgeURL != "" {
+					bh, bp, berr := bridgeEgressTarget(base.BridgeURL)
+					if berr != nil {
+						failures = append(failures, "http_bridge: "+berr.Error())
+					} else if checkErr := t.checkEgress(ctx, base.ViaPivot, bh, bp, base.BridgeURL, false); checkErr != nil {
+						failures = append(failures, "http_bridge: "+checkErr.Error())
+					} else if sess, err := t.openVerifiedBridge(ctx, base, a.BridgeMode, verifyTarget, auth); err == nil {
+						return finish(sess)
+					} else {
+						failures = append(failures, err.Error())
+					}
+				}
+				if host != "" && port > 0 {
+					h, p, err := hostPort(host, port, 0)
+					if err != nil {
+						failures = append(failures, "port_forward: "+err.Error())
+					} else if checkErr := t.checkEgress(ctx, base.ViaPivot, h, p, "", false); checkErr != nil {
+						failures = append(failures, "port_forward: "+checkErr.Error())
+					} else {
+						spec := base
+						spec.Mode, spec.Host, spec.Port = pivot.ModePortForward, h, p
+						sess, err := open(spec)
+						if err == nil {
+							return finish(sess)
+						}
+						failures = append(failures, "port_forward: "+err.Error())
+					}
+				}
+				if len(failures) == 0 {
+					return actool.Errorf("auto 模式没有可用输入：需要 credential_id+host、bridge_url 或 host+port"), nil
+				}
+				return actool.Errorf("自动建立跳板失败：" + strings.Join(failures, "；")), nil
+			case pivot.ModeSSH, pivot.ModePortForward:
+				var err error
+				host, port, err = hostPort(host, port, map[bool]int{true: 22}[mode == pivot.ModeSSH])
+				if err != nil {
+					return actool.Errorf(err.Error()), nil
+				}
+				if err := t.checkEgress(ctx, base.ViaPivot, host, port, "", false); err != nil {
+					return actool.Errorf("pivot_open 被出站检查拒绝：" + err.Error()), nil
+				}
+				spec := base
+				spec.Mode, spec.Host, spec.Port = mode, host, port
+				sess, err := open(spec)
+				if err != nil {
+					return actool.Errorf("建立跳板失败：" + err.Error()), nil
+				}
+				return finish(sess)
+			case pivot.ModeHTTPBridge:
+				bh, bp, err := bridgeEgressTarget(base.BridgeURL)
+				if err != nil {
+					return actool.Errorf(err.Error()), nil
+				}
+				if err := t.checkEgress(ctx, base.ViaPivot, bh, bp, base.BridgeURL, false); err != nil {
+					return actool.Errorf("pivot_open 被出站检查拒绝：" + err.Error()), nil
+				}
+				sess, err := t.openVerifiedBridge(ctx, base, a.BridgeMode, verifyTarget, auth)
+				if err != nil {
+					return actool.Errorf("建立跳板失败：" + err.Error()), nil
+				}
+				return finish(sess)
+			default:
+				if err := t.checkEgress(ctx, base.ViaPivot, host, port, "", false); err != nil {
+					return actool.Errorf("pivot_open 被出站检查拒绝：" + err.Error()), nil
+				}
+				spec := base
+				spec.Mode, spec.Host, spec.Port = mode, host, port
+				sess, err := open(spec)
+				if err != nil {
+					return actool.Errorf("建立跳板失败：" + err.Error()), nil
+				}
+				return finish(sess)
+			}
 		})
 }
 
@@ -309,6 +512,20 @@ func (t *ToolSet) pivotClose() actool.CoreTool {
 			if name == "" {
 				return actool.Errorf("name 不能为空"), nil
 			}
+			if _, exists := t.pivots.Get(name); !exists {
+				if t.footholds != nil && t.taskID > 0 {
+					rows, err := t.footholds.ListTaskFootholds(t.taskID)
+					if err == nil {
+						for _, row := range rows {
+							if row.PivotName == name {
+								_ = t.footholds.UpdateTaskFootholdState(t.taskID, name, "lost", "会话已回收")
+								return jsonResult(map[string]any{"closed": name, "already_closed": true})
+							}
+						}
+					}
+				}
+				return actool.Errorf("跳板不存在：" + name), nil
+			}
 			stats, err := t.pivots.Close(name)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
@@ -325,7 +542,7 @@ func (t *ToolSet) pivotBridge() actool.CoreTool {
 		"生成到期限定的 HTTP 桥接模板（php/jsp/aspx/node/python），写入任务共享 scripts 目录并返回部署说明。令牌只存在于生成文件中，不回显到工具输出与活动记录。",
 		obj(map[string]any{
 			"lang": str("桥接语言：php/jsp/aspx/node/python"),
-			"mode": str("桥接模式：full/half/classic，默认 half"),
+			"mode": map[string]any{"type": "string", "enum": []string{pivot.BridgeModeFull, pivot.BridgeModeHalf, pivot.BridgeModeOneshot}, "description": "桥接模式：full、half 或 oneshot，默认 full"},
 			"path": str("目标侧部署路径（可选）"),
 		}, "lang"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
@@ -394,19 +611,132 @@ func (t *ToolSet) pivotEnv() actool.CoreTool {
 		})
 }
 
+func (t *ToolSet) footholdReport() actool.CoreTool {
+	return writeTool("foothold_report",
+		"记录立足点只读首检结果：self_ips（本机接口地址，禁止当作外部横向目标）、gateway_ips（默认路由网关，资产标记 network_role=gateway 并降权）、interface_cidrs（接口配置观测）与 probed_cidrs（真实响应观测，单地址按 /32 记）。只写观测，不产生任务授权。",
+		obj(map[string]any{
+			"pivot":           str("立足点名称（pivot_open 的 name）"),
+			"self_ips":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "本机接口 IPv4/IPv6 地址"},
+			"gateway_ips":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "默认路由网关地址"},
+			"interface_cidrs": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "接口配置中的 CIDR（仅描述配置，不代表整段可达）"},
+			"probed_cidrs":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "实际收到响应的地址/网段；单个 IPv4 只记 /32"},
+			"note":            str("可选说明，写入 health_note"),
+		}, "pivot"),
+		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+			if t.footholds == nil || t.taskID <= 0 {
+				return actool.Errorf("foothold_report 需要任务立足点台账；当前运行未配置"), nil
+			}
+			var a struct {
+				Pivot          string   `json:"pivot"`
+				SelfIPs        []string `json:"self_ips"`
+				GatewayIPs     []string `json:"gateway_ips"`
+				InterfaceCIDRs []string `json:"interface_cidrs"`
+				ProbedCIDRs    []string `json:"probed_cidrs"`
+				Note           string   `json:"note"`
+			}
+			if err := json.Unmarshal(in, &a); err != nil {
+				return actool.Errorf("foothold_report 参数不是合法 JSON：" + err.Error()), nil
+			}
+			pivot := strings.TrimSpace(a.Pivot)
+			if pivot == "" {
+				return actool.Errorf("pivot 不能为空"), nil
+			}
+			rows, err := t.footholds.ListTaskFootholds(t.taskID)
+			if err != nil {
+				return actool.Errorf("读取立足点失败：" + err.Error()), nil
+			}
+			var existing *db.TaskFoothold
+			for i := range rows {
+				if rows[i].PivotName == pivot {
+					existing = &rows[i]
+					break
+				}
+			}
+			if existing == nil {
+				return actool.Errorf(fmt.Sprintf("立足点 %q 不存在或不属于当前任务", pivot)), nil
+			}
+			nics := make([]db.InternalNIC, 0, len(a.InterfaceCIDRs))
+			for _, cidr := range a.InterfaceCIDRs {
+				cidr = strings.TrimSpace(cidr)
+				if cidr == "" {
+					continue
+				}
+				nics = append(nics, db.InternalNIC{CIDR: cidr, Source: "interface"})
+			}
+			state := existing.State
+			if state == "" {
+				state = "active"
+			}
+			updated, err := t.footholds.UpsertTaskFoothold(db.TaskFoothold{
+				TaskID: t.taskID, AssetID: existing.AssetID, Kind: existing.Kind,
+				Privilege: existing.Privilege, PivotName: pivot, State: state,
+				HealthNote: strings.TrimSpace(a.Note), SelfIPs: a.SelfIPs,
+				GatewayIPs: a.GatewayIPs, InternalNICs: nics,
+			})
+			if err != nil {
+				return actool.Errorf("写入立足点首检失败：" + err.Error()), nil
+			}
+			probed := 0
+			for _, cidr := range a.ProbedCIDRs {
+				cidr = strings.TrimSpace(cidr)
+				if cidr == "" {
+					continue
+				}
+				// A single responding address is an observation of that host only.
+				if ip := net.ParseIP(cidr); ip != nil {
+					if ip.To4() != nil {
+						cidr = ip.String() + "/32"
+					} else {
+						cidr = ip.String() + "/128"
+					}
+				}
+				if err := t.footholds.AppendFootholdProbedCIDR(t.taskID, pivot, cidr); err != nil {
+					return actool.Errorf("写入可达观测失败：" + err.Error()), nil
+				}
+				probed++
+			}
+			gateways := 0
+			if t.as != nil && len(a.GatewayIPs) > 0 {
+				zone, via, viaFoothold := t.footholdZone(pivot)
+				for _, gateway := range a.GatewayIPs {
+					gateway = strings.TrimSpace(gateway)
+					if gateway == "" {
+						continue
+					}
+					if _, err := t.as.UpsertIP(db.UpsertIPReq{
+						IP: gateway, TaskID: t.taskID, NetworkZone: zone,
+						ViaAssetID: via, ViaFootholdID: viaFoothold,
+					}); err != nil {
+						return actool.Errorf("登记网关资产失败：" + err.Error()), nil
+					}
+				}
+				n, err := t.as.MarkNetworkRole(t.taskID, a.GatewayIPs, "gateway")
+				if err != nil {
+					return actool.Errorf("标记网关资产失败：" + err.Error()), nil
+				}
+				gateways = int(n)
+			}
+			return jsonResult(map[string]any{
+				"pivot": pivot, "self_ips": updated.SelfIPs, "gateway_ips": updated.GatewayIPs,
+				"gateway_assets_tagged": gateways, "probed_cidrs": probed,
+				"reachable_cidrs": internalNICCIDRs(updated.InternalNICs),
+				"note":            "观测只描述配置与真实响应，不改变任务授权；网关资产在规划中降权，deep 意图需明确证据。",
+			})
+		})
+}
+
 // IntranetTools returns the new single-round intranet capability set. None of
 // these are bound by default outside worker/pentest; AllDomainTools includes them
 // so the server registry and the nil-store invariant cover every one.
 func (t *ToolSet) IntranetTools() []actool.CoreTool {
 	tools := []actool.CoreTool{
-		t.pivotOpen(), t.pivotList(), t.pivotClose(), t.pivotBridge(), t.pivotEnv(),
+		t.pivotOpen(), t.pivotList(), t.pivotClose(), t.pivotBridge(), t.pivotEnv(), t.footholdReport(),
 		t.netContext(), t.netProbe(),
 		t.sshExec(),
 		t.dbInspect(),
 		t.tcpSend(),
 		t.listenerStart(), t.listenerSessions(), t.listenerStop(),
 		t.credentialList(), t.credentialAdd(), t.sessionLogin(),
-		t.webRecon(),
 	}
 	return tools
 }

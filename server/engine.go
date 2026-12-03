@@ -1541,6 +1541,12 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 			humanHandoff = true
 		}
 	}
+	// The worker returned; checkpointing, candidate reconciliation and the terminal
+	// state write are the fifth bucket. Mark the window before that work so it is
+	// measured as settlement rather than attributed to active execution.
+	if markErr := t.Store.MarkIntentSettling(intent.ID); markErr != nil {
+		log.Printf("[worker %s] task %s 意图 #%d 记录收尾阶段失败: %v", name, t.ID, intent.ID, markErr)
+	}
 	// Restore the sticky flag for the settlement decision below.
 	if humanHandoff {
 		wrote.HumanNeeded = true

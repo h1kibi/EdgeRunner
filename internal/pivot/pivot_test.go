@@ -1,6 +1,7 @@
 package pivot
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -9,16 +10,21 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/internal/egress"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/net/proxy"
@@ -214,10 +220,13 @@ func startEchoServer(t *testing.T) net.Listener {
 	return listener
 }
 
+var testLoopbackAllow = db.AssetInterceptRule{Action: "allow", Enabled: true, Kind: "exact_ip", Pattern: "127.0.0.1"}
+
 func newTestManager(t *testing.T) *Manager {
 	t.Helper()
 	manager := NewManager(Config{
 		Guard:       egress.NewGuard(),
+		AllowRules:  []db.AssetInterceptRule{testLoopbackAllow, {Action: "allow", Enabled: true, Kind: "exact_domain", Pattern: "internal.invalid"}},
 		HostKeys:    NewHostKeyStore(""),
 		IdleTimeout: time.Hour,
 	})
@@ -471,6 +480,27 @@ func newBridgeTestServer(t *testing.T, token string) *bridgeTestServer {
 		case "ping":
 			w.WriteHeader(http.StatusOK)
 			_, _ = io.WriteString(w, "ok")
+		case "oneshot":
+			upstream, err := net.DialTimeout("tcp", target, 3*time.Second)
+			if err != nil {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			payload, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+			if err != nil {
+				_ = upstream.Close()
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if len(payload) > 0 {
+				_, _ = upstream.Write(payload)
+			}
+			if tcp, ok := upstream.(*net.TCPConn); ok {
+				_ = tcp.CloseWrite()
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.Copy(w, upstream)
+			_ = upstream.Close()
 		case "connect":
 			upstream, err := net.DialTimeout("tcp", target, 3*time.Second)
 			if err != nil {
@@ -550,6 +580,10 @@ func TestHTTPBridgeTunnelAndAuth(t *testing.T) {
 	if string(buf) != "bridge" {
 		t.Fatalf("bridge echo = %q", buf)
 	}
+	caps := session.Driver().(CapabilityReporter).Capabilities()
+	if caps.HealthStatus != HealthAlive || caps.SupportsStreaming == nil || !*caps.SupportsStreaming {
+		t.Fatalf("streaming capabilities = %+v", caps)
+	}
 
 	request, _ := http.NewRequest(http.MethodPost, bridge.server.URL, strings.NewReader(""))
 	request.Header.Set(bridge.header, SignBridgeRequest("wrong-token", time.Now().Add(time.Minute), "ping", ""))
@@ -578,7 +612,8 @@ func TestGenerateBridgeTemplates(t *testing.T) {
 		if strings.Contains(content, "__BRIDGE_") {
 			t.Fatalf("%s has unreplaced placeholder", lang)
 		}
-		if strings.Contains(strings.ToLower(content), "artex") {
+		lowerContent := strings.ReplaceAll(strings.ToLower(content), "artex_half_", "")
+		if strings.Contains(lowerContent, "artex") {
 			t.Fatalf("%s contains platform literal", lang)
 		}
 		if !strings.Contains(content, bridge.Token) {
@@ -600,12 +635,24 @@ func TestGenerateBridgeTemplates(t *testing.T) {
 	if _, err := GenerateBridge(BridgeOptions{Lang: "perl"}); err == nil {
 		t.Fatal("unsupported language accepted")
 	}
-	php, err := GenerateBridge(BridgeOptions{Lang: "php", Mode: BridgeModeClassic, Expires: time.Now().Add(time.Hour)})
+	php, err := GenerateBridge(BridgeOptions{Lang: "php", Expires: time.Now().Add(time.Hour)})
 	if err != nil {
-		t.Fatalf("generate php: %v", err)
+		t.Fatalf("generate php default mode: %v", err)
 	}
-	if !strings.Contains(string(php.Content), "classic") {
-		t.Fatal("mode not rendered")
+	if php.Mode != BridgeModeFull || !strings.Contains(string(php.Content), BridgeModeFull) {
+		t.Fatalf("default mode = %q", php.Mode)
+	}
+	half, err := GenerateBridge(BridgeOptions{Lang: "php", Mode: BridgeModeHalf, Expires: time.Now().Add(time.Hour)})
+	if err != nil {
+		t.Fatalf("generate half: %v", err)
+	}
+	for _, action := range []string{"half_down", "half_up", "half_close", "artex_half_"} {
+		if !strings.Contains(string(half.Content), action) {
+			t.Fatalf("half template missing %q", action)
+		}
+	}
+	if _, err := GenerateBridge(BridgeOptions{Lang: "php", Mode: "classic"}); err == nil || !strings.Contains(err.Error(), "尚未实现") {
+		t.Fatalf("classic mode was not rejected: %v", err)
 	}
 }
 
@@ -655,6 +702,7 @@ func TestDisconnectIsolation(t *testing.T) {
 	degraded := make(chan Session, 1)
 	manager := NewManager(Config{
 		Guard:       egress.NewGuard(),
+		AllowRules:  []db.AssetInterceptRule{testLoopbackAllow},
 		HostKeys:    NewHostKeyStore(""),
 		IdleTimeout: time.Hour,
 		OnDegraded:  func(session Session) { degraded <- session },
@@ -696,6 +744,7 @@ func TestDisconnectIsolation(t *testing.T) {
 	degradedHealthy := make(chan Session, 1)
 	managerHealthy := NewManager(Config{
 		Guard:       egress.NewGuard(),
+		AllowRules:  []db.AssetInterceptRule{testLoopbackAllow},
 		HostKeys:    NewHostKeyStore(""),
 		IdleTimeout: time.Hour,
 		OnDegraded:  func(session Session) { degradedHealthy <- session },
@@ -732,7 +781,7 @@ func TestDisconnectIsolation(t *testing.T) {
 	}
 
 	refusal := &scriptedDriver{max: 4, dialErr: &connectionRefusedError{err: errors.New("refused")}}
-	manager2 := NewManager(Config{Guard: egress.NewGuard(), HostKeys: NewHostKeyStore(""), IdleTimeout: time.Hour})
+	manager2 := NewManager(Config{Guard: egress.NewGuard(), HostKeys: NewHostKeyStore(""), IdleTimeout: time.Hour, AllowRules: []db.AssetInterceptRule{testLoopbackAllow}})
 	t.Cleanup(manager2.Shutdown)
 	manager2.SetDriverFactory(func(Spec) (Driver, error) { return refusal, nil })
 	session2, err := manager2.OpenWithAuth(context.Background(), Spec{
@@ -814,5 +863,535 @@ func TestManagerListAndClose(t *testing.T) {
 	}
 	if _, err := manager.Close("one"); err == nil {
 		t.Fatal("second close should fail")
+	}
+}
+
+func TestSOCKSPolicyDenialAudited(t *testing.T) {
+	echo := startEchoServer(t)
+	addr := echo.Addr().(*net.TCPAddr)
+	const privateNote = "audit-test-sensitive-rule-note"
+	manager := NewManager(Config{TaskID: 17, BlockRules: []db.AssetInterceptRule{{
+		ID: 31, Action: "block", Kind: "exact_ip", Pattern: addr.IP.String(), Note: privateNote, Enabled: true,
+	}}})
+	t.Cleanup(manager.Shutdown)
+	session, err := manager.OpenWithAuth(t.Context(), Spec{
+		Name: "policy-denial", Mode: ModePortForward, Host: addr.IP.String(), Port: addr.Port,
+	}, Auth{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	logFile, err := os.Create(filepath.Join(t.TempDir(), "egress.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := log.Writer()
+	log.SetOutput(logFile)
+	t.Cleanup(func() {
+		log.SetOutput(previous)
+		_ = logFile.Close()
+	})
+
+	conn, err := dialProxy(t, session, addr.String())
+	if conn != nil {
+		_ = conn.Close()
+	}
+	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "connection not allowed by ruleset") {
+		t.Fatalf("expected SOCKS5 policy denial, got %v", err)
+	}
+	if got := session.Stats().Denied; got != 1 {
+		t.Fatalf("denied = %d, want 1", got)
+	}
+	data, err := os.ReadFile(logFile.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := string(data)
+	for _, field := range []string{"task_id=17 ", "session_id=1 ", "request_id=1 ", "reply=0x02 ", "reason=block_rule ", "rule_id=31"} {
+		if !strings.Contains(line, field) {
+			t.Errorf("audit missing %q", field)
+		}
+	}
+	if strings.Contains(line, privateNote) || strings.Contains(line, session.token) || strings.Contains(line, addr.String()) {
+		t.Fatal("audit includes sensitive rule text, session token or raw target")
+	}
+}
+
+// newBufferingProxy emulates a reverse proxy that waits for the whole request
+// body before forwarding: a chunked streaming handshake never reaches the
+// bridge, while a Content-Length request does.
+func newBufferingProxy(t *testing.T, upstream string) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		request, err := http.NewRequestWithContext(r.Context(), r.Method, upstream+r.URL.RequestURI(), bytes.NewReader(body))
+		if err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		for key, values := range r.Header {
+			for _, value := range values {
+				request.Header.Add(key, value)
+			}
+		}
+		response, err := http.DefaultClient.Do(request)
+		if err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		defer response.Body.Close()
+		for key, values := range response.Header {
+			for _, value := range values {
+				w.Header().Add(key, value)
+			}
+		}
+		w.WriteHeader(response.StatusCode)
+		flusher, _ := w.(http.Flusher)
+		if flusher != nil {
+			flusher.Flush()
+		}
+		buffer := make([]byte, 32*1024)
+		for {
+			n, readErr := response.Body.Read(buffer)
+			if n > 0 {
+				if _, writeErr := w.Write(buffer[:n]); writeErr != nil {
+					break
+				}
+				if flusher != nil {
+					flusher.Flush()
+				}
+			}
+			if readErr != nil {
+				break
+			}
+		}
+	}))
+}
+
+func TestHTTPBridgeStreamingFailsBoundedBehindBufferingProxy(t *testing.T) {
+	echo := startEchoServer(t)
+	token := "buffered-token-123456"
+	bridge := newBridgeTestServer(t, token)
+	defer bridge.server.Close()
+	proxy := newBufferingProxy(t, bridge.server.URL)
+	defer proxy.Close()
+
+	manager := newTestManager(t)
+	session, err := manager.OpenWithAuth(context.Background(), Spec{
+		Name:        "buffered",
+		Mode:        ModeHTTPBridge,
+		BridgeURL:   proxy.URL,
+		BridgeToken: token,
+		BridgeLang:  "php",
+	}, Auth{})
+	if err != nil {
+		t.Fatalf("open bridge: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 700*time.Millisecond)
+	defer cancel()
+	conn, err := session.Driver().DialContext(ctx, "tcp", echo.Addr().String())
+	if err == nil {
+		_ = conn.Close()
+		t.Fatal("streaming handshake unexpectedly succeeded behind a buffering proxy")
+	}
+	if ctx.Err() == nil {
+		t.Fatalf("streaming handshake did not honor the caller deadline: %v", err)
+	}
+}
+
+func TestHTTPBridgeOneshotSurvivesBufferingProxy(t *testing.T) {
+	echo := startEchoServer(t)
+	token := "oneshot-token-123456"
+	bridge := newBridgeTestServer(t, token)
+	defer bridge.server.Close()
+	proxy := newBufferingProxy(t, bridge.server.URL)
+	defer proxy.Close()
+
+	manager := newTestManager(t)
+	session, err := manager.OpenWithAuth(context.Background(), Spec{
+		Name:        "oneshot",
+		Mode:        ModeHTTPBridge,
+		BridgeURL:   proxy.URL,
+		BridgeToken: token,
+		BridgeLang:  "php",
+		BridgeMode:  BridgeModeOneshot,
+	}, Auth{})
+	if err != nil {
+		t.Fatalf("open bridge: %v", err)
+	}
+	if session.TransportMode != BridgeModeOneshot {
+		t.Fatalf("transport mode = %q", session.TransportMode)
+	}
+	conn, err := session.Driver().DialContext(context.Background(), "tcp", echo.Addr().String())
+	if err != nil {
+		t.Fatalf("oneshot dial: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := conn.Write([]byte("oneshot")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if err := conn.(interface{ CloseWrite() error }).CloseWrite(); err != nil {
+		t.Fatalf("close write: %v", err)
+	}
+	buf := make([]byte, len("oneshot"))
+	if _, err := io.ReadFull(conn, buf); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if string(buf) != "oneshot" {
+		t.Fatalf("echo = %q", buf)
+	}
+}
+
+func startPHPBridgeServer(t *testing.T, content []byte) string {
+	t.Helper()
+	if _, err := exec.LookPath("php"); err != nil {
+		t.Skip("php unavailable")
+	}
+	dir := t.TempDir()
+	name := "bridge.php"
+	if err := os.WriteFile(filepath.Join(dir, name), content, 0o600); err != nil {
+		t.Fatalf("write bridge: %v", err)
+	}
+	probe, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve port: %v", err)
+	}
+	addr := probe.Addr().String()
+	_ = probe.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	cmd := exec.CommandContext(ctx, "php", "-S", addr, "-t", dir)
+	cmd.Stdout = io.Discard
+	cmd.Stderr = io.Discard
+	if err := cmd.Start(); err != nil {
+		cancel()
+		t.Fatalf("start php: %v", err)
+	}
+	t.Cleanup(func() {
+		cancel()
+		_ = cmd.Wait()
+	})
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		conn, dialErr := net.DialTimeout("tcp", addr, 200*time.Millisecond)
+		if dialErr == nil {
+			_ = conn.Close()
+			return "http://" + addr + "/" + name
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("php bridge did not start on %s", addr)
+	return ""
+}
+
+func TestHTTPBridgeRealPHPOneshotBehindBufferingProxy(t *testing.T) {
+	bridge, err := GenerateBridge(BridgeOptions{Lang: "php", Mode: BridgeModeOneshot})
+	if err != nil {
+		t.Fatalf("generate: %v", err)
+	}
+	url := startPHPBridgeServer(t, bridge.Content)
+	proxy := newBufferingProxy(t, strings.TrimSuffix(url, "/bridge.php"))
+	defer proxy.Close()
+	echo := startEchoServer(t)
+
+	manager := newTestManager(t)
+	session, err := manager.OpenWithAuth(context.Background(), Spec{
+		Name:        "php-oneshot",
+		Mode:        ModeHTTPBridge,
+		BridgeURL:   url,
+		BridgeToken: bridge.Token,
+		BridgeLang:  "php",
+		BridgeMode:  BridgeModeOneshot,
+	}, Auth{})
+	if err != nil {
+		t.Fatalf("open bridge: %v", err)
+	}
+	conn, err := session.Driver().DialContext(context.Background(), "tcp", echo.Addr().String())
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	if _, err := conn.Write([]byte("php-oneshot")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if err := conn.(interface{ CloseWrite() error }).CloseWrite(); err != nil {
+		t.Fatalf("close write: %v", err)
+	}
+	buf := make([]byte, len("php-oneshot"))
+	if _, err := io.ReadFull(conn, buf); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if string(buf) != "php-oneshot" {
+		t.Fatalf("echo = %q", buf)
+	}
+	if err := session.Driver().Healthy(context.Background()); err != nil {
+		t.Fatalf("healthy: %v", err)
+	}
+	caps := session.Driver().(CapabilityReporter).Capabilities()
+	if caps.HealthStatus != HealthAlive || caps.SupportsStreaming == nil || *caps.SupportsStreaming {
+		t.Fatalf("oneshot capabilities = %+v", caps)
+	}
+
+	// The same buffering proxy breaks the streaming mode, and the failure must be
+	// bounded by the caller's deadline rather than hanging on the proxy.
+	streaming, err := GenerateBridge(BridgeOptions{Lang: "php", Mode: BridgeModeFull})
+	if err != nil {
+		t.Fatalf("generate streaming: %v", err)
+	}
+	streamURL := startPHPBridgeServer(t, streaming.Content)
+	streamSession, err := manager.OpenWithAuth(context.Background(), Spec{
+		Name:        "php-streaming",
+		Mode:        ModeHTTPBridge,
+		BridgeURL:   streamURL,
+		BridgeToken: streaming.Token,
+		BridgeLang:  "php",
+		BridgeMode:  BridgeModeFull,
+	}, Auth{})
+	if err != nil {
+		t.Fatalf("open streaming bridge: %v", err)
+	}
+	if err := streamSession.Driver().Healthy(context.Background()); err != nil {
+		t.Fatalf("streaming healthy: %v", err)
+	}
+	caps = streamSession.Driver().(CapabilityReporter).Capabilities()
+	if caps.HealthStatus != HealthCapabilityUnverified || caps.SupportsStreaming != nil {
+		t.Fatalf("streaming capabilities before tunnel = %+v", caps)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	badConn, err := streamSession.Driver().DialContext(ctx, "tcp", echo.Addr().String())
+	if err == nil {
+		_ = badConn.Close()
+		t.Fatal("streaming handshake unexpectedly succeeded through the buffering proxy")
+	}
+	if ctx.Err() == nil {
+		t.Fatalf("streaming handshake returned before the deadline: %v", err)
+	}
+}
+
+func TestHTTPBridgeRemovedModesAndLanguageGuards(t *testing.T) {
+	if _, err := newHTTPBridgeDriver(context.Background(), Spec{
+		Mode:        ModeHTTPBridge,
+		BridgeURL:   "http://127.0.0.1:1/bridge.php",
+		BridgeToken: "removed-mode-token-12345",
+		BridgeLang:  "php",
+		BridgeMode:  "classic",
+	}, nil); err == nil || !strings.Contains(err.Error(), "尚未实现") {
+		t.Fatalf("classic mode was not rejected: %v", err)
+	}
+
+	half, err := newHTTPBridgeDriver(context.Background(), Spec{
+		Mode:        ModeHTTPBridge,
+		BridgeURL:   "http://127.0.0.1:1/bridge.php",
+		BridgeToken: "half-token-12345",
+		BridgeLang:  "php",
+		BridgeMode:  BridgeModeHalf,
+	}, nil)
+	if err != nil || half.mode != BridgeModeHalf {
+		t.Fatalf("half driver = %+v, %v", half, err)
+	}
+	_ = half.Close()
+
+	if _, err := newHTTPBridgeDriver(context.Background(), Spec{
+		Mode:        ModeHTTPBridge,
+		BridgeURL:   "http://127.0.0.1:1/bridge.jsp",
+		BridgeToken: "oneshot-token-12345",
+		BridgeLang:  "jsp",
+		BridgeMode:  BridgeModeOneshot,
+	}, nil); err == nil {
+		t.Fatal("oneshot must be rejected for non-php templates")
+	}
+	if _, err := newHTTPBridgeDriver(context.Background(), Spec{
+		Mode:        ModeHTTPBridge,
+		BridgeURL:   "http://127.0.0.1:1/bridge.jsp",
+		BridgeToken: "half-token-12345",
+		BridgeLang:  "jsp",
+		BridgeMode:  BridgeModeHalf,
+	}, nil); err == nil {
+		t.Fatal("half must be rejected for non-php templates")
+	}
+}
+
+func TestVerifyTunnelReachableTarget(t *testing.T) {
+	echo := startEchoServer(t)
+	token := "verify-token-123456"
+	bridge := newBridgeTestServer(t, token)
+	defer bridge.server.Close()
+
+	manager := newTestManager(t)
+	session, err := manager.OpenWithAuth(context.Background(), Spec{
+		Name:        "verify",
+		Mode:        ModeHTTPBridge,
+		BridgeURL:   bridge.server.URL,
+		BridgeToken: token,
+		BridgeLang:  "php",
+		BridgeMode:  BridgeModeOneshot,
+	}, Auth{})
+	if err != nil {
+		t.Fatalf("open bridge: %v", err)
+	}
+	if err := VerifyTunnel(context.Background(), session, echo.Addr().String(), 3*time.Second); err != nil {
+		t.Fatalf("verify reachable target: %v", err)
+	}
+	caps := session.Driver().(CapabilityReporter).Capabilities()
+	if caps.HealthStatus != HealthAlive || caps.SupportsStreaming == nil || *caps.SupportsStreaming {
+		t.Fatalf("oneshot capabilities = %+v", caps)
+	}
+	if session.HealthStatus != HealthAlive || session.SupportsStreaming == nil ||
+		*session.SupportsStreaming || session.HealthDetail == "" {
+		t.Fatalf("session capability snapshot was not updated: %+v", session)
+	}
+	list := manager.List()
+	if len(list) != 1 || list[0].HealthStatus != HealthAlive ||
+		list[0].SupportsStreaming == nil || *list[0].SupportsStreaming {
+		t.Fatalf("pivot list did not report verified capabilities: %+v", list)
+	}
+}
+
+type blockingVerifyDriver struct {
+	mu    sync.Mutex
+	conns []net.Conn
+}
+
+func (d *blockingVerifyDriver) DialContext(context.Context, string, string) (net.Conn, error) {
+	client, server := net.Pipe()
+	d.mu.Lock()
+	d.conns = append(d.conns, server)
+	d.mu.Unlock()
+	return client, nil
+}
+
+func (d *blockingVerifyDriver) Healthy(context.Context) error { return nil }
+func (d *blockingVerifyDriver) MaxConcurrency() int           { return 1 }
+func (d *blockingVerifyDriver) Close() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, conn := range d.conns {
+		_ = conn.Close()
+	}
+	d.conns = nil
+	return nil
+}
+
+func TestVerifyTunnelTimesOutOnSilentTunnel(t *testing.T) {
+	driver := &blockingVerifyDriver{}
+	manager := NewManager(Config{Guard: egress.NewGuard(), HostKeys: NewHostKeyStore(""), IdleTimeout: time.Hour})
+	t.Cleanup(manager.Shutdown)
+	manager.SetDriverFactory(func(Spec) (Driver, error) { return driver, nil })
+	session, err := manager.OpenWithAuth(context.Background(), Spec{
+		Name: "silent", Mode: ModeSSH, Host: "127.0.0.1", Port: 22, User: "artex",
+	}, Auth{Password: "x"})
+	if err != nil {
+		t.Fatalf("open session: %v", err)
+	}
+	start := time.Now()
+	err = VerifyTunnel(context.Background(), session, "10.255.255.1:80", 250*time.Millisecond)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("silent tunnel verified")
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("verification exceeded its timeout: %s", elapsed)
+	}
+}
+
+func TestHTTPBridgeMarkVerifiedCapabilities(t *testing.T) {
+	full, err := newHTTPBridgeDriver(context.Background(), Spec{
+		Mode: ModeHTTPBridge, BridgeURL: "http://127.0.0.1:1/bridge.php",
+		BridgeToken: "full-verify-token-12345", BridgeLang: "php", BridgeMode: BridgeModeFull,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer full.Close()
+	full.MarkVerified(true)
+	caps := full.Capabilities()
+	if caps.HealthStatus != HealthAlive || caps.SupportsStreaming == nil || !*caps.SupportsStreaming {
+		t.Fatalf("full capabilities = %+v", caps)
+	}
+
+	oneshot, err := newHTTPBridgeDriver(context.Background(), Spec{
+		Mode: ModeHTTPBridge, BridgeURL: "http://127.0.0.1:1/bridge.php",
+		BridgeToken: "oneshot-verify-token-12345", BridgeLang: "php", BridgeMode: BridgeModeOneshot,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer oneshot.Close()
+	oneshot.MarkVerified(false)
+	caps = oneshot.Capabilities()
+	if caps.HealthStatus != HealthAlive || caps.SupportsStreaming == nil || *caps.SupportsStreaming {
+		t.Fatalf("oneshot capabilities = %+v", caps)
+	}
+}
+
+func TestCloseReportsOnClosed(t *testing.T) {
+	sshServer := newTestSSHServer(t, "secret", nil)
+	events := make(chan [2]string, 2)
+	manager := NewManager(Config{
+		Guard:       egress.NewGuard(),
+		AllowRules:  []db.AssetInterceptRule{testLoopbackAllow},
+		HostKeys:    NewHostKeyStore(""),
+		IdleTimeout: time.Hour,
+		OnClosed: func(name, reason string) {
+			events <- [2]string{name, reason}
+		},
+	})
+	t.Cleanup(manager.Shutdown)
+
+	openSSHSession(t, manager, "one", "127.0.0.1", sshServer.Port(), "secret")
+	if _, err := manager.Close("one"); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	select {
+	case event := <-events:
+		if event[0] != "one" || event[1] != "manual" {
+			t.Fatalf("OnClosed = %v, want one/manual", event)
+		}
+	default:
+		t.Fatal("Close did not report OnClosed")
+	}
+
+	// Cleanup paths must not write back: CloseAll is a shutdown action.
+	openSSHSession(t, manager, "two", "127.0.0.1", sshServer.Port(), "secret")
+	manager.CloseAll()
+	if len(events) != 0 {
+		t.Fatalf("CloseAll reported OnClosed: %v", <-events)
+	}
+}
+
+func TestReapIdleReportsOnClosed(t *testing.T) {
+	sshServer := newTestSSHServer(t, "secret", nil)
+	now := time.Now()
+	events := make(chan [2]string, 1)
+	manager := NewManager(Config{
+		Guard:       egress.NewGuard(),
+		AllowRules:  []db.AssetInterceptRule{testLoopbackAllow},
+		HostKeys:    NewHostKeyStore(""),
+		IdleTimeout: time.Minute,
+		Now:         func() time.Time { return now },
+		OnClosed: func(name, reason string) {
+			events <- [2]string{name, reason}
+		},
+	})
+	t.Cleanup(manager.Shutdown)
+
+	openSSHSession(t, manager, "idle", "127.0.0.1", sshServer.Port(), "secret")
+	now = now.Add(2 * time.Minute)
+	manager.reapIdle()
+	select {
+	case event := <-events:
+		if event[0] != "idle" || event[1] != "idle_timeout" {
+			t.Fatalf("OnClosed = %v, want idle/idle_timeout", event)
+		}
+	default:
+		t.Fatal("idle reap did not report OnClosed")
+	}
+	if _, ok := manager.Get("idle"); ok {
+		t.Fatal("idle session still registered")
 	}
 }

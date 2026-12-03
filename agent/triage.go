@@ -119,7 +119,7 @@ func classifyFindingEvidence(vulnClass, summary, evidence, poc string, refs []st
 	}
 
 	// A version banner with no exploit attempt is reconnaissance output.
-	if contains(reVersionOnly) && strong == 0 && !hasBinding {
+	if summaryOnly(reVersionOnly) && strong == 0 && !hasBinding && thinEvidence(evidence, poc) {
 		return TriageVerdict{State: TriageRejected, Reject: true,
 			Reason: "报告只是版本号/banner 推断，没有对应的利用或验证证据；版本猜测属于侦察线索，请用 record_fact 记 observation/hypothesis，确证后再 report_finding"}
 	}

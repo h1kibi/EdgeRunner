@@ -560,19 +560,38 @@ func truncateUTF8(value string, maxBytes int) string {
 }
 
 func (s *ExplorationStore) SetIntentBlockedReason(id int64, reason string) error {
-	_, err := s.db.Exec(`UPDATE exploration_nodes
+	res, err := s.db.Exec(`UPDATE exploration_nodes
 SET state='blocked', blocked_reason=NULLIF($1,''), completed_at=now()
 WHERE id=$2 AND exploration_id=$3 AND kind='intent'`, reason, id, s.expID)
-	return err
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		s.noteIntentPhase(id, "blocked")
+	}
+	return nil
 }
 
 func (s *ExplorationStore) ReopenIntentsByBlockedReason(reason string) (int64, error) {
-	res, err := s.db.Exec(`UPDATE exploration_nodes
+	rows, err := s.db.Query(`UPDATE exploration_nodes
 SET state='open', blocked_reason=NULL, completed_at=NULL
-WHERE exploration_id=$1 AND kind='intent' AND state='blocked' AND blocked_reason=$2`, s.expID, reason)
+WHERE exploration_id=$1 AND kind='intent' AND state='blocked' AND blocked_reason=$2 RETURNING id`, s.expID, reason)
 	if err != nil {
 		return 0, err
 	}
-	n, _ := res.RowsAffected()
-	return n, nil
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	s.noteIntentPhaseBulk(ids, "open")
+	return int64(len(ids)), nil
 }

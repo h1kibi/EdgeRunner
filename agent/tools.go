@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -235,6 +236,10 @@ type ToolSet struct {
 	// budgetProgress, when wired, reports the task's elapsed and total wall-clock
 	// budget in seconds. nil = budget_stage is omitted from the overview.
 	budgetProgress func(context.Context) (spent, total float64)
+	// autoPivotScope and pivotCloudMetadata mirror the task's egress policy for
+	// requests the tools hand to the guard. Zero values keep the strict policy.
+	autoPivotScope     bool
+	pivotCloudMetadata bool
 }
 
 // PeerOps is the engine-side registry for worker-to-worker resource requests.
@@ -336,7 +341,7 @@ func (t *ToolSet) SetArtifactRoots(dirs ...string) {
 func (t *ToolSet) SetHTTPConfig(cfg HTTPRequestConfig) { t.httpCfg = cfg }
 
 // SetPivotManager wires the task-scoped pivot sessions (pivot_*, net_probe,
-// ssh_exec, db_inspect, tcp_send, web_recon, http_request pivot routing).
+// ssh_exec, db_inspect, tcp_send, http_request pivot routing).
 func (t *ToolSet) SetPivotManager(m *pivot.Manager) { t.pivots = m }
 
 // SetCredentialService wires the task-scoped encrypted credential ledger. The
@@ -360,6 +365,12 @@ func (t *ToolSet) SetRawTrafficRecorder(r RawTrafficRecorder) { t.rawTraffic = r
 
 // SetListenerManager wires the task-scoped TCP callback receiver.
 func (t *ToolSet) SetListenerManager(m *ListenerManager) { t.listeners = m }
+
+// SetAutoPivotScope wires the task's auto pivot scope policy into outbound checks.
+func (t *ToolSet) SetAutoPivotScope(v bool) { t.autoPivotScope = v }
+
+// SetPivotCloudMetadata wires the task's cloud metadata switch into outbound checks.
+func (t *ToolSet) SetPivotCloudMetadata(v bool) { t.pivotCloudMetadata = v }
 
 // SetBudgetProgress wires the task's elapsed/total wall-clock budget (seconds).
 func (t *ToolSet) SetBudgetProgress(fn func(context.Context) (spent, total float64)) {
@@ -902,6 +913,16 @@ func (t *ToolSet) nodeDetail() actool.CoreTool {
 			if err := t.ts.PopulateFindingTrafficIDs([]*db.Node{n}); err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
+			if n.Kind == db.KindIntent {
+				if timing, terr := t.ts.IntentTiming(n.ID); terr == nil && timing.Segmentable {
+					raw, _ := json.Marshal(n)
+					var obj map[string]any
+					if json.Unmarshal(raw, &obj) == nil {
+						obj["timing"] = timing
+						return jsonResult(obj)
+					}
+				}
+			}
 			return jsonResult(n) // full payload incl. detail / evidence, plus explicit finding IDs
 		})
 }
@@ -943,26 +964,41 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	// Continuation ids arrive as numbers or display strings ("#14825"); parse them
 	// once at the tool boundary so the object case never rejects the whole intent.
 	continuationID := pid(it.ContinuationOf)
-	// 接续可以从原意图自动合成摘要；只有全新方向才必须显式给 summary，这样
-	// 无效的 continuation_of 会优先返回准确的接续错误。
-	if strings.TrimSpace(it.Summary) == "" && continuationID <= 0 {
-		return 0, fmt.Errorf("summary 不能为空")
-	}
 	// 先校验锚点（建节点前，避免坏锚点留下孤儿意图）。
 	parents := pidList(it.ParentIDs)
-	if continuationID > 0 {
-		// A continuation inherits the route's latest checkpoint. Models routinely
-		// echo that checkpoint into parent_ids; it is bookkeeping, not knowledge, so
-		// drop it here instead of failing the whole intent.
-		kept := parents[:0]
-		for _, pidv := range parents {
-			n, err := t.ts.GetNodeWithSources(pidv)
-			if err == nil && n != nil && !n.Inherited && n.Kind == db.KindFact && n.FactType() == db.FactTypeCheckpoint {
-				continue
+	// Checkpoints are bookkeeping, not knowledge. Models routinely echo the
+	// route's latest checkpoint into parent_ids; resolve it to the intent that
+	// produced it and treat that intent like continuation_of. Other unknown ids
+	// still fall through to precise validation.
+	resolvedFromCheckpoint := int64(0)
+	kept := parents[:0]
+	for _, pidv := range parents {
+		n, err := t.ts.GetNodeWithSources(pidv)
+		if err == nil && n != nil && !n.Inherited && n.Kind == db.KindFact && n.FactType() == db.FactTypeCheckpoint {
+			if continuationID <= 0 {
+				source, rerr := t.ts.CheckpointSourceIntentID(pidv)
+				if rerr != nil {
+					return 0, fmt.Errorf("解析 checkpoint %d 的来源意图失败：%w", pidv, rerr)
+				}
+				if source > 0 {
+					if resolvedFromCheckpoint != 0 && resolvedFromCheckpoint != source {
+						return 0, fmt.Errorf("parent_ids 中的 checkpoint 指向多个前序意图（#%d、#%d），请只保留一个", resolvedFromCheckpoint, source)
+					}
+					resolvedFromCheckpoint = source
+				}
 			}
-			kept = append(kept, pidv)
+			continue
 		}
-		parents = kept
+		kept = append(kept, pidv)
+	}
+	parents = kept
+	if continuationID <= 0 && resolvedFromCheckpoint > 0 {
+		continuationID = resolvedFromCheckpoint
+	}
+	// 接续（含由 checkpoint 解析出的前序意图）可以从原意图自动合成摘要；
+	// 只有全新方向才必须显式给 summary，这样无效的接续会优先返回接续错误。
+	if strings.TrimSpace(it.Summary) == "" && continuationID <= 0 {
+		return 0, fmt.Errorf("summary 不能为空")
 	}
 	for _, pidv := range parents {
 		n, err := t.ts.GetNodeWithSources(pidv)
@@ -1044,6 +1080,27 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 			effort = db.NormalizeEffort(inherited)
 		}
 	}
+	if t.worker != "human" && t.ts != nil && t.taskID > 0 && t.as != nil &&
+		(effort == db.EffortStandard || effort == db.EffortDeep) && len(anchors) > 0 {
+		rows, err := t.as.GetByIDs(anchors)
+		if err != nil {
+			return 0, fmt.Errorf("检查目标收口状态失败：%w", err)
+		}
+		for _, row := range rows {
+			for _, host := range assetClosureHosts(row) {
+				closed, reason, err := t.ts.TargetClosed(t.taskID, host)
+				if err != nil {
+					return 0, fmt.Errorf("检查目标收口状态失败：%w", err)
+				}
+				if closed {
+					if strings.TrimSpace(reason) == "" {
+						reason = "未填写原因"
+					}
+					return 0, fmt.Errorf("目标 %s 已标记收口（原因：%s）；如确需重开，先用 record_fact 记录 target_reopened 并附证据", host, reason)
+				}
+			}
+		}
+	}
 	// 非 probe 档位的意图只验证一个目标：多目标会被同一份上下文互相干扰，
 	// 也会让后续阶段拿不到干净现场。广度测绘用 probe；多目标按单个主机或服务
 	// 分别提交为独立意图。
@@ -1065,6 +1122,7 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 		MaxInputTokens: max(it.Budget.MaxInputTokens, 0),
 		MaxWallSeconds: max(it.Budget.MaxWallSeconds, 0),
 	}
+	requestedBudget := budget
 	// A continuation inherits the route identity and the remaining cumulative
 	// budget. The model cannot choose a different route id here; the source intent
 	// is the authority.
@@ -1072,6 +1130,7 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	checkpointID := int64(0)
 	budgetUsed := db.RouteBudgetUsed{}
 	routeStartedAt := ""
+	autoForkedFrom := int64(0)
 	if continuation != nil {
 		cr := db.ParseIntentRoute(continuation)
 		routeID = cr.RouteID
@@ -1117,15 +1176,48 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 				return 0, fmt.Errorf("检查目标资产主机归属失败：%w", err)
 			}
 			if distinctHosts > 1 {
-				return 0, fmt.Errorf("原路线 #%d 关联了 %d 个目标资产（广度测绘路线），进入 effort=%s 验证与利用阶段时禁止沿用多目标路线接续；请省略 continuation_of，针对单个目标 asset_id 新建独立路线并在 parent_ids 引用测绘产出的事实节点", routeID, len(routeAssets), effort)
+				// A multi-target survey route cannot be promoted in place: the
+				// single-target rule exists so validation gets a clean scene. Fork an
+				// independent route for this intent while keeping the lineage edge to
+				// the original (added below). The caller must name the one target.
+				if len(anchors) == 0 {
+					return 0, fmt.Errorf("多目标路线 #%d 接续 effort=%s 会自动分叉为单目标路线，请同时传入本次要验证的单个 asset_id", routeID, effort)
+				}
+				routeID = 0
+				checkpointID = 0
+				budgetUsed = db.RouteBudgetUsed{}
+				budget = requestedBudget
+				routeStartedAt = ""
+				autoForkedFrom = continuation.ID
 			}
 		}
-		done, msg, err := t.suspendedRouteMessage(routeID, effort, routeAssets, parents)
-		if err != nil {
-			return 0, err
+		if autoForkedFrom == 0 {
+			done, msg, err := t.suspendedRouteMessage(routeID, effort, routeAssets, parents)
+			if err != nil {
+				return 0, err
+			}
+			if done {
+				return 0, fmt.Errorf("%s", msg)
+			}
 		}
-		if done {
-			return 0, fmt.Errorf("%s", msg)
+	}
+	// Foothold self-addresses and gateways are demoted: an own interface is never an
+	// external lateral target, and a gateway needs independent credentials/evidence
+	// before a deep intent is scheduled against it.
+	if t.as != nil && len(anchors) > 0 {
+		if assets, aerr := t.as.GetByIDs(anchors); aerr == nil {
+			selfIPs, footholdAssets := t.footholdSelfTargets()
+			for _, asset := range assets {
+				if asset == nil {
+					continue
+				}
+				if ip := net.ParseIP(strings.TrimSpace(asset.IP)); ip != nil && selfIPs[ip.String()] && !footholdAssets[asset.ID] {
+					return 0, fmt.Errorf("asset #%d（%s）是当前立足点自身接口地址，不能作为外部横向目标", asset.ID, asset.IP)
+				}
+				if assetNetworkRole(asset) == "gateway" && effort == db.EffortDeep && len(parents) == 0 && continuation == nil {
+					return 0, fmt.Errorf("asset #%d（%s）是网关地址，已降权：分配 deep 意图前需提供来自其他目标的凭据或证据（parent_ids 或 continuation_of）", asset.ID, asset.IP)
+				}
+			}
 		}
 	}
 	// 接续意图允许省略 summary：由原意图摘要与本次 objective 合成一句可读描述，
@@ -1186,8 +1278,14 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 		payload["asset_ids"] = anchors
 	}
 	if continuation != nil {
-		payload["continuation_of"] = continuation.ID
+		if autoForkedFrom == 0 {
+			payload["continuation_of"] = continuation.ID
+		}
 		payload["parent_intent_id"] = continuation.ID
+	}
+	if autoForkedFrom > 0 {
+		payload["auto_forked_from"] = autoForkedFrom
+		payload["parent_ids"] = []int64{autoForkedFrom}
 	}
 	// Build all lineage edges up front; AddIntentWithEdges commits them with the
 	// node, so a failed link can no longer leave an intent without its parents.
@@ -1248,7 +1346,7 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 			"intents":           map[string]any{"type": "array", "description": "【优先用这个】要新增的探索方向数组，按顺序处理。每个元素字段同下方顶层字段（summary/asset_ids/parent_ids/priority/continuation_of/objective/phase/expected_evidence/success_condition/effort）。返回 ids 与本数组等长、同序。", "items": map[string]any{"type": "object"}},
 			"summary":           str("[单条] 一句话描述这个探索方向：做什么+为什么。已写清方向即可，不依赖资产 id。"),
 			"asset_ids":         map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "本方向要测试/攻击的【目标资产 id】（尽量传，来自 list_assets）：effort=\"probe\" 的广度存活或端口测绘可绑定多个资产 id；effort=\"standard\" / \"deep\" 的漏洞验证与利用每条意图至多绑定 1 个目标资产，多台目标主机或服务请分别放入 intents 数组批量提交。用于覆盖去重与资产链路；纯全局侦察且确实没有具体目标资产时才留空。"},
-			"parent_ids":        map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "上游锚点 id（可选，0/1/多个）：本方向由哪些【已确认的事实(fact)/发现(finding)】综合得出。**只能填已存在的 fact/finding 节点 id,不能填意图/目标/提示**——意图必须锚在已确认知识上,发现驱动而非凭空规划。多个事实共同产生一个新意图就传多个;顶层全新侦察方向请留空（会自动挂到任务起点 origin fact）。"},
+			"parent_ids":        map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "上游锚点 id（可选，0/1/多个）：本方向由哪些【已确认的事实(fact)/发现(finding)】综合得出。**只能填已存在的 fact/finding 节点 id,不能填意图/目标/提示**——意图必须锚在已确认知识上,发现驱动而非凭空规划。多个事实共同产生一个新意图就传多个;顶层全新侦察方向请留空（会自动挂到任务起点 origin fact）。传入 checkpoint 时会自动解析为其来源意图并按 continuation_of 处理。"},
 			"priority":          intp("优先级 0-10，默认5"),
 			"continuation_of":   intp("接续的原意图 id（可选）：仅当原意图已经结束（done/blocked/exhausted/stopped）且你要换一种打法时填写。原意图仍 open/running/paused 会被拒绝；外部失败恢复请优先使用 retry_work。接续会自动继承原路线的 route_id、最近 checkpoint 与 effort；若该路线已连续两次跑干，接续需在 parent_ids 引用来自其他路线的新证据（新凭据/资产/跨路线事实），否则会被两振挂起规则拒绝。"),
 			"objective":         str("本阶段要达成的路线目标（可选；新路线建议填写）。接续时留空则继承原意图。"),
@@ -1261,6 +1359,7 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 			},
 		}),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+			in = normalizeIntentEnvelope(in)
 			in = normalizeToolInputArrays(in, "intents", "asset_ids", "parent_ids", "expected_evidence")
 			var a struct {
 				Intents    []intentItem `json:"intents"`
@@ -1301,15 +1400,39 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 				t.resumeTask()
 			}
 
+			forks := map[string]int64{}
+			for i, id := range ids {
+				if id <= 0 {
+					continue
+				}
+				n, gerr := t.ts.GetNodeWithSources(id)
+				if gerr != nil || n == nil {
+					continue
+				}
+				var p map[string]any
+				if json.Unmarshal(n.Payload, &p) != nil {
+					continue
+				}
+				if v, ok := p["auto_forked_from"].(float64); ok {
+					forks[strconv.Itoa(i)] = int64(v)
+				}
+			}
 			if !batch { // 单条：保持原返回
 				if e, bad := errs["0"]; bad {
 					return actool.Errorf(e), nil
 				}
-				return actool.Text(fmt.Sprintf("intent created: %d", ids[0])), nil
+				note := ""
+				if v, ok := forks["0"]; ok {
+					note = fmt.Sprintf(" (auto-forked from #%d)", v)
+				}
+				return actool.Text(fmt.Sprintf("intent created: %d%s", ids[0], note)), nil
 			}
 			out := map[string]any{"ids": ids}
 			if len(errs) > 0 {
 				out["errors"] = errs
+			}
+			if len(forks) > 0 {
+				out["auto_forked_from"] = forks
 			}
 			return jsonResult(out)
 		})
@@ -1500,6 +1623,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 				}
 			}
 		}
+		assetIDs, correctedAssets := t.reconcileFindingAssetIDs(a.Summary, a.Evidence, assetIDs)
 		runInfo := RunInfoFrom(ctx)
 		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: intentID, VulnClass: a.VulnClass, Name: name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: assetIDs, EvidenceRefs: evidenceRefs, RouteID: routeID, RunID: runInfo.RunID, TriageState: verdict.State}
 		var recorded *db.RecordedFinding
@@ -1535,11 +1659,15 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		}
 		result := struct {
 			*db.RecordedFinding
-			EvidenceStatus string `json:"evidence_status"`
-			EvidenceNote   string `json:"evidence_note,omitempty"`
-			TriageState    string `json:"triage_state"`
-			TriageNote     string `json:"triage_note,omitempty"`
+			EvidenceStatus    string  `json:"evidence_status"`
+			EvidenceNote      string  `json:"evidence_note,omitempty"`
+			TriageState       string  `json:"triage_state"`
+			TriageNote        string  `json:"triage_note,omitempty"`
+			CorrectedAssetIDs []int64 `json:"corrected_asset_ids,omitempty"`
 		}{RecordedFinding: recorded, EvidenceStatus: "bound", TriageState: verdict.State, TriageNote: verdict.Reason}
+		if correctedAssets {
+			result.CorrectedAssetIDs = assetIDs
+		}
 		if len(recorded.Traffic.Bindings) == 0 {
 			result.EvidenceStatus = "not_bound"
 			result.EvidenceNote = "漏洞已保存，未绑定流量。TCP/无包情形可正常继续；若已有核实的 HTTP 流量，请用可用的 bind_finding_traffic 或漏洞页面补绑，再完成证据交接。不要重复创建漏洞。"
@@ -1562,6 +1690,7 @@ type factItem struct {
 	Summary    string            `json:"summary"`
 	FactType   string            `json:"fact_type"`
 	Detail     string            `json:"detail"`
+	TargetHost string            `json:"target_host"`
 	Evidence   string            `json:"evidence"`   // 一行关键证据（命令+关键输出行），支撑结论、便于事后核对
 	Confidence string            `json:"confidence"` // observed（直接看到）| inferred（据现象推断）
 	IntentID   json.RawMessage   `json:"intent_id"`
@@ -1624,6 +1753,10 @@ func (t *ToolSet) recordOneFact(ctx context.Context, it factItem, defaultIntent 
 	if err != nil {
 		return 0, err
 	}
+	if err := t.applyTargetClosure(payload); err != nil {
+		log.Printf("[target-closure] task_id=%d node_id=%d: %v", t.taskID, id, err)
+		return 0, fmt.Errorf("目标收口状态写入失败（事实 #%d 已写入）：%w", id, err)
+	}
 	t.writes.Facts++
 	// A need_human fact is the run's hand-off: the engine parks the intent in paused
 	// after this report so the execution slot frees up for other lanes.
@@ -1631,6 +1764,27 @@ func (t *ToolSet) recordOneFact(ctx context.Context, it factItem, defaultIntent 
 		t.writes.HumanNeeded = true
 	}
 	return id, nil
+}
+
+// applyTargetClosure 在事实节点落库后执行目标收口/重开副作用，事实写入失败时不改收口状态。
+func (t *ToolSet) applyTargetClosure(payload map[string]any) error {
+	event, _ := payload["progress_event"].(string)
+	host, _ := payload["target_host"].(string)
+	switch event {
+	case "target_closed":
+		if t.ts == nil || t.taskID <= 0 || host == "" {
+			return fmt.Errorf("记录目标收口需要任务上下文与 target_host")
+		}
+		reason, _ := payload["summary"].(string)
+		return t.ts.CloseTarget(t.taskID, host, strings.TrimSpace(reason))
+	case "target_reopened":
+		if t.ts == nil || t.taskID <= 0 || host == "" {
+			return fmt.Errorf("记录目标重开需要任务上下文与 target_host")
+		}
+		return t.ts.ReopenTarget(t.taskID, host)
+	default:
+		return nil
+	}
 }
 
 // captureFactCredentialCandidates verifies, encrypts and redacts every structured
@@ -1704,6 +1858,10 @@ func (t *ToolSet) captureFactCredentialCandidates(ctx context.Context, it *factI
 // report_finding 时追加，避免"验证成果只存在于事实流、正式漏洞台账没有收录"。
 const findingLedgerReminder = "提醒：本次运行记录了漏洞验证进展，尚未调用 report_finding 登记正式漏洞。若已拿到可复现的真实命令输出或流量证据，请立即调用 report_finding 入账，否则正式漏洞台账不会收录该成果。"
 
+// credentialCaptureReminder 在 record_fact 写入 credential_obtained、但本运行尚未
+// 登记凭据时追加，避免凭据只留在文本里、账本与验证矩阵无法复用。
+const credentialCaptureReminder = "提醒：本次记录了 credential_obtained，但尚未登记凭据账本。请立即调用 credential_add（role/kind 必填，username/endpoint/protocol 尽量填）；来源可省略，会按本意图最近步骤与产物逐字核对后加密入库。"
+
 func (t *ToolSet) recordFact() actool.CoreTool {
 	return t.writeExpToolRaw("record_fact", "把探索【事实/结论】写入探索图，连到产生它的意图（intent_id）。fact_type 可省略，默认 observation（环境观察）；也可选 claim（带证据的归纳）/ hypothesis（待验证假设）/ finding_candidate（待确认漏洞）。\n"+
 		"⚠️一次探索的多个观察要【汇总成一条事实】，不要拆成多条；summary=总结性一句话，detail=相关细节（可含多个具体项）。例：指纹意图→一条 observation {summary:'识别了 X 站点的技术栈与响应特征', detail:'nginx 1.25 / Vue3 / 200 / title=..'}，而不是状态码、指纹、标题各记一条。一条意图通常只产出一条事实，拆太碎会让图谱无限膨胀。\n"+
@@ -1737,7 +1895,8 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 			"sensitivity":        map[string]any{"type": "string", "enum": []string{"normal", "credential", "token", "secret", "internal_file", "user_data", "ephemeral_port", "task_auth"}, "description": "敏感性标签（可选）：凭据/token/内部文件/用户数据/临时端口等标上后默认不跨任务继承"},
 			"inheritance_policy": map[string]any{"type": "string", "enum": []string{"auto", "inheritable", "local_only"}, "description": "跨任务继承策略（可选）：auto（默认按敏感性与类型判断）/ inheritable / local_only"},
 			"next_actions":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "下一步动作（会写入 checkpoint）"},
-			"progress_event":     map[string]any{"type": "string", "description": "可选进展事件：new_asset/new_claim/validated_weakness/privilege_change/lateral_progress/objective_milestone/finding_written 等"},
+			"progress_event":     map[string]any{"type": "string", "description": "可选进展事件：new_asset/new_claim/validated_weakness/privilege_change/lateral_progress/objective_milestone/finding_written/target_closed/target_reopened 等"},
+			"target_host":        str("target_closed/target_reopened 事件的目标主机（可带端口；省略时取 asset_ids 第一个资产的 IP/Domain/RootDomain）"),
 			"need_human": map[string]any{"type": "boolean",
 				"description": "遇到只有人才能过的卡点（图形验证码/短信扫码 MFA/SSO 登录态/高风险接口发包审批/特殊内网跳板）时设 true，并在 detail 写清卡在哪个 URL/步骤、需要人提供什么。本次运行结束后意图会进入 paused（让出执行槽），人填入凭据或给出一句指令后原会话直接接力继续。"},
 			"next_intent_id":     idp("decision 选择的下一条意图 id"),
@@ -1821,6 +1980,13 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 				}
 			}
 			ledgerReminder = ledgerReminder && t.writes.Findings == 0
+			credentialReminder := false
+			for i, it := range items {
+				if ids[i] > 0 && strings.TrimSpace(it.ProgressEvent) == "credential_obtained" {
+					credentialReminder = true
+				}
+			}
+			credentialReminder = credentialReminder && len(credRefs) == 0
 
 			if !batch { // 单条：保持原返回
 				if e, bad := errs["0"]; bad {
@@ -1833,6 +1999,9 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 				if ledgerReminder {
 					text += "\n" + findingLedgerReminder
 				}
+				if credentialReminder {
+					text += "\n" + credentialCaptureReminder
+				}
 				return actool.Text(text), nil
 			}
 			out := map[string]any{"ids": ids}
@@ -1844,6 +2013,9 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 			}
 			if ledgerReminder {
 				out["warning"] = findingLedgerReminder
+			}
+			if credentialReminder {
+				out["credential_warning"] = credentialCaptureReminder
 			}
 			return jsonResult(out)
 		})

@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/internal/egress"
 	"github.com/Autumn-27/artex/traffic"
 )
 
@@ -84,6 +85,45 @@ func TestEgressGateHonoursTaskRules(t *testing.T) {
 	// Another task (no tag, or an unrelated one) is not affected by that allow list.
 	if allowed, _ := m.checkEgressAllowed(0, "public.example", egressReq(t, "http://public.example/api")); !allowed {
 		t.Fatal("untagged request was scoped to a task's allow list")
+	}
+}
+
+func TestForwardedEgressUsesCurrentTaskRules(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("postgres unavailable: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	task, err := m.CreateTask("forwarded egress policy", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskID, _ := parseTaskID(task.ID)
+	t.Cleanup(func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) })
+
+	const authorizedHost = "10.197.83.44"
+	allow, err := m.assets.CreateTaskInterceptRule(taskID, "allow", "exact_ip", authorizedHost, "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	guard := m.EgressGuard()
+	req := egress.CheckRequest{Mode: egress.ModePivot, TaskID: taskID, Host: authorizedHost, Port: 8080}
+	if decision := guard.Check(req); !decision.Allowed {
+		t.Fatalf("task allow rule not applied: %+v", decision)
+	}
+	if err := m.assets.ToggleTaskInterceptRule(taskID, allow.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	req.AllowRules = []db.AssetInterceptRule{allow} // A stale caller copy cannot authorize a new request.
+	if decision := guard.Check(req); decision.Allowed || decision.ReasonCode != "envelope_not_configured" {
+		t.Fatalf("revoked rule still effective: %+v", decision)
+	}
+	if _, err := m.DeleteTask(task.ID, DeleteTaskOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	req.Host = "192.0.2.4"
+	if decision := guard.Check(req); decision.Allowed || decision.ReasonCode != "rule_read_failed" {
+		t.Fatalf("deleted task could still forward a request: %+v", decision)
 	}
 }
 

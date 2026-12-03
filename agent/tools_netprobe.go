@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net"
 	"strconv"
 	"strings"
@@ -35,23 +36,116 @@ func (t *ToolSet) netContext() actool.CoreTool {
 		})
 }
 
+const netProbeMaxShardPorts = 4096
+
+// probePortPresets 是有界探测常用的端口集合。
+var probePortPresets = map[string][]int{
+	"top100": {
+		7, 9, 13, 21, 22, 23, 25, 26, 37, 53, 79, 80, 81, 88, 106, 110, 111, 113, 119, 135,
+		139, 143, 144, 179, 199, 389, 427, 443, 444, 445, 465, 513, 514, 515, 543, 544, 548,
+		554, 587, 631, 646, 873, 990, 993, 995, 1025, 1026, 1027, 1028, 1029, 1110, 1433,
+		1720, 1723, 1755, 1900, 2000, 2001, 2049, 2121, 2717, 3000, 3128, 3306, 3389, 3986,
+		4899, 5000, 5009, 5051, 5060, 5101, 5190, 5357, 5432, 5631, 5666, 5800, 5900, 6000,
+		6001, 6379, 6646, 7070, 8000, 8008, 8009, 8080, 8081, 8443, 8888, 9100, 9200, 9999,
+		10000, 27017, 32768, 49152, 49153, 49154,
+	},
+	"intranet": {
+		22, 80, 135, 139, 389, 443, 445, 636, 873, 111, 1433, 1521, 2049, 2181, 2375, 2376,
+		3268, 3269, 3306, 3389, 5432, 5672, 5900, 5901, 5985, 5986, 6379, 7001, 7002, 8000,
+		8080, 8081, 8443, 9000, 9090, 9200, 9300, 11211, 15672, 27017,
+	},
+	"web": {
+		80, 81, 82, 83, 84, 85, 88, 443, 3000, 3001, 4000, 5000, 5001, 7001, 7002, 8000,
+		8001, 8008, 8009, 8080, 8081, 8082, 8088, 8090, 8181, 8443, 8888, 9000, 9090, 9443,
+		10000, 10443,
+	},
+	"data": {
+		1433, 1521, 2181, 2379, 2380, 3306, 3307, 5432, 5433, 5672, 5984, 6379, 6380, 7474,
+		7687, 9042, 9090, 9092, 9093, 9200, 9300, 11211, 15672, 27017, 27018, 27019, 27020,
+		61616,
+	},
+}
+
+// resolveNetProbePorts 优先使用显式 ports，仅在 ports 为空时回退到预设。
+func resolveNetProbePorts(ports, preset string) ([]int, error) {
+	if strings.TrimSpace(ports) != "" {
+		return netprobe.ParsePorts(ports)
+	}
+	name := strings.ToLower(strings.TrimSpace(preset))
+	if name == "" {
+		return nil, fmt.Errorf("ports 或 preset 至少填一个")
+	}
+	list, ok := probePortPresets[name]
+	if !ok {
+		return nil, fmt.Errorf("未知端口预设 %q；可用 top100/intranet/web/data", preset)
+	}
+	return append([]int(nil), list...), nil
+}
+
+func formatProbePorts(ports []int) string {
+	values := make([]string, len(ports))
+	for i, port := range ports {
+		values[i] = strconv.Itoa(port)
+	}
+	return strings.Join(values, ",")
+}
+
+// netProbeSingleHost 判断目标是否为单个地址或域名（不是会展开多主机的 CIDR）。
+func netProbeSingleHost(targets []string) bool {
+	if len(targets) != 1 {
+		return false
+	}
+	if _, _, err := net.ParseCIDR(strings.TrimSpace(targets[0])); err == nil {
+		return false
+	}
+	return true
+}
+
+func probeShardHint() string {
+	return "1-1024,1025-2048,2049-3072,3073-4096"
+}
+
+type netProbeRunner func(context.Context, netprobe.Request) ([]netprobe.Result, error)
+
+// runNetProbeShards 保证每次 Probe 不超过 MaxPorts，并合并各分片结果。
+func runNetProbeShards(ctx context.Context, req netprobe.Request, ports []int, runner netProbeRunner) ([]netprobe.Result, error) {
+	if len(ports) <= netprobe.MaxPorts {
+		req.Ports = formatProbePorts(ports)
+		return runner(ctx, req)
+	}
+	all := make([]netprobe.Result, 0, len(ports))
+	for start := 0; start < len(ports); start += netprobe.MaxPorts {
+		end := min(start+netprobe.MaxPorts, len(ports))
+		shard := req
+		shard.Ports = formatProbePorts(ports[start:end])
+		results, err := runner(ctx, shard)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, results...)
+	}
+	return all, nil
+}
+
 func (t *ToolSet) netProbe() actool.CoreTool {
 	return writeTool("net_probe",
 		"纯 Go 有界探测目标存活、端口、Banner、TLS 证书 SAN、HTTP 状态/标题/Server/favicon 指纹。私网目标只接受已登记立足点网段（或本次有界探测），单轮最多 256 地址、64 端口；可经 pivot 复用跳板出口。确认存活的私网目标会登记资产并把 /24 追加到 task_footholds。",
 		obj(map[string]any{
 			"targets":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "CIDR、IP 或域名，最多 4096 项"},
-			"ports":        str("端口表达式，如 22,80,3306,8000-8100，最多 1024 个"),
+			"ports":        str("端口表达式，如 22,80,3306,8000-8100；为空时使用 preset。单主机最多 4096 个，多主机单次最多 1024 个"),
+			"preset":       map[string]any{"type": "string", "enum": []string{"top100", "intranet", "web", "data"}, "description": "端口预设；ports 非空时忽略"},
 			"pivot":        str("跳板名称（可选）"),
 			"timeout_ms":   intp("单次拨号超时毫秒数，默认 3000"),
 			"concurrency":  intp("并发数，默认 128，受所选通道上限约束"),
 			"banner_bytes": intp("Banner 读取字节数，默认 256，上限 4096"),
 			"http_probe":   map[string]any{"type": "boolean", "description": "对开放端口补发 HTTP 探测，提取状态码、标题与 Server"},
 			"tls":          map[string]any{"type": "boolean", "description": "对开放端口读取 TLS 证书主题与 SAN"},
-		}, "targets", "ports"),
+		}, "targets"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
 				Targets     []string `json:"targets"`
 				Ports       string   `json:"ports"`
+				Preset      string   `json:"preset"`
 				Pivot       string   `json:"pivot"`
 				TimeoutMS   int      `json:"timeout_ms"`
 				Concurrency int      `json:"concurrency"`
@@ -69,6 +163,21 @@ func (t *ToolSet) netProbe() actool.CoreTool {
 			if guard == nil {
 				return actool.Errorf("net_probe 需要出站保护实例；当前运行未配置"), nil
 			}
+			ports, err := resolveNetProbePorts(a.Ports, a.Preset)
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			singleHost := netProbeSingleHost(a.Targets)
+			if !singleHost && len(ports) > netprobe.MaxPorts {
+				return actool.Errorf(fmt.Sprintf(
+					"多目标探测每次最多 %d 个端口，实际 %d；请按 %s 分片提交或减少端口",
+					netprobe.MaxPorts, len(ports), probeShardHint())), nil
+			}
+			if len(ports) > netProbeMaxShardPorts {
+				return actool.Errorf(fmt.Sprintf(
+					"单主机探测最多 %d 个端口，实际 %d；请按 %s 分片提交",
+					netProbeMaxShardPorts, len(ports), probeShardHint())), nil
+			}
 			pivotName := strings.TrimSpace(a.Pivot)
 			var driver netprobe.Driver
 			if pivotName != "" {
@@ -82,11 +191,12 @@ func (t *ToolSet) netProbe() actool.CoreTool {
 				}
 			}
 			req := netprobe.Request{
-				Targets: a.Targets, Ports: a.Ports, Concurrency: a.Concurrency,
+				Targets: a.Targets, Ports: formatProbePorts(ports), Concurrency: a.Concurrency,
 				TimeoutMS: a.TimeoutMS, BannerBytes: a.BannerBytes,
 				HTTPProbe: a.HTTPProbe, TLS: a.TLS,
 				Driver: driver, Guard: guard, TaskID: t.taskID,
-				AutoPivotScope: true, AllowBoundedProbe: true,
+				AutoPivotScope: t.autoPivotScope, PivotCloudMetadata: t.pivotCloudMetadata,
+				AllowBoundedProbe: true,
 			}
 			if pivotName != "" && t.footholds != nil && t.taskID > 0 {
 				if cidrs, err := t.footholds.ListActiveFootholdCIDRs(t.taskID, pivotName); err == nil {
@@ -97,44 +207,80 @@ func (t *ToolSet) netProbe() actool.CoreTool {
 			if timeout <= 0 {
 				timeout = 3 * time.Second
 			}
-			runCtx, cancel := context.WithTimeout(ctx, timeout+30*time.Second)
+			shards := max((len(ports)+netprobe.MaxPorts-1)/netprobe.MaxPorts, 1)
+			runCtx, cancel := context.WithTimeout(ctx, time.Duration(shards)*(timeout+30*time.Second))
 			defer cancel()
-			results, err := netprobe.Probe(runCtx, req)
+			results, err := runNetProbeShards(runCtx, req, ports, netprobe.Probe)
 			if err != nil {
 				return actool.Errorf("探测失败：" + err.Error()), nil
 			}
-			open := make([]netprobe.Result, 0, len(results))
-			for _, r := range results {
-				if r.Open {
-					open = append(open, r)
-				}
-			}
-			registered := t.registerProbedTargets(pivotName, open)
-			return jsonResult(map[string]any{
-				"results":           results,
-				"open_count":        len(open),
-				"registered_assets": registered,
-				"pivot":             pivotName,
-			})
+			return t.netProbeResult(results, pivotName)
 		})
 }
 
-// registerProbedTargets records live private targets as task assets and appends
-// the confirming /24 to the pivot's foothold. The returned map is asset id by
-// "host:port" for hosts that produced an asset.
-func (t *ToolSet) registerProbedTargets(pivotName string, results []netprobe.Result) map[string]int64 {
+// netProbeResult reports probe outcomes. A run where every port was refused by
+// the outbound policy did not execute any probe and must not look like "all
+// ports closed".
+func (t *ToolSet) netProbeResult(results []netprobe.Result, pivotName string) (actool.Result, error) {
+	open := make([]netprobe.Result, 0, len(results))
+	denied := 0
+	for _, r := range results {
+		if r.Open {
+			open = append(open, r)
+		}
+		if r.Denied {
+			denied++
+		}
+	}
+	probed := len(results)
+	if probed > 0 && denied > 0 && len(open) == 0 && denied == probed {
+		reason := ""
+		for _, r := range results {
+			if r.Denied && r.Error != "" {
+				reason = r.Error
+				break
+			}
+		}
+		message := fmt.Sprintf("探测未执行：全部 %d 个目标/端口被出站策略拒绝（denied_count=%d，probed_count=%d）",
+			probed, denied, probed)
+		if reason != "" {
+			message += "；首个原因：" + reason
+		}
+		return actool.Errorf(message), nil
+	}
+	registered, err := t.registerProbedTargets(pivotName, open)
+	if err != nil {
+		log.Printf("[egress] 可达地址记录写入失败 task_id=%d", t.taskID)
+		return actool.Errorf("可达地址记录写入失败"), nil
+	}
+	return jsonResult(map[string]any{
+		"results":           results,
+		"probed_count":      probed,
+		"denied_count":      denied,
+		"open_count":        len(open),
+		"registered_assets": registered,
+		"pivot":             pivotName,
+	})
+}
+
+// registerProbedTargets records live targets as task assets and stores each
+// observed IPv4 address without inferring reachability for its subnet.
+func (t *ToolSet) registerProbedTargets(pivotName string, results []netprobe.Result) (map[string]int64, error) {
 	out := map[string]int64{}
 	if len(results) == 0 {
-		return out
+		return out, nil
 	}
-	zone, viaAssetID := t.footholdZone(pivotName)
+	zone, viaAssetID, viaFootholdID := t.footholdZone(pivotName)
 	seenCIDR := map[string]bool{}
 	for _, r := range results {
 		host := strings.TrimSpace(r.Target)
 		ip := net.ParseIP(host)
 		if t.as != nil && t.taskID > 0 {
 			if ip != nil {
-				req := db.UpsertIPReq{IP: ip.String(), TaskID: t.taskID, NetworkZone: zone, ViaAssetID: viaAssetID}
+				req := db.UpsertIPReq{
+					IP: ip.String(), TaskID: t.taskID, NetworkZone: zone,
+					ViaAssetID: viaAssetID, ViaFootholdID: viaFootholdID,
+				}
 				req.OpenPorts = []db.PortService{{Port: r.Port, Service: probedServiceName(r)}}
 				if id, err := t.as.UpsertIP(req); err == nil {
 					out[net.JoinHostPort(host, strconv.Itoa(r.Port))] = id
@@ -152,7 +298,7 @@ func (t *ToolSet) registerProbedTargets(pivotName string, results []netprobe.Res
 					URL: scheme + "://" + hostPort + "/", TaskID: t.taskID,
 					PageTitle: r.HTTPTitle, FaviconMMH3: r.FaviconMMH3,
 					StatusCode:  intPtrOrNil(r.HTTPStatus),
-					NetworkZone: zone, ViaAssetID: viaAssetID,
+					NetworkZone: zone, ViaAssetID: viaAssetID, ViaFootholdID: viaFootholdID,
 				})
 				if err == nil {
 					out[net.JoinHostPort(host, strconv.Itoa(r.Port))] = id
@@ -163,41 +309,45 @@ func (t *ToolSet) registerProbedTargets(pivotName string, results []netprobe.Res
 		if ip == nil || !ip.IsPrivate() || pivotName == "" || t.footholds == nil || t.taskID <= 0 {
 			continue
 		}
-		cidr := private24(ip)
-		if cidr == "" || seenCIDR[cidr] {
+		if ip.To4() == nil {
+			continue
+		}
+		cidr := ip.String() + "/32"
+		if seenCIDR[cidr] {
 			continue
 		}
 		seenCIDR[cidr] = true
-		_ = t.footholds.AppendFootholdProbedCIDR(t.taskID, pivotName, cidr)
+		if err := t.footholds.AppendFootholdProbedCIDR(t.taskID, pivotName, cidr); err != nil {
+			return nil, err
+		}
 	}
-	return out
+	return out, nil
 }
 
-// footholdZone returns the private network zone label and the foothold asset id
-// for a pivot, as task:<id>:via:<foothold_asset_id>. Without a registered
-// foothold the zone is empty, which keeps the default global behaviour.
-func (t *ToolSet) footholdZone(pivotName string) (string, int64) {
+// footholdZone returns the private network zone label, the foothold asset id,
+// and the foothold ledger row id for a pivot. A matched row with an id uses
+// task:<task>:via:fh:<row> so the same address discovered through two foothold
+// instances stays two assets; legacy rows fall back to task:<task>:via:<asset>.
+func (t *ToolSet) footholdZone(pivotName string) (string, int64, int64) {
 	if t.footholds == nil || t.taskID <= 0 || strings.TrimSpace(pivotName) == "" {
-		return "", 0
+		return "", 0, 0
 	}
 	footholds, err := t.footholds.ListTaskFootholds(t.taskID)
 	if err != nil {
-		return "", 0
+		return "", 0, 0
 	}
 	for _, f := range footholds {
-		if f.PivotName == pivotName && f.AssetID > 0 {
-			return fmt.Sprintf("task:%d:via:%d", t.taskID, f.AssetID), f.AssetID
+		if f.PivotName != pivotName {
+			continue
+		}
+		if f.ID > 0 {
+			return fmt.Sprintf("task:%d:via:fh:%d", t.taskID, f.ID), f.AssetID, f.ID
+		}
+		if f.AssetID > 0 {
+			return fmt.Sprintf("task:%d:via:%d", t.taskID, f.AssetID), f.AssetID, 0
 		}
 	}
-	return "", 0
-}
-
-func private24(ip net.IP) string {
-	v4 := ip.To4()
-	if v4 == nil {
-		return ""
-	}
-	return fmt.Sprintf("%d.%d.%d.0/24", v4[0], v4[1], v4[2])
+	return "", 0, 0
 }
 
 func probedServiceName(r netprobe.Result) string {

@@ -3,7 +3,10 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"testing"
@@ -11,6 +14,7 @@ import (
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/internal/egress"
+	"github.com/Autumn-27/artex/internal/pivot"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -217,7 +221,7 @@ func TestListenerRejectsWildcardAndLowPorts(t *testing.T) {
 func TestIntranetToolsRefuseWithoutWiring(t *testing.T) {
 	ts := NewToolSet(nil, "")
 	ts.SetTaskID(5)
-	for _, name := range []string{"pivot_open", "pivot_list", "pivot_close", "pivot_env", "ssh_exec", "db_inspect", "tcp_send", "credential_list", "credential_add", "session_login", "web_recon", "net_probe"} {
+	for _, name := range []string{"pivot_open", "pivot_list", "pivot_close", "pivot_env", "foothold_report", "ssh_exec", "db_inspect", "tcp_send", "credential_list", "credential_add", "session_login", "net_probe"} {
 		var tool actool.CoreTool
 		for _, candidate := range ts.IntranetTools() {
 			if candidate.Name() == name {
@@ -347,6 +351,60 @@ func TestCredentialAddRejectsPlaintext(t *testing.T) {
 	}
 }
 
+func TestSessionLoginRefusesQueryCredentials(t *testing.T) {
+	tools := NewToolSet(nil, "")
+	tools.SetTaskID(3)
+	tools.SetCredentialService(newFakeCredentialService())
+	res := callAgentTool(t, tools.sessionLogin(), map[string]any{
+		"credential_id": 1, "endpoint": "https://login.example.invalid/", "method": "get",
+	})
+	if !res.IsError || !strings.Contains(res.Flatten(), "必须通过请求体提交凭据") {
+		t.Fatalf("query-based login was not refused at input validation: %s", res.Flatten())
+	}
+}
+
+func TestSessionLoginDoesNotFollowCredentialRedirect(t *testing.T) {
+	const canary = "fixture-login-secret"
+	requests := make(chan string, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests <- r.URL.Path
+		if r.URL.Path == "/login" {
+			w.Header().Set("Location", "/redirect?value="+canary)
+			w.WriteHeader(http.StatusTemporaryRedirect)
+		}
+	}))
+	defer server.Close()
+	creds := newFakeCredentialService()
+	endpoint := server.URL + "/login"
+	cred, err := creds.StoreCandidate(3, db.TaskCredential{Endpoint: endpoint, Health: "unknown"}, canary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tools := NewToolSet(nil, "")
+	tools.SetTaskID(3)
+	tools.SetCredentialService(creds)
+	res := callAgentTool(t, tools.sessionLogin(), map[string]any{"credential_id": cred.ID, "endpoint": endpoint, "session": "none"})
+	if res.IsError || strings.Contains(res.Flatten(), canary) {
+		t.Fatal("login failed or returned sensitive data")
+	}
+	select {
+	case path := <-requests:
+		if path != "/login" {
+			t.Fatalf("first request path = %q", path)
+		}
+	default:
+		t.Fatal("login request was not received")
+	}
+	select {
+	case <-requests:
+		t.Fatal("login followed a redirect")
+	default:
+	}
+	if len(creds.results) != 0 {
+		t.Fatalf("redirect changed credential health: %v", creds.results)
+	}
+}
+
 func TestWebReconParsesOpenAPIAndJS(t *testing.T) {
 	doc := []byte(`{"openapi":"3.0.0","paths":{"/user/{id};v=1":{"get":{"parameters":[{"name":"id","in":"path"}],"security":[{"bearer":[]}]},"post":{"requestBody":{"content":{"application/json":{"schema":{"type":"object","properties":{"name":{"type":"string"}}}}}}}}}}`)
 	endpoints, ok := parseOpenAPIDocument(doc, "http://x/openapi.json")
@@ -391,6 +449,71 @@ func TestEgressGuardRequiredForSocketTools(t *testing.T) {
 	res, err = ts.tcpSend().Call(context.Background(), json.RawMessage(`{"host":"10.0.0.5","port":80,"payload":"x","pivot":"missing"}`), nil)
 	if err != nil || !res.IsError {
 		t.Fatalf("tcp_send with unknown pivot: %v %s", err, res.Flatten())
+	}
+}
+
+func TestDBInspectReportsDeadlineAsToolError(t *testing.T) {
+	tools := NewToolSet(nil, "")
+	tools.SetEgressGuard(egress.NewGuard())
+	ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+
+	res, err := tools.dbInspect().Call(ctx, json.RawMessage("{\"kind\":\"mysql\",\"host\":\"192.0.2.4\"}"), nil)
+	if err != nil || !res.IsError {
+		t.Fatalf("deadline must be a tool error, got %v, %s", err, res.Flatten())
+	}
+	var out struct {
+		Error     string `json:"error"`
+		ErrorKind string `json:"error_kind"`
+	}
+	if err := json.Unmarshal([]byte(res.Flatten()), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Error != "连接或查询超时" || out.ErrorKind != "net_err" {
+		t.Fatalf("error = %q kind=%q, want deadline/net_err", out.Error, out.ErrorKind)
+	}
+}
+
+type failingFootholdStore struct {
+	upsertErr error
+	seen      db.TaskFoothold
+}
+
+func (f *failingFootholdStore) UpsertTaskFoothold(in db.TaskFoothold) (db.TaskFoothold, error) {
+	f.seen = in
+	if f.upsertErr != nil {
+		return db.TaskFoothold{}, f.upsertErr
+	}
+	return in, nil
+}
+func (*failingFootholdStore) ListTaskFootholds(int64) ([]db.TaskFoothold, error) { return nil, nil }
+func (*failingFootholdStore) UpdateTaskFootholdState(int64, string, string, string) error {
+	return nil
+}
+func (*failingFootholdStore) AppendFootholdProbedCIDR(int64, string, string) error { return nil }
+func (*failingFootholdStore) ListActiveFootholdCIDRs(int64, string) ([]*net.IPNet, error) {
+	return nil, nil
+}
+
+func TestRecordPivotFootholdNormalizesKindAndFailsOnStoreError(t *testing.T) {
+	store := &failingFootholdStore{}
+	tools := NewToolSet(nil, "")
+	tools.SetTaskID(9)
+	tools.SetFootholdStore(store)
+
+	if err := tools.recordPivotFoothold(&pivot.Session{ID: 1, Name: "bridge", Mode: pivot.ModeHTTPBridge}, 42, "", ""); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if store.seen.Kind != "webshell" || store.seen.Privilege != "user" {
+		t.Fatalf("foothold = %+v, want kind=webshell privilege=user", store.seen)
+	}
+
+	store.upsertErr = errors.New("database read-only")
+	if err := tools.recordPivotFoothold(&pivot.Session{ID: 2, Name: "fwd", Mode: pivot.ModePortForward}, 42, "", ""); err == nil {
+		t.Fatal("expected persistence error to propagate")
+	}
+	if store.seen.Kind != "rce_shell" {
+		t.Fatalf("port_forward kind = %q, want rce_shell", store.seen.Kind)
 	}
 }
 

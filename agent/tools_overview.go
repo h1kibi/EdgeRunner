@@ -394,7 +394,9 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 			m["total_runs"] = h.TotalRuns
 			m["consecutive_dry_runs"] = h.ConsecutiveDryRuns
 			m["runs_since_finding"] = h.RunsSinceLastFinding
+			m["runs_since_objective"] = h.RunsSinceObjective
 			m["worker_seconds"] = h.WorkerSeconds
+			m["worker_seconds_since_objective"] = h.WorkerSecondsSinceObjective
 			m["autonomy_status"] = h.AutonomyStatus
 			m["human_involved"] = h.HumanInvolved
 		}
@@ -528,6 +530,17 @@ func (t *ToolSet) plannerOverviewData() map[string]any {
 	} else {
 		out["recent_done_intents"] = []map[string]any{}
 	}
+	if list, ok := out["running_intents"].([]map[string]any); ok {
+		for _, item := range list {
+			id, _ := item["id"].(int64)
+			if id <= 0 {
+				continue
+			}
+			if timing, err := t.ts.IntentTiming(id); err == nil && timing.Segmentable {
+				item["timing"] = timing
+			}
+		}
+	}
 	if list, ok := base["finding_list"].([]map[string]any); ok {
 		if len(list) > 10 {
 			list = list[:10]
@@ -597,6 +610,8 @@ func (t *ToolSet) plannerOverviewData() map[string]any {
 	out["variant_targets"] = t.variantTargets()
 	out["footholds"] = t.footholdOverview(10)
 	out["credential_matches"] = t.credentialMatches()
+	out["credential_matrix_pending"] = t.credentialMatrixPending(6)
+	out["target_health"] = t.targetHealthOverview(8)
 	out["stale_open_intents"] = staleOpenIntents(base["open_intents"])
 	if stage := t.budgetStage(); stage != nil {
 		out["budget_stage"] = stage
@@ -612,6 +627,22 @@ func (t *ToolSet) plannerOverviewData() map[string]any {
 	}
 	if counts, ok := base["information_counts"]; ok {
 		out["information_counts"] = counts
+	}
+	if t.ts != nil && t.taskID > 0 {
+		if closures, err := t.ts.ListClosedTargets(t.taskID); err == nil {
+			items := make([]map[string]any, 0, len(closures))
+			for _, closure := range closures {
+				if len(items) >= 20 {
+					break
+				}
+				items = append(items, map[string]any{
+					"target_key": closure.TargetKey,
+					"reason":     truncRunesValue(closure.Reason, 160),
+					"created_at": closure.CreatedAt.UTC().Format(time.RFC3339),
+				})
+			}
+			out["closed_targets"] = items
+		}
 	}
 	trimPlannerOverviewToBudget(out, plannerOverviewMaxBytes)
 	return out
@@ -654,20 +685,22 @@ func compactPlannerRoutes(routes []map[string]any) []map[string]any {
 	out := make([]map[string]any, 0, len(routes))
 	for _, r := range routes {
 		m := map[string]any{
-			"route_id":             r["route_id"],
-			"phase":                r["phase"],
-			"objective":            r["objective"],
-			"effort":               r["effort"],
-			"asset_ids":            r["asset_ids"],
-			"active_intents":       r["active_intents"],
-			"total_runs":           r["total_runs"],
-			"consecutive_dry_runs": r["consecutive_dry_runs"],
-			"runs_since_finding":   r["runs_since_finding"],
-			"worker_seconds":       r["worker_seconds"],
-			"autonomy_status":      r["autonomy_status"],
-			"human_involved":       r["human_involved"],
-			"last_checkpoint_id":   int64(0),
-			"last_summary":         "",
+			"route_id":                       r["route_id"],
+			"phase":                          r["phase"],
+			"objective":                      r["objective"],
+			"effort":                         r["effort"],
+			"asset_ids":                      r["asset_ids"],
+			"active_intents":                 r["active_intents"],
+			"total_runs":                     r["total_runs"],
+			"consecutive_dry_runs":           r["consecutive_dry_runs"],
+			"runs_since_finding":             r["runs_since_finding"],
+			"runs_since_objective":           r["runs_since_objective"],
+			"worker_seconds":                 r["worker_seconds"],
+			"worker_seconds_since_objective": r["worker_seconds_since_objective"],
+			"autonomy_status":                r["autonomy_status"],
+			"human_involved":                 r["human_involved"],
+			"last_checkpoint_id":             int64(0),
+			"last_summary":                   "",
 		}
 		if cp, ok := r["checkpoint"].(map[string]any); ok {
 			if id, ok := cp["id"].(int64); ok {
@@ -931,7 +964,10 @@ func trimPlannerOverviewToBudget(out map[string]any, maxBytes int) {
 	shrinkOverviewList(out, "finding_candidates", 0, maxBytes)
 	shrinkOverviewList(out, "recent_done_intents", 4, maxBytes)
 	shrinkOverviewList(out, "credential_matches", 2, maxBytes)
+	shrinkOverviewList(out, "credential_matrix_pending", 2, maxBytes)
+	shrinkOverviewList(out, "target_health", 3, maxBytes)
 	shrinkOverviewList(out, "stale_open_intents", 2, maxBytes)
+	shrinkOverviewList(out, "closed_targets", 5, maxBytes)
 	shrinkOverviewList(out, "footholds", 2, maxBytes)
 	if fits() {
 		return
@@ -970,7 +1006,8 @@ func trimPlannerOverviewToBudget(out map[string]any, maxBytes int) {
 	shrinkOverviewList(out, "milestones", 1, maxBytes)
 	for _, key := range []string{
 		"information_counts", "cold_digest_ids", "related_tasks", "guard_attributions", "coverage",
-		"credential_matches", "stale_open_intents",
+		"credential_matches", "credential_matrix_pending", "target_health", "stale_open_intents",
+		"closed_targets",
 	} {
 		if fits() {
 			return
@@ -1451,6 +1488,14 @@ func footholdSummaries(fs []db.TaskFoothold) []map[string]any {
 		}
 		if strings.TrimSpace(f.HealthNote) != "" {
 			m["health_note"] = truncateRunesBytes(f.HealthNote, 240)
+		}
+		if len(f.SelfIPs) > 0 {
+			m["self_ips"] = f.SelfIPs
+			m["self_ips_note"] = "立足点自身接口，禁止作为外部横向目标"
+		}
+		if len(f.GatewayIPs) > 0 {
+			m["gateway_ips"] = f.GatewayIPs
+			m["gateway_ips_note"] = "默认路由网关，已降权；deep 意图需独立凭据或证据"
 		}
 		out = append(out, m)
 	}

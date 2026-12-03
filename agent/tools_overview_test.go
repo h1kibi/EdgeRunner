@@ -183,6 +183,59 @@ func TestPlannerOverviewKeepsMilestonesBeyondRecentFactsWindow(t *testing.T) {
 
 // 路线存在 paused 意图与 need_human 事实时，概览与规划者投影都要带出挂起意图
 // 和卡点原因，让规划者避开同一受阻点。
+func TestPlannerOverviewExposesClosedTargetsAndObjectiveFields(t *testing.T) {
+	d := testDB(t)
+	t.Cleanup(func() { d.Close() })
+	task, err := d.CreateTask("closed targets", "fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.DeleteTask(task.ID) })
+	store := d.Exploration(task.ExplorationID)
+
+	intentID, _, err := store.AddIntentWithEdges(map[string]any{"summary": "route with health", "effort": "standard"}, 5, nil, "planner", 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	routeID := db.ParseIntentRoute(nodeByID(t, store, intentID)).RouteID
+	if err := store.CloseTarget(task.ID, "10.0.0.9", "exhausted"); err != nil {
+		t.Fatal(err)
+	}
+
+	ts := NewToolSet(store, "planner")
+	ts.SetTaskID(task.ID)
+	out := ts.plannerOverviewData()
+	closed, _ := out["closed_targets"].([]map[string]any)
+	if len(closed) != 1 || closed[0]["target_key"] != "10.0.0.9" || closed[0]["reason"] != "exhausted" {
+		t.Fatalf("closed_targets = %#v", out["closed_targets"])
+	}
+	routes, _ := out["routes"].([]map[string]any)
+	var route map[string]any
+	for _, r := range routes {
+		if fmt.Sprint(r["route_id"]) == fmt.Sprint(routeID) {
+			route = r
+		}
+	}
+	if route == nil {
+		t.Fatalf("route %d missing: %#v", routeID, routes)
+	}
+	for _, key := range []string{"runs_since_objective", "worker_seconds_since_objective"} {
+		if _, ok := route[key]; !ok {
+			t.Fatalf("route field %s missing: %#v", key, route)
+		}
+	}
+	compact := compactPlannerRoutes(routes)
+	for _, r := range compact {
+		if fmt.Sprint(r["route_id"]) == fmt.Sprint(routeID) {
+			if _, ok := r["runs_since_objective"]; !ok {
+				t.Fatalf("compact route lost runs_since_objective: %#v", r)
+			}
+			return
+		}
+	}
+	t.Fatalf("route %d missing from compact projection", routeID)
+}
+
 func TestPlannerOverviewExposesPausedRoute(t *testing.T) {
 	d := testDB(t)
 	t.Cleanup(func() { d.Close() })

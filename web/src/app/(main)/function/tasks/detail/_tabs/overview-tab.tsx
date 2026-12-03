@@ -29,6 +29,7 @@ import { Input } from "@/components/ui/input";
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 import { Progress } from "@/components/ui/progress";
 import { Switch } from "@/components/ui/switch";
+import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
 import type {
   AssetInterceptKind,
@@ -147,6 +148,8 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const [editConText, setEditConText] = React.useState("");
   const [editConKind, setEditConKind] = React.useState<TaskConstraint["kind"]>("deny");
   const [pivotPolicyBusy, setPivotPolicyBusy] = React.useState(false);
+  const [authorizedCidrs, setAuthorizedCidrs] = React.useState("");
+  const [authorizedBusy, setAuthorizedBusy] = React.useState(false);
 
   const loadTokens = React.useCallback(async () => {
     try {
@@ -313,6 +316,39 @@ export function OverviewTab({ taskId }: { taskId: string }) {
       await api.deleteTaskScope(taskId, row.id);
     } catch {
       await loadScope(); // 删除失败：重新拉取还原
+    }
+  };
+
+  React.useEffect(() => {
+    let cancelled = false;
+    api
+      .taskAuthorizedCIDRs(taskId)
+      .then((list) => {
+        if (!cancelled) setAuthorizedCidrs(list.join("\n"));
+      })
+      .catch(() => {
+        if (!cancelled) setAuthorizedCidrs("");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [taskId]);
+
+  const saveAuthorizedCidrs = async () => {
+    if (authorizedBusy) return;
+    setAuthorizedBusy(true);
+    try {
+      const list = authorizedCidrs
+        .split(/\r?\n/)
+        .map((value) => value.trim())
+        .filter(Boolean);
+      const saved = await api.setTaskAuthorizedCIDRs(taskId, list);
+      setAuthorizedCidrs(saved.join("\n"));
+      toast.success("预授权内网范围已保存");
+    } catch (e) {
+      toast.error("保存失败：" + (e instanceof Error ? e.message : String(e)));
+    } finally {
+      setAuthorizedBusy(false);
     }
   };
 
@@ -756,6 +792,30 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           </label>
         </CardContent>
       </Card>
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2 text-base">
+            <ShieldCheckIcon className="size-4 text-emerald-500" /> 预授权内网范围
+          </CardTitle>
+          <CardDescription>
+            每行一个 CIDR。无 allow 规则时，目标需落在该范围内；开启自动范围时还需命中当前立足点的可达观测。
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="flex flex-col gap-3">
+          <Textarea
+            value={authorizedCidrs}
+            onChange={(e) => setAuthorizedCidrs(e.target.value)}
+            placeholder={"10.0.0.0/8\n172.16.0.0/12"}
+            className="min-h-24 font-mono text-sm"
+            disabled={!task || authorizedBusy}
+          />
+          <div className="flex justify-end">
+            <Button size="sm" onClick={() => void saveAuthorizedCidrs()} disabled={!task || authorizedBusy}>
+              {authorizedBusy ? "保存中…" : "保存范围"}
+            </Button>
+          </div>
+        </CardContent>
+      </Card>
       {coverage && coverage.enabled && coverage.scope_rows > 0 && (
         <Card>
           <CardHeader>
@@ -789,7 +849,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           </CardContent>
         </Card>
       )}
-      {/* LLM Token 用量：按模型分组，数据来自 llm_records（需开启 LLM 录制）。 */}
+      {/* LLM Token 用量：按模型分组，数据来自 llm_usage 计量账本。 */}
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2 text-base">

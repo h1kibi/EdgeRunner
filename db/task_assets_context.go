@@ -22,6 +22,16 @@ context_tasks AS (
   WHERE relation.task_id=$1
 )`
 
+// Historical global private assets may only be read in an owning task context.
+const privateAssetNetworksSQL = `ARRAY['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '100.64.0.0/10']::inet[]`
+
+const legacyAssetShareableSQL = `(a.network_zone = 'global' AND a.company_id IS NULL AND (
+  try_inet(a.ip) <<= ANY (` + privateAssetNetworksSQL + `)
+  OR try_inet(a.domain) <<= ANY (` + privateAssetNetworksSQL + `)
+)) IS NOT TRUE`
+
+const contextAssetVisibleSQL = `(` + legacyAssetShareableSQL + ` OR ctx.task_id = ANY(a.task_ids))`
+
 const contextCoverageCTE = directTaskContextCTE + `,
 target AS (
   SELECT DISTINCT a.id, a.type,
@@ -48,6 +58,7 @@ target AS (
          OR lower(regexp_replace(COALESCE(a.app_icp,''), '[[:space:]]+', '', 'g')) = ts.value
        ) AND (a.network_zone = 'global' OR a.network_zone = ts.network_zone OR ctx.task_id = ANY(a.task_ids)))
   )
+  WHERE ` + contextAssetVisibleSQL + `
 	UNION
 	SELECT a.id, a.type,
 	       COALESCE(a.url, a.domain, a.ip, a.app_name, a.root_domain, '') AS label
@@ -55,12 +66,15 @@ target AS (
 	JOIN exploration_anchors ea ON ea.asset_id=a.id
 	JOIN exploration_nodes en ON en.id=ea.node_id
 	JOIN context_tasks ctx ON ctx.exploration_id=en.exploration_id
+  WHERE ` + contextAssetVisibleSQL + `
 ),
 tested AS (
   SELECT DISTINCT ea.asset_id
   FROM exploration_anchors ea
   JOIN exploration_nodes en ON en.id=ea.node_id AND en.kind='fact'
   JOIN context_tasks ctx ON ctx.exploration_id=en.exploration_id
+  JOIN assets a ON a.id=ea.asset_id
+  WHERE ` + contextAssetVisibleSQL + `
 )`
 
 // scopeTargetCTE selects every asset that BELONGS to the current task's (and its
@@ -107,6 +121,7 @@ target AS (
          OR lower(regexp_replace(COALESCE(a.app_icp,''), '[[:space:]]+', '', 'g')) = ts.value
        ) AND (a.network_zone = 'global' OR a.network_zone = ts.network_zone OR ctx.task_id = ANY(a.task_ids)))
   )
+  WHERE ` + contextAssetVisibleSQL + `
 )`
 
 // ListTaskScopeWithSources returns the current task's scope followed by the
@@ -236,6 +251,8 @@ context_assets AS (
   FROM exploration_anchors ea
   JOIN exploration_nodes en ON en.id=ea.node_id
   JOIN context_tasks ctx ON ctx.exploration_id=en.exploration_id
+  JOIN assets a ON a.id=ea.asset_id
+  WHERE `+contextAssetVisibleSQL+`
   UNION
   SELECT DISTINCT a.id
   FROM assets a
@@ -260,6 +277,7 @@ context_assets AS (
          OR lower(regexp_replace(COALESCE(a.app_icp,''), '[[:space:]]+', '', 'g')) = ts.value
        ) AND (a.network_zone = 'global' OR a.network_zone = ts.network_zone OR ctx.task_id = ANY(a.task_ids)))
   )
+  WHERE `+contextAssetVisibleSQL+`
 )
 SELECT COALESCE(a.domain,''), COALESCE(a.ip,''), COALESCE(a.url,'')
 FROM assets a JOIN context_assets ctx ON ctx.id=a.id`, taskID)

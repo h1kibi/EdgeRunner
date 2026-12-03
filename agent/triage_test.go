@@ -106,6 +106,25 @@ func TestClassifyFindingEvidence(t *testing.T) {
 	}
 }
 
+func TestVersionBannerGateNeedsThinEvidence(t *testing.T) {
+	thin := classifyFindingEvidence("RCE", "Apache 2.4.49 版本号判断存在路径穿越", "Server: Apache/2.4.49", "", nil, 0)
+	if !thin.Reject {
+		t.Fatalf("thin version guess was accepted: %+v", thin)
+	}
+
+	echo := "curl -s http://10.0.0.5/cgi-bin/.%2e/.%2e/etc/passwd -> HTTP/1.1 200 OK\r\n" +
+		"root:x:0:0:root:/root:/bin/bash\r\ndaemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin"
+	got := classifyFindingEvidence("路径穿越", "banner 显示 Apache 2.4.49，请求后读取了 /etc/passwd 真实回显", echo, "", nil, 0)
+	if got.Reject || got.State != TriageVerifying {
+		t.Fatalf("version text with real echo = %+v, want verifying", got)
+	}
+
+	withPoC := classifyFindingEvidence("路径穿越", "版本号指向 Apache 2.4.49 路径穿越", "按 PoC 请求返回了文件内容", "GET /cgi-bin/.%2e/.%2e/etc/passwd", nil, 0)
+	if withPoC.Reject || withPoC.State != TriageVerifying {
+		t.Fatalf("version text with PoC = %+v, want verifying", withPoC)
+	}
+}
+
 // A finding whose triage state is verifying/rejected cannot prove a goal: the
 // whole point of the gate is that an unverified guess cannot end the task.
 func TestVerifyingFindingCannotProveGoal(t *testing.T) {

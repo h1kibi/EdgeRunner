@@ -508,7 +508,7 @@ func TestWatchdogFastDoesNotCreateAskWhileUnavailable(t *testing.T) {
 	if snap == nil {
 		t.Fatal("run disappeared")
 	}
-	s.watchdog.fast.createAsk(t.Context(), task, *snap, cfg, true)
+	s.watchdog.fast.createAsk(t.Context(), task, *snap, cfg, true, "")
 	if card, err := m.pg.OpenWatchdogAsk(t.Context(), runID, 0); err != nil || card != nil {
 		t.Fatalf("ask was created while the default card was open: %+v err=%v", card, err)
 	}
@@ -571,7 +571,7 @@ func TestWatchdogFastMidCycleAskKeepsCycleBoundary(t *testing.T) {
 	cfg := watchdogConfig{Enabled: true, CycleAfter: 20 * time.Minute, AgentRetry: time.Minute}
 	clock = clock.Add(10 * time.Minute)
 	snap := monitor.Lookup(intent.ID)
-	s.watchdog.fast.createAsk(t.Context(), task, *snap, cfg, false)
+	s.watchdog.fast.createAsk(t.Context(), task, *snap, cfg, false, "")
 
 	card, err := s.m.pg.OpenWatchdogAsk(t.Context(), runID, 0)
 	if err != nil || card == nil {

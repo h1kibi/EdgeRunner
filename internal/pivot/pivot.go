@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"strconv"
 	"sync"
@@ -21,12 +22,40 @@ const (
 	ModeSSH         = "ssh"
 	ModeHTTPBridge  = "http_bridge"
 	ModePortForward = "port_forward"
+	// ModeAuto 只用于 pivot_open：按可用输入依次尝试 ssh、http_bridge、port_forward。
+	ModeAuto = "auto"
 
-	// DefaultIdleTimeout 控制无连接会话的回收时间。
-	DefaultIdleTimeout = 5 * time.Minute
+	// DefaultIdleTimeout 控制无连接会话的回收时间；30 分钟与意图的默认执行周期对齐。
+	DefaultIdleTimeout = 30 * time.Minute
 	// DegradedFailureThreshold 是通道传输故障的连续次数阈值。
 	DegradedFailureThreshold = 3
+
+	// HealthAlive 表示通道健康检查通过且能力已实测。
+	HealthAlive = "alive"
+	// HealthCapabilityUnverified 表示健康接口有响应，但流式能力尚未端到端验证。
+	HealthCapabilityUnverified = "capability_unverified"
+	// HealthDegraded 表示运行期连续传输故障。
+	HealthDegraded = "degraded"
 )
+
+// DriverCapabilities 描述通道驱动报告的运行能力。SupportsStreaming 为 nil 表示
+// 尚未验证；false 表示已验证不支持流式长连接。
+type DriverCapabilities struct {
+	HealthStatus      string
+	TransportMode     string
+	SupportsStreaming *bool
+	HealthDetail      string
+}
+
+// CapabilityReporter 由能够报告能力状态的驱动实现。
+type CapabilityReporter interface {
+	Capabilities() DriverCapabilities
+}
+
+// CapabilityMarker 由能在真实隧道验证后更新能力状态的驱动实现。
+type CapabilityMarker interface {
+	MarkVerified(streaming bool)
+}
 
 // Spec 描述一次跳板会话的建立参数。
 type Spec struct {
@@ -41,6 +70,7 @@ type Spec struct {
 	BridgeURL   string
 	BridgeToken string
 	BridgeLang  string // php | jsp | aspx | node | python
+	BridgeMode  string // full | half | oneshot；空值默认 full
 	TargetHint  string
 }
 
@@ -93,6 +123,13 @@ type Session struct {
 	Healthy   bool
 	RTT       time.Duration
 
+	// HealthStatus / TransportMode / SupportsStreaming / HealthDetail 如实描述
+	// 已验证的能力；未验证的流式能力以 nil 表示，不等同于不可用。
+	HealthStatus      string
+	TransportMode     string
+	SupportsStreaming *bool
+	HealthDetail      string
+
 	port  int
 	token string
 	rt    *sessionRuntime
@@ -139,6 +176,7 @@ type Config struct {
 	AutoPivotScope     bool
 	PivotCloudMetadata bool
 	FootholdCIDRs      []*net.IPNet
+	AuthorizedCIDRs    []*net.IPNet
 	AllowBoundedProbe  bool
 
 	// CredentialLoader 按任务凭据编号解出认证信息。
@@ -149,6 +187,8 @@ type Config struct {
 	InsecureHostKeys bool
 	// OnDegraded 在连续传输故障达到阈值时调用一次。
 	OnDegraded func(Session)
+	// OnClosed 在会话被 Close 或空闲回收后调用；停机清理不触发。
+	OnClosed func(name, reason string)
 	// IdleTimeout 覆盖默认空闲回收时间。
 	IdleTimeout time.Duration
 	// Now 供测试替换时钟。
@@ -311,6 +351,7 @@ func (m *Manager) OpenWithAuth(ctx context.Context, spec Spec, auth Auth) (*Sess
 	}
 
 	rt := newSessionRuntime(driver, token, m.cfg.OnDegraded)
+	caps := sessionCapabilities(driver, spec)
 	sess := &Session{
 		ID:        atomic.AddInt64(&m.nextID, 1),
 		Index:     int(atomic.AddInt64(&m.nextIdx, 1)),
@@ -321,9 +362,15 @@ func (m *Manager) OpenWithAuth(ctx context.Context, spec Spec, auth Auth) (*Sess
 		StartedAt: m.now(),
 		Healthy:   true,
 		RTT:       rtt,
-		port:      addr.Port,
-		token:     token,
-		rt:        rt,
+
+		HealthStatus:      caps.HealthStatus,
+		TransportMode:     caps.TransportMode,
+		SupportsStreaming: caps.SupportsStreaming,
+		HealthDetail:      caps.HealthDetail,
+
+		port:  addr.Port,
+		token: token,
+		rt:    rt,
 	}
 	rt.session = sess
 	rt.manager = m
@@ -351,6 +398,21 @@ func (m *Manager) OpenWithAuth(ctx context.Context, spec Spec, auth Auth) (*Sess
 	return sess, nil
 }
 
+func sessionCapabilities(driver Driver, spec Spec) DriverCapabilities {
+	if reporter, ok := driver.(CapabilityReporter); ok {
+		return reporter.Capabilities()
+	}
+	switch spec.Mode {
+	case ModeSSH, ModePortForward:
+		return DriverCapabilities{
+			HealthStatus:      HealthAlive,
+			TransportMode:     spec.Mode,
+			SupportsStreaming: new(true),
+		}
+	}
+	return DriverCapabilities{}
+}
+
 func (m *Manager) buildDriver(ctx context.Context, spec Spec, auth Auth, parent *Session) (Driver, error) {
 	if m.customFactory {
 		return m.factory(spec)
@@ -371,6 +433,23 @@ func (m *Manager) defaultFactory(spec Spec) (Driver, error) {
 	return nil, errors.New("缺少认证信息，无法构造驱动")
 }
 
+// ActivePorts returns the loopback ports currently held by live sessions. The
+// guard uses it to permit exactly those platform-created endpoints.
+func (m *Manager) ActivePorts() map[int]struct{} {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make(map[int]struct{}, len(m.sessions))
+	for _, s := range m.sessions {
+		if s.port > 0 {
+			out[s.port] = struct{}{}
+		}
+	}
+	return out
+}
+
 // Get 按名称返回会话。
 func (m *Manager) Get(name string) (*Session, bool) {
 	m.mu.Lock()
@@ -388,6 +467,16 @@ func (m *Manager) List() []Session {
 		snapshot := *s
 		snapshot.Healthy = s.rt.healthyState()
 		snapshot.RTT = s.rt.currentRTT()
+		if reporter, ok := s.rt.driver.(CapabilityReporter); ok {
+			caps := reporter.Capabilities()
+			snapshot.HealthStatus = caps.HealthStatus
+			snapshot.TransportMode = caps.TransportMode
+			snapshot.SupportsStreaming = caps.SupportsStreaming
+			snapshot.HealthDetail = caps.HealthDetail
+		}
+		if !snapshot.Healthy {
+			snapshot.HealthStatus = HealthDegraded
+		}
 		out = append(out, snapshot)
 	}
 	return out
@@ -395,6 +484,12 @@ func (m *Manager) List() []Session {
 
 // Close 关闭指定会话并返回其统计。
 func (m *Manager) Close(name string) (Stats, error) {
+	return m.closeWithReason(name, "manual")
+}
+
+// closeWithReason removes and closes one session, then reports it outside the
+// manager lock so a callback may call List/Get without deadlocking.
+func (m *Manager) closeWithReason(name, reason string) (Stats, error) {
 	m.mu.Lock()
 	s, ok := m.sessions[name]
 	if !ok {
@@ -408,19 +503,22 @@ func (m *Manager) Close(name string) (Stats, error) {
 			break
 		}
 	}
+	onClosed := m.cfg.OnClosed
 	m.mu.Unlock()
 	stats := s.rt.close()
+	if onClosed != nil {
+		onClosed(name, reason)
+	}
 	return stats, nil
 }
 
-// UpdatePolicy refreshes task scope rules and foothold subnets for active sessions.
-func (m *Manager) UpdatePolicy(blockRules, allowRules []db.AssetInterceptRule, autoPivotScope, pivotCloudMetadata bool, footholdCIDRs []*net.IPNet) {
+// UpdateScope refreshes observed networks and task switches for active sessions.
+func (m *Manager) UpdateScope(autoPivotScope, pivotCloudMetadata bool, footholdCIDRs, authorizedCIDRs []*net.IPNet) {
 	m.mu.Lock()
-	m.cfg.BlockRules = append([]db.AssetInterceptRule(nil), blockRules...)
-	m.cfg.AllowRules = append([]db.AssetInterceptRule(nil), allowRules...)
 	m.cfg.AutoPivotScope = autoPivotScope
 	m.cfg.PivotCloudMetadata = pivotCloudMetadata
 	m.cfg.FootholdCIDRs = append([]*net.IPNet(nil), footholdCIDRs...)
+	m.cfg.AuthorizedCIDRs = append([]*net.IPNet(nil), authorizedCIDRs...)
 	m.mu.Unlock()
 }
 
@@ -482,7 +580,7 @@ func (m *Manager) reapIdle() {
 	}
 	m.mu.Unlock()
 	for _, name := range idle {
-		_, _ = m.Close(name)
+		_, _ = m.closeWithReason(name, "idle_timeout")
 	}
 }
 
@@ -492,6 +590,7 @@ func (m *Manager) checkTarget(host string, port int) egress.Decision {
 	blockRules := append([]db.AssetInterceptRule(nil), cfg.BlockRules...)
 	allowRules := append([]db.AssetInterceptRule(nil), cfg.AllowRules...)
 	footholds := append([]*net.IPNet(nil), cfg.FootholdCIDRs...)
+	authorized := append([]*net.IPNet(nil), cfg.AuthorizedCIDRs...)
 	m.mu.Unlock()
 	return cfg.Guard.Check(egress.CheckRequest{
 		Mode:               egress.ModePivot,
@@ -503,6 +602,7 @@ func (m *Manager) checkTarget(host string, port int) egress.Decision {
 		AutoPivotScope:     cfg.AutoPivotScope,
 		PivotCloudMetadata: cfg.PivotCloudMetadata,
 		FootholdCIDRs:      footholds,
+		AuthorizedCIDRs:    authorized,
 		AllowBoundedProbe:  cfg.AllowBoundedProbe,
 	})
 }
@@ -584,8 +684,8 @@ func (rt *sessionRuntime) handleConn(conn net.Conn) {
 		return
 	}
 	target := net.JoinHostPort(host, strconv.Itoa(port))
-	if decision := rt.ownerDecision(host, port); !decision.Allowed {
-		rt.bumpDenied(decision.Reason)
+	if decision := rt.manager.checkTarget(host, port); !decision.Allowed {
+		rt.recordDenial(decision)
 		_ = writeSocksReply(conn, socksReplyNotAllowed)
 		return
 	}
@@ -620,14 +720,6 @@ func (rt *sessionRuntime) handleConn(conn net.Conn) {
 	up, down := relay(conn, upstream)
 	rt.addBytes(target, up, down)
 	rt.touch()
-}
-
-func (rt *sessionRuntime) ownerDecision(host string, port int) egress.Decision {
-	m := rt.manager
-	if m == nil {
-		return egress.Decision{Allowed: true}
-	}
-	return m.checkTarget(host, port)
 }
 
 func (rt *sessionRuntime) acquire() bool {
@@ -687,11 +779,13 @@ func (rt *sessionRuntime) snapshot() Stats {
 	return out
 }
 
-func (rt *sessionRuntime) bumpDenied(reason string) {
-	_ = reason
+func (rt *sessionRuntime) recordDenial(decision egress.Decision) {
 	rt.mu.Lock()
 	rt.denied++
+	requestID := rt.denied
 	rt.mu.Unlock()
+	log.Printf("[egress] SOCKS5 请求被拒绝 task_id=%d session_id=%d request_id=%d reply=0x02 reason=%s rule_id=%d",
+		rt.manager.cfg.TaskID, rt.session.ID, requestID, decision.ReasonCode, decision.RuleID)
 }
 
 func (rt *sessionRuntime) recordDialFailure(err error) {

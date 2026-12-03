@@ -2,6 +2,10 @@ package agent
 
 import (
 	"context"
+	"net"
+	"net/url"
+	"regexp"
+	"strings"
 
 	"github.com/Autumn-27/artex/db"
 )
@@ -20,3 +24,128 @@ func (t *ToolSet) SetFindingRecorder(r FindingRecorder)   { t.findingRecorder = 
 func (w *Worker) SetFindingRecorder(r FindingRecorder)    { w.findingRecorder = r }
 func (p *Planner) SetFindingRecorder(r FindingRecorder)   { p.findingRecorder = r }
 func (m *MainAgent) SetFindingRecorder(r FindingRecorder) { m.findingRecorder = r }
+
+var (
+	urlHostPattern       = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]*://[^\s"'<>]+`)
+	ipv4Pattern          = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
+	ipv6TokenPattern     = regexp.MustCompile(`[0-9A-Fa-f:.]+`)
+	hostnameTokenPattern = regexp.MustCompile(`(?i)\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}\b`)
+)
+
+// reconcileFindingAssetIDs corrects a report whose asset_ids name only a public
+// entry point while the evidence names a different in-scope host. Corrections
+// are limited to assets already registered for this task.
+func (t *ToolSet) reconcileFindingAssetIDs(summary, evidence string, requested []int64) (resolved []int64, corrected bool) {
+	if t.as == nil || t.taskID <= 0 {
+		return requested, false
+	}
+	hosts := mentionedHosts(summary, evidence)
+	if len(hosts) == 0 {
+		return requested, false
+	}
+	assets, err := t.as.QueryByTask(t.taskID, "", 500, 0)
+	if err != nil {
+		return requested, false
+	}
+	byID := make(map[int64]*db.Asset, len(assets))
+	matched := make([]int64, 0, len(assets))
+	for _, ast := range assets {
+		byID[ast.ID] = ast
+		if assetMatchesHosts(ast, hosts) {
+			matched = append(matched, ast.ID)
+		}
+	}
+	if len(matched) == 0 {
+		return requested, false
+	}
+	requestedMatches := false
+	missing := false
+	for _, id := range requested {
+		if ast := byID[id]; ast != nil && assetMatchesHosts(ast, hosts) {
+			requestedMatches = true
+		}
+	}
+	for _, id := range matched {
+		if !containsAssetID(requested, id) {
+			missing = true
+			break
+		}
+	}
+	if !missing {
+		return requested, false
+	}
+	if !requestedMatches {
+		return matched, true
+	}
+	return appendUniqueInt64(append([]int64(nil), requested...), matched...), true
+}
+
+func mentionedHosts(texts ...string) map[string]bool {
+	hosts := map[string]bool{}
+	for _, text := range texts {
+		for _, raw := range urlHostPattern.FindAllString(text, -1) {
+			u, err := url.Parse(strings.TrimRight(raw, ".,;)]}"))
+			if err != nil {
+				continue
+			}
+			if host := strings.ToLower(u.Hostname()); host != "" {
+				hosts[host] = true
+			}
+		}
+		for _, raw := range ipv4Pattern.FindAllString(text, -1) {
+			if ip := net.ParseIP(raw); ip != nil {
+				hosts[ip.String()] = true
+			}
+		}
+		for _, raw := range ipv6TokenPattern.FindAllString(text, -1) {
+			candidate := strings.Trim(raw, "[](),.;")
+			if !strings.Contains(candidate, ":") {
+				continue
+			}
+			if ip := net.ParseIP(candidate); ip != nil {
+				hosts[ip.String()] = true
+			}
+		}
+		for _, raw := range hostnameTokenPattern.FindAllString(text, -1) {
+			host := strings.ToLower(strings.TrimSuffix(raw, "."))
+			if host != "" && net.ParseIP(host) == nil {
+				hosts[host] = true
+			}
+		}
+	}
+	return hosts
+}
+
+func assetMatchesHosts(asset *db.Asset, hosts map[string]bool) bool {
+	if asset == nil {
+		return false
+	}
+	if ip := net.ParseIP(strings.TrimSpace(asset.IP)); ip != nil && hosts[ip.String()] {
+		return true
+	}
+	domain := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(asset.Domain), "."))
+	if domain != "" && hosts[domain] {
+		return true
+	}
+	if raw := strings.TrimSpace(asset.URL); raw != "" {
+		if u, err := url.Parse(raw); err == nil {
+			host := strings.ToLower(u.Hostname())
+			if host != "" && hosts[host] {
+				return true
+			}
+			if ip := net.ParseIP(host); ip != nil && hosts[ip.String()] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func containsAssetID(values []int64, want int64) bool {
+	for _, value := range values {
+		if value == want {
+			return true
+		}
+	}
+	return false
+}

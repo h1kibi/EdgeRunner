@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
 	"golang.org/x/crypto/ssh"
 )
@@ -90,6 +91,7 @@ func (t *ToolSet) sshExec() actool.CoreTool {
 			}
 			pivotName := strings.TrimSpace(a.Pivot)
 			if err := t.checkEgress(ctx, pivotName, host, port, "", false); err != nil {
+				t.recordCredentialOutcome(a.CredentialID, host, port, "ssh", db.AttemptNetErr, err.Error())
 				return actool.Errorf("ssh_exec 被出站检查拒绝：" + err.Error()), nil
 			}
 			timeout := time.Duration(a.TimeoutMS) * time.Millisecond
@@ -99,9 +101,16 @@ func (t *ToolSet) sshExec() actool.CoreTool {
 			if timeout > 5*time.Minute {
 				timeout = 5 * time.Minute
 			}
-			auth := make([]ssh.AuthMethod, 0, 2)
+			auth := make([]ssh.AuthMethod, 0, 3)
 			if password != "" {
-				auth = append(auth, ssh.Password(password))
+				auth = append(auth, ssh.Password(password), ssh.KeyboardInteractive(
+					func(_, _ string, questions []string, _ []bool) ([]string, error) {
+						answers := make([]string, len(questions))
+						for i := range answers {
+							answers[i] = password
+						}
+						return answers, nil
+					}))
 			}
 			if len(privateKey) > 0 {
 				signer, perr := ssh.ParsePrivateKey(privateKey)
@@ -112,9 +121,8 @@ func (t *ToolSet) sshExec() actool.CoreTool {
 			}
 			client, _, err := t.sshClient(ctx, pivotName, host, port, username, timeout, auth)
 			if err != nil {
-				if a.CredentialID > 0 && t.creds != nil && looksLikeAuthFailure(err) {
-					_ = t.creds.RecordResult(t.taskID, a.CredentialID, "auth_failed", time.Now())
-				}
+				status, detail := classifySSHFailure(err)
+				t.recordCredentialOutcome(a.CredentialID, host, port, "ssh", status, detail)
 				return actool.Errorf("SSH 连接失败：" + err.Error()), nil
 			}
 			defer client.Close()
@@ -143,8 +151,8 @@ func (t *ToolSet) sshExec() actool.CoreTool {
 					out[k] = v
 				}
 			}
-			if a.CredentialID > 0 && t.creds != nil {
-				_ = t.creds.RecordResult(t.taskID, a.CredentialID, "ok", time.Now())
+			if a.CredentialID > 0 {
+				t.recordCredentialOutcome(a.CredentialID, host, port, "ssh", db.AttemptOK, "")
 				out["credential_health"] = "ok"
 			}
 			return jsonResult(out)

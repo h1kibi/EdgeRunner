@@ -17,6 +17,15 @@ description: 取得初始访问或可用凭据后，执行会话稳定、提权�
 - 每次横向移动前确认源主机、目标主机与所用凭据都在任务范围内，并把三者写入 `record_fact`。
 - 禁止修改目标业务数据、安装持久化组件、创建计划任务或账号。只做只读探测与最小验证。
 
+### 立足点首检（建立或恢复立足点后的第一步）
+
+- 只读收集一次：`ip -4 addr`（或 `ifconfig`）、`ip route`、`/proc/net/arp`、`/etc/hosts`；再检查当前进程环境变量、Web 配置目录、`/entrypoint.sh`、`/docker-entrypoint-initdb.d/*`、用户 `.ssh/` 与本地数据库连接配置。
+- 结果单轮用 `foothold_report` 写回，区分三类，不得混淆：
+  - `self_ips`：本机接口地址，禁止当作外部横向目标；
+  - `gateway_ips`：默认路由网关，规划中降权，无独立凭据/证据不分配 deep；
+  - `interface_cidrs` 与 `probed_cidrs`：接口配置与实际响应分开记录，单个 IPv4 只记 `/32`；文本中提到的地址不算观测。
+- `foothold_report` 只写观测，不产生任务授权；后续探测仍需过出站门禁。
+
 ### 凭据验证
 
 - 验证任何凭据前，先用 `net_context` 或只读目录查询确认账号锁定策略：`lockoutThreshold`、`lockoutDuration`、`lockoutObservationWindow`。
@@ -39,6 +48,7 @@ description: 取得初始访问或可用凭据后，执行会话稳定、提权�
 | `pivot_open` | 任务允许建立到目标网段的通道，且本地无现成入口 | 记录通道两端地址与用途，用完即关 |
 | `pivot_bridge` | 需要通过 HTTP 桥建立通道时，按 `lang` 与 `mode` 生成桥接脚本文件、随机 HMAC 令牌与部署说明 | 令牌仅用于目标侧校验，不写入活动与报告；端口转发使用 `pivot_open` 的 `port_forward` 模式 |
 | `pivot_env` | 需要读取任务注入的代理、DNS 或环境变量 | 只读，不回写宿主机环境 |
+| `foothold_report` | 立足点首检结束后写回自身接口、网关、接口配置与真实响应观测 | 只写观测；不产生授权，网关资产自动降权 |
 | `net_context` | 确认当前网段、路由、已登记资产与锁定策略 | 横向移动前必跑 |
 | `net_probe` | 确认端口开放与协议指纹 | 单端口单次探测；全端口扫描须任务明确允许 |
 | `ssh_exec` | 在 Linux 目标上执行只读命令 | 非交互执行，命令与输出完整记录 |

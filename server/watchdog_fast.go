@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 	"time"
 
@@ -245,6 +246,66 @@ func (f *watchdogFast) refreshUnavailableCard(ctx context.Context, taskID string
 	_ = f.s.m.pg.RefreshOpenWatchdogUnavailable(ctx, taskID, count, first, last, card.NextRetryAt)
 }
 
+// envBlockedMarkers identify platform, authorization and provider failures that
+// are not evidence about the target. A terminate decision based on them asks the
+// operator instead of silently stopping the run.
+var envBlockedMarkers = []string{
+	"【artex 平台管控", "出站检查拒绝", "allow_not_configured", "未配置启用的 allow 规则",
+	"envelope_not_configured", "envelope_not_matched", "预授权内网范围",
+	"overloaded_error", "context deadline exceeded", "connection reset",
+}
+
+// envBlockedVerdict returns the first matching source text as a short reason.
+func envBlockedVerdict(snap RunSnapshot) (string, bool) {
+	sources := make([]string, 0, len(snap.SlowPathEvidence)+2)
+	sources = append(sources, snap.SlowPathSummary, snap.ProviderError)
+	sources = append(sources, snap.SlowPathEvidence...)
+	for _, source := range sources {
+		text := strings.TrimSpace(source)
+		if text == "" {
+			continue
+		}
+		lowered := strings.ToLower(text)
+		for _, marker := range envBlockedMarkers {
+			if strings.Contains(lowered, marker) {
+				return truncateEnvReason(text), true
+			}
+		}
+	}
+	return "", false
+}
+
+func truncateEnvReason(text string) string {
+	runes := []rune(strings.TrimSpace(text))
+	if len(runes) > 200 {
+		return string(runes[:200])
+	}
+	return string(runes)
+}
+
+// applyEnvBlockedOverride turns a terminate caused by platform/authorization/
+// provider blockage into a user decision request. An explicit "no" from the
+// operator remains a terminate.
+func applyEnvBlockedOverride(decision cycleDecision, snap RunSnapshot, answer cycleAnswer) cycleDecision {
+	if decision.Action != cycleActionTerminate || answer == cycleAnswerNo {
+		return decision
+	}
+	reason, blocked := envBlockedVerdict(snap)
+	if !blocked {
+		return decision
+	}
+	return cycleDecision{
+		Action: cycleActionRequest, NextCycle: snap.CycleNo + 1,
+		RequestKind: db.WatchdogRequestAsk, DefaultRule: "blocked_by_env",
+		Reason: "环境或授权阻塞，转人工确认，不静默终止 [blocked_by_env]：" + reason,
+	}
+}
+
+// keepRunningOnEnvBlockedAskFailure 在环境阻塞请求卡创建失败时保持运行，下个周期重试。
+func keepRunningOnEnvBlockedAskFailure(decision cycleDecision) bool {
+	return decision.DefaultRule == "blocked_by_env"
+}
+
 // pollingStallSignal applies the zero-polling gate: a cycle in which the worker
 // only produced normalized wait actions (repeated sleep / slot_poll / log tail)
 // made no progress at all, so it must not get a green cycle. A slow-path verdict
@@ -307,7 +368,7 @@ func (f *watchdogFast) processCycle(ctx context.Context, t *Task, snap RunSnapsh
 		// Slow Path 要求用户判断但卡片完全未创建（例如创建失败/服务重启）。
 		// 在边界补一张卡，给它一个完整周期，而不是把"没有请求"当成静默终止。
 		// 已经存在过期卡片时不补卡：周期表会按该周期的静默默认规则处理。
-		result := f.createAsk(ctx, t, snap, cfg, true)
+		result := f.createAsk(ctx, t, snap, cfg, true, "")
 		if result == askCreated || result == askAlreadyExists {
 			return
 		}
@@ -334,6 +395,7 @@ func (f *watchdogFast) processCycle(ctx context.Context, t *Task, snap RunSnapsh
 			Reason: "人工介入路线：周期边界无突破，转待确认卡片（不静默强杀）",
 		}
 	}
+	decision = applyEnvBlockedOverride(decision, snap, answer)
 	switch decision.Action {
 	case cycleActionNext:
 		if ask != nil && ask.Status == db.WatchdogRequestOpen {
@@ -352,7 +414,7 @@ func (f *watchdogFast) processCycle(ctx context.Context, t *Task, snap RunSnapsh
 		}
 		f.advanceCycle(t, snap, decision.NextCycle, decision.Reason, signal == cycleSignalGreen)
 	case cycleActionRequest:
-		result := f.createAsk(ctx, t, snap, cfg, true)
+		result := f.createAsk(ctx, t, snap, cfg, true, decision.Reason)
 		if result == askCreated || result == askAlreadyExists {
 			return
 		}
@@ -363,6 +425,12 @@ func (f *watchdogFast) processCycle(ctx context.Context, t *Task, snap RunSnapsh
 		// created: the point of the card is to ask the operator, and killing the run
 		// instead is the silent stop the Human Override Invariant forbids. The next
 		// tick retries card creation.
+		if keepRunningOnEnvBlockedAskFailure(decision) {
+			f.s.emitWatchdogActivity(t, "watchdog_cycle",
+				fmt.Sprintf("意图 #%d 周期边界：环境或授权阻塞，判断卡创建失败，保持运行等待下个周期重试", snap.IntentID),
+				decision.Reason, watchdogAudit{CycleNo: snap.CycleNo, Phase: snap.Phase})
+			return
+		}
 		if snap.HumanInvolved || (f.monitor != nil && f.monitor.HumanInvolvedRun(snap.RunID)) {
 			f.s.emitWatchdogActivity(t, "watchdog_cycle",
 				fmt.Sprintf("意图 #%d 周期边界：人工介入路线，判断卡创建失败，下个周期重试", snap.IntentID),
@@ -433,7 +501,7 @@ const (
 // deadline is the next cycle boundary, where silence applies the default rule.
 // The result tells processCycle whether the unavailable default card prevented
 // creation, so it can apply the cycle default instead of waiting forever.
-func (f *watchdogFast) createAsk(ctx context.Context, t *Task, snap RunSnapshot, cfg watchdogConfig, resetCycle bool) askCreateResult {
+func (f *watchdogFast) createAsk(ctx context.Context, t *Task, snap RunSnapshot, cfg watchdogConfig, resetCycle bool, decisionReason string) askCreateResult {
 	if unavailable, err := f.s.m.pg.OpenWatchdogUnavailable(ctx, t.ID); err == nil && unavailable != nil {
 		// The task-level default card owns the screen while the judge is down.
 		// Creating a worker ask here would reopen the exact card just closed.
@@ -459,8 +527,8 @@ func (f *watchdogFast) createAsk(ctx context.Context, t *Task, snap RunSnapshot,
 		"last_output_at": optionalTime(snap.LastOutputAt),
 		"cycle_no":       snap.CycleNo, "cycle_start": optionalTime(snap.CycleStart),
 		"slow_path_class": snap.SlowPathClass, "slow_path_summary": snap.SlowPathSummary,
-		"slow_path_evidence": snap.SlowPathEvidence,
-		"facts":              snap.Facts, "assets": snap.Assets, "findings": snap.Findings,
+		"slow_path_evidence": snap.SlowPathEvidence, "decision_reason": decisionReason,
+		"facts": snap.Facts, "assets": snap.Assets, "findings": snap.Findings,
 	})
 	options, _ := json.Marshal([]string{"continue", "stop"})
 	window := fmt.Sprintf("%d 分钟", int(cfg.CycleAfter/time.Minute))
@@ -497,9 +565,13 @@ func (f *watchdogFast) createAsk(ctx context.Context, t *Task, snap RunSnapshot,
 	} else {
 		f.monitor.SetDecisionState(snap.RunID, db.WatchdogDecisionOpen)
 	}
+	detail := question
+	if strings.TrimSpace(decisionReason) != "" {
+		detail += "\n" + decisionReason
+	}
 	f.s.emitWatchdogActivity(t, "watchdog_ask",
 		fmt.Sprintf("意图 #%d 需要用户判断（C%d）", snap.IntentID, snap.CycleNo),
-		question, watchdogAudit{CycleNo: snap.CycleNo, RequestID: card.ID, Phase: snap.Phase})
+		detail, watchdogAudit{CycleNo: snap.CycleNo, RequestID: card.ID, Phase: snap.Phase})
 	return askCreated
 }
 

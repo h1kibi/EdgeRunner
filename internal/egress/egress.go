@@ -25,19 +25,39 @@ type CheckRequest struct {
 	AutoPivotScope     bool
 	PivotCloudMetadata bool
 	FootholdCIDRs      []*net.IPNet
-	AllowBoundedProbe  bool
+	// AuthorizedCIDRs 是任务级预授权内网上限；仅在没有 allow 规则时作为跳板内网授权。
+	AuthorizedCIDRs   []*net.IPNet
+	AllowBoundedProbe bool
 }
+
+const (
+	ReasonCodeBlockRule             = "block_rule"
+	ReasonCodeAllowNotConfigured    = "allow_not_configured"
+	ReasonCodeAllowNotMatched       = "allow_not_matched"
+	ReasonCodeRuleReadFailed        = "rule_read_failed"
+	ReasonCodeHostControlPort       = "host_control_port"
+	ReasonCodeCloudMetadataDisabled = "cloud_metadata_disabled"
+	ReasonCodeObservationNotMatched = "observation_not_matched"
+	ReasonCodeEnvelopeNotConfigured = "envelope_not_configured"
+	ReasonCodeEnvelopeNotMatched    = "envelope_not_matched"
+	ReasonCodeTaskRequired          = "task_required"
+)
 
 // Decision 表示出站保护检查的判定结果。
 type Decision struct {
-	Allowed bool
-	Reason  string
+	Allowed    bool
+	Reason     string
+	ReasonCode string // fixed category for audit; Reason can contain rule text
+	RuleID     int64
 }
 
 // Guard 保存宿主机网卡地址与控制端口集合，供直连与跳板检查共用。
 type Guard struct {
-	hostIPs      []net.IP
-	controlPorts map[int]struct{}
+	hostIPs       []net.IP
+	controlPorts  map[int]struct{}
+	loadTaskRules func(taskID int64) (block, allow []db.AssetInterceptRule, err error)
+	// loadAuthorizedCIDRs 由 server 注入，让工具层不必直接读任务预授权范围表。
+	loadAuthorizedCIDRs func(taskID int64) ([]*net.IPNet, error)
 }
 
 // NewGuard 采集宿主机全部网卡地址，并记录需要始终拒绝的控制端口。
@@ -64,6 +84,18 @@ func NewGuard(controlPorts ...int) *Guard {
 		}
 	}
 	return g
+}
+
+// NewTaskGuard reads operator-configured rules at every forwarded request.
+func NewTaskGuard(loadRules func(int64) ([]db.AssetInterceptRule, []db.AssetInterceptRule, error), controlPorts ...int) *Guard {
+	g := NewGuard(controlPorts...)
+	g.loadTaskRules = loadRules
+	return g
+}
+
+// SetAuthorizedCIDRsLoader 注入任务预授权内网范围读取器；仅跳板模式使用。
+func (g *Guard) SetAuthorizedCIDRsLoader(fn func(taskID int64) ([]*net.IPNet, error)) {
+	g.loadAuthorizedCIDRs = fn
 }
 
 // SetHostIPs 替换宿主机网卡地址集合，供单元测试注入固定地址。
@@ -99,8 +131,20 @@ func (g *Guard) isControlPort(port int) bool {
 
 // Check 按直连或跳板模式执行出站保护检查。
 func (g *Guard) Check(req CheckRequest) Decision {
+	if req.Mode == ModePivot && req.RuleErr == nil && g.loadTaskRules != nil {
+		if req.TaskID <= 0 {
+			return Decision{ReasonCode: ReasonCodeTaskRequired, Reason: "缺少有效任务，已拒绝转发请求"}
+		}
+		req.BlockRules, req.AllowRules, req.RuleErr = g.loadTaskRules(req.TaskID)
+	}
 	if req.RuleErr != nil {
-		return Decision{Allowed: false, Reason: "任务拦截规则读取失败，已拒绝出站请求：" + req.RuleErr.Error()}
+		return Decision{ReasonCode: ReasonCodeRuleReadFailed, Reason: "任务拦截规则读取失败，已拒绝出站请求"}
+	}
+	if req.Mode == ModePivot && len(req.AuthorizedCIDRs) == 0 &&
+		req.TaskID > 0 && g.loadAuthorizedCIDRs != nil {
+		if cidrs, err := g.loadAuthorizedCIDRs(req.TaskID); err == nil {
+			req.AuthorizedCIDRs = cidrs
+		}
 	}
 	host := trimHost(req.Host)
 	port := req.Port
@@ -149,71 +193,62 @@ func (g *Guard) Check(req CheckRequest) Decision {
 func (g *Guard) checkDirect(req CheckRequest, port int, ip net.IP, ipOK bool, domains, ips, urls []string) Decision {
 	if ipOK {
 		if g.isControlPort(port) && (ip.IsLoopback() || g.isHostIP(ip)) {
-			return Decision{Allowed: false, Reason: "目标端口是 ARTEX 控制端口，直连已拒绝"}
+			return Decision{ReasonCode: ReasonCodeHostControlPort, Reason: "目标端口是 ARTEX 控制端口，直连已拒绝"}
 		}
 		switch {
 		case IsLoopbackOrLinkLocal(ip):
-			return Decision{Allowed: false, Reason: "目标地址是回环、链路本地或未指定地址，直连已拒绝"}
+			return Decision{Reason: "目标地址是回环、链路本地或未指定地址，直连已拒绝"}
 		case IsCloudMetadataIP(ip):
-			return Decision{Allowed: false, Reason: "目标地址是云元数据服务地址，直连已拒绝"}
+			return Decision{ReasonCode: ReasonCodeCloudMetadataDisabled, Reason: "目标地址是云元数据服务地址，直连已拒绝"}
 		case g.isHostIP(ip):
-			return Decision{Allowed: false, Reason: "目标地址是 ARTEX 宿主机自身网卡地址，直连已拒绝"}
+			return Decision{Reason: "目标地址是 ARTEX 宿主机自身网卡地址，直连已拒绝"}
 		}
 	}
-	gate := db.EvaluateAssetGate(req.BlockRules, req.AllowRules, domains, ips, urls)
-	if !gate.Allowed {
-		return Decision{Allowed: false, Reason: gate.Reason}
+	if rule, _, ok := db.MatchAssetInterceptRules(req.BlockRules, domains, ips, urls); ok {
+		return Decision{ReasonCode: ReasonCodeBlockRule, Reason: rule.Reason(), RuleID: rule.ID}
+	}
+	if gate := db.EvaluateAssetGate(nil, req.AllowRules, domains, ips, urls); !gate.Allowed {
+		return Decision{ReasonCode: ReasonCodeAllowNotMatched, Reason: gate.Reason}
 	}
 	return Decision{Allowed: true}
 }
 
 func (g *Guard) checkPivot(req CheckRequest, host string, port int, ip net.IP, ipOK bool, domains, ips, urls []string) Decision {
-	blockGate := db.EvaluateAssetGate(req.BlockRules, nil, domains, ips, urls)
-	if !blockGate.Allowed {
-		return Decision{Allowed: false, Reason: blockGate.Reason}
+	if rule, _, ok := db.MatchAssetInterceptRules(req.BlockRules, domains, ips, urls); ok {
+		return Decision{ReasonCode: ReasonCodeBlockRule, Reason: rule.Reason(), RuleID: rule.ID}
 	}
-	if ipOK && !ip.IsLoopback() && g.isHostIP(ip) && g.isControlPort(port) {
-		return Decision{Allowed: false, Reason: "目标地址是 ARTEX 控制面自身网卡地址且端口为控制端口，跳板请求已拒绝"}
+	if ipOK && (ip.IsLoopback() || g.isHostIP(ip)) && g.isControlPort(port) {
+		return Decision{ReasonCode: ReasonCodeHostControlPort, Reason: "目标地址是 ARTEX 控制面自身网卡地址且端口为控制端口，跳板请求已拒绝"}
 	}
-	if ipOK && ip.IsLoopback() {
-		return Decision{Allowed: true}
-	}
-	if ipOK && IsCloudMetadataIP(ip) {
-		if req.PivotCloudMetadata {
-			return Decision{Allowed: true}
-		}
-		return Decision{Allowed: false, Reason: "目标地址是云元数据服务地址，需要开启任务云元数据开关后才允许经跳板访问"}
+	metadata := ipOK && IsCloudMetadataIP(ip)
+	if metadata && !req.PivotCloudMetadata {
+		return Decision{ReasonCode: ReasonCodeCloudMetadataDisabled, Reason: "目标地址是云元数据服务地址，需要开启任务云元数据开关后才允许经跳板访问"}
 	}
 
+	protectedAddress := ipOK && IsLoopbackOrLinkLocal(ip)
 	internalTarget := (ipOK && IsPrivateOrSharedIP(ip)) || isInternalHostname(host)
-	if internalTarget {
-		if req.AutoPivotScope {
-			if ipOK && containsCIDR(req.FootholdCIDRs, ip) {
-				return Decision{Allowed: true}
-			}
-			if req.AllowBoundedProbe {
-				return Decision{Allowed: true}
-			}
-			if len(req.FootholdCIDRs) == 0 {
-				return Decision{Allowed: false, Reason: "私网目标未命中跳板可达网段，且任务未开启有界探测"}
-			}
-			return Decision{Allowed: false, Reason: "私网目标未命中跳板可达网段，有界探测尚未确认该地址"}
+	allowConfigured := db.HasEnabledAssetRule(req.AllowRules)
+	if internalTarget && !allowConfigured {
+		if len(req.AuthorizedCIDRs) == 0 {
+			return Decision{ReasonCode: ReasonCodeEnvelopeNotConfigured, Reason: "任务未配置预授权内网范围，已拒绝访问内部地址"}
 		}
-		if !db.HasEnabledAssetRule(req.AllowRules) {
-			return Decision{Allowed: false, Reason: "任务未配置 allow 规则，且自动跳板范围未开启，私网跳板目标已拒绝"}
+		if !ipOK {
+			return Decision{ReasonCode: ReasonCodeEnvelopeNotMatched, Reason: "目标主机名无法与预授权内网 CIDR 匹配；请改用 IP 或配置 allow 规则"}
 		}
-		gate := db.EvaluateAssetGate(nil, req.AllowRules, domains, ips, urls)
-		if !gate.Allowed {
-			return Decision{Allowed: false, Reason: gate.Reason}
+		if !containsCIDR(req.AuthorizedCIDRs, ip) {
+			return Decision{ReasonCode: ReasonCodeEnvelopeNotMatched, Reason: "目标地址不在任务预授权内网范围内，已拒绝访问"}
 		}
-		return Decision{Allowed: true}
+	} else if (internalTarget || protectedAddress || metadata) && !allowConfigured {
+		return Decision{ReasonCode: ReasonCodeAllowNotConfigured, Reason: "任务未配置启用的 allow 规则，已拒绝访问内部地址"}
+	}
+	if gate := db.EvaluateAssetGate(nil, req.AllowRules, domains, ips, urls); !gate.Allowed {
+		return Decision{ReasonCode: ReasonCodeAllowNotMatched, Reason: gate.Reason}
 	}
 
-	if db.HasEnabledAssetRule(req.AllowRules) {
-		gate := db.EvaluateAssetGate(nil, req.AllowRules, domains, ips, urls)
-		if !gate.Allowed {
-			return Decision{Allowed: false, Reason: gate.Reason}
-		}
+	// Reachability can narrow an existing authorization, never grant one.
+	if internalTarget && !(ipOK && ip.IsLoopback()) && !metadata && req.AutoPivotScope &&
+		!req.AllowBoundedProbe && !(ipOK && containsCIDR(req.FootholdCIDRs, ip)) {
+		return Decision{ReasonCode: ReasonCodeObservationNotMatched, Reason: "任务已授权，但目标未命中当前通道的可达地址记录"}
 	}
 	return Decision{Allowed: true}
 }

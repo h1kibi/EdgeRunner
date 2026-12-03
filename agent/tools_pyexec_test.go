@@ -140,6 +140,72 @@ func TestReadOutputRejectsTraversalAndSymlinkEscape(t *testing.T) {
 	}
 }
 
+func TestReadOutputFallsBackToIntentSubdir(t *testing.T) {
+	parent := t.TempDir()
+	taskDir := filepath.Join(parent, "task")
+	intentDir := filepath.Join(taskDir, "i16454")
+	for _, dir := range []string{
+		filepath.Join(intentDir, "cmd-output"),
+		filepath.Join(taskDir, "shared", "evidence"),
+	} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	files := map[string]string{
+		filepath.Join(intentDir, "cmd-output", "output-1.txt"):  "intent command output\n",
+		filepath.Join(intentDir, "http-1.body"):                 "<html>intent body</html>\n",
+		filepath.Join(taskDir, "shared", "evidence", "out.log"): "task evidence\n",
+	}
+	for path, content := range files {
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ts := NewToolSet(nil, "")
+	ts.SetArtifactRoots(intentDir, taskDir)
+
+	for _, tc := range []struct {
+		file     string
+		want     string
+		wantFile string
+	}{
+		{"cmd-output/output-1.txt", "intent command output", "i16454/cmd-output/output-1.txt"},
+		{"http-1.body", "<html>intent body</html>", "i16454/http-1.body"},
+		{"i16454/cmd-output/output-1.txt", "intent command output", "i16454/cmd-output/output-1.txt"},
+		{"shared/evidence/out.log", "task evidence", "shared/evidence/out.log"},
+	} {
+		res := callAgentTool(t, ts.readOutput(), map[string]any{"file": tc.file})
+		text := res.Flatten()
+		if res.IsError {
+			t.Fatalf("read_output(%q) failed: %s", tc.file, text)
+		}
+		if !strings.Contains(text, tc.want) || !strings.Contains(text, "file: "+tc.wantFile) {
+			t.Fatalf("read_output(%q) = %s, want file %s with %q", tc.file, text, tc.wantFile, tc.want)
+		}
+	}
+	body := callAgentTool(t, ts.readOutput(), map[string]any{"file": "http-1.body"}).Flatten()
+	if !strings.Contains(body, "<UNTRUSTED_TOOL_OUTPUT") {
+		t.Fatalf("intent response body was not wrapped: %s", body)
+	}
+
+	if err := os.WriteFile(filepath.Join(parent, "secret.txt"), []byte("outside-secret"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res := callAgentTool(t, ts.readOutput(), map[string]any{"file": "../secret.txt"})
+	if !res.IsError || strings.Contains(res.Flatten(), "outside-secret") {
+		t.Fatalf("traversal was not rejected: %s", res.Flatten())
+	}
+	link := filepath.Join(taskDir, "link.txt")
+	if err := os.Symlink(filepath.Join(parent, "secret.txt"), link); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	res = callAgentTool(t, ts.readOutput(), map[string]any{"file": "link.txt"})
+	if !res.IsError || strings.Contains(res.Flatten(), "outside-secret") {
+		t.Fatalf("symlink escape was not rejected in dual-root mode: %s", res.Flatten())
+	}
+}
+
 func TestCleanupSharedExecDirPreservesScriptsAndEvidence(t *testing.T) {
 	taskDir := t.TempDir()
 	if err := ensureSharedDirs(taskDir); err != nil {
@@ -173,5 +239,46 @@ func TestCleanupSharedExecDirPreservesScriptsAndEvidence(t *testing.T) {
 		if _, err := os.Stat(kept); err != nil {
 			t.Fatalf("expected %s to remain untouched: %v", kept, err)
 		}
+	}
+}
+
+func TestReadOutputAcceptsAbsolutePathInsideRoot(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "shared", "evidence", "task-output.log")
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, []byte("inside-root-output\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ts := NewToolSet(nil, "")
+	ts.SetArtifactRoots(root)
+
+	res := callAgentTool(t, ts.readOutput(), map[string]any{"file": filepath.Clean(target)})
+	text := res.Flatten()
+	if res.IsError || !strings.Contains(text, "inside-root-output") {
+		t.Fatalf("absolute path inside the task root was rejected: %s", text)
+	}
+	if !strings.Contains(text, "file: shared/evidence/task-output.log") {
+		t.Fatalf("absolute path was not reported relative to the root: %s", text)
+	}
+}
+
+func TestReadOutputRejectsAbsolutePathOutsideRoot(t *testing.T) {
+	parent := t.TempDir()
+	root := filepath.Join(parent, "task")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	secret := filepath.Join(parent, "secret.txt")
+	if err := os.WriteFile(secret, []byte("outside-secret"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ts := NewToolSet(nil, "")
+	ts.SetArtifactRoots(root)
+
+	res := callAgentTool(t, ts.readOutput(), map[string]any{"file": filepath.Clean(secret)})
+	if !res.IsError || strings.Contains(res.Flatten(), "outside-secret") {
+		t.Fatalf("absolute path outside the root was not rejected: isErr=%v text=%s", res.IsError, res.Flatten())
 	}
 }

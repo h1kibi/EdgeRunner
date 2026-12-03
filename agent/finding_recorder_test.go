@@ -169,3 +169,57 @@ func TestReportFindingDerivesTitleAndListsTriageState(t *testing.T) {
 		t.Fatalf("unknown asset_id accepted: %s", bad.Flatten())
 	}
 }
+
+func TestReportFindingCorrectsAssetIDsToEvidenceHost(t *testing.T) {
+	d := testDB(t)
+	defer d.Close()
+	task, err := d.CreateTask("asset correction", "fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(task.ID)
+	ts := NewToolSet(d.Exploration(task.ExplorationID), "worker")
+	ts.SetTaskID(task.ID)
+	ts.SetAssetStore(d.Assets(), d.Companies())
+
+	entryID, err := d.Assets().UpsertIP(db.UpsertIPReq{IP: "203.0.113.10", TaskID: task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetID, err := d.Assets().UpsertIP(db.UpsertIPReq{IP: "10.0.0.5", TaskID: task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = d.Assets().DeleteByIDs([]int64{entryID, targetID}) })
+
+	body := fmt.Sprintf(`{"vulnclass":"信息泄露","severity":"high","summary":"独立主机配置接口泄露口令","evidence":"curl http://10.0.0.5/api/config -> HTTP/1.1 200 OK\r\ndb_pass=Pr0d_S3cr3t_9981_Key user=backup","asset_ids":[%d]}`, entryID)
+	res := callWrite(t, ts.addFinding(), body)
+	if res.IsError {
+		t.Fatalf("report_finding failed: %s", res.Flatten())
+	}
+	lines := strings.SplitN(res.Flatten(), "\n", 2)
+	if len(lines) != 2 {
+		t.Fatalf("unexpected report shape: %s", res.Flatten())
+	}
+	var recorded db.RecordedFinding
+	if err := json.Unmarshal([]byte(lines[1]), &recorded); err != nil {
+		t.Fatal(err)
+	}
+	var meta struct {
+		CorrectedAssetIDs []int64 `json:"corrected_asset_ids"`
+	}
+	if err := json.Unmarshal([]byte(lines[1]), &meta); err != nil {
+		t.Fatal(err)
+	}
+	if len(meta.CorrectedAssetIDs) != 1 || meta.CorrectedAssetIDs[0] != targetID {
+		t.Fatalf("corrected_asset_ids = %v, want [%d]", meta.CorrectedAssetIDs, targetID)
+	}
+	anchors, err := ts.ts.NodeAssets([]int64{recorded.NodeID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := anchors[recorded.NodeID]
+	if len(ids) != 1 || ids[0] != targetID {
+		t.Fatalf("stored asset_ids = %v, want [%d]", ids, targetID)
+	}
+}

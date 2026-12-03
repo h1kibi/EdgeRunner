@@ -2,6 +2,7 @@ package pivot
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -28,9 +29,12 @@ var bridgeAssets embed.FS
 const (
 	BridgeModeFull    = "full"
 	BridgeModeHalf    = "half"
-	BridgeModeClassic = "classic"
+	BridgeModeOneshot = "oneshot"
+	// BridgeModeAuto is a pivot_open input only: it tries full, half, then oneshot.
+	BridgeModeAuto = "auto"
 
-	bridgeHeaderTTL = 5 * time.Minute
+	bridgeHeaderTTL     = 5 * time.Minute
+	oneshotRequestLimit = 1 << 20
 )
 
 var bridgeExtensions = map[string]string{
@@ -80,10 +84,12 @@ func GenerateBridge(opts BridgeOptions) (Bridge, error) {
 	}
 	mode := strings.ToLower(strings.TrimSpace(opts.Mode))
 	if mode == "" {
-		mode = BridgeModeHalf
+		mode = BridgeModeFull
 	}
 	switch mode {
-	case BridgeModeFull, BridgeModeHalf, BridgeModeClassic:
+	case BridgeModeFull, BridgeModeHalf, BridgeModeOneshot:
+	case "classic":
+		return Bridge{}, fmt.Errorf("桥接模式 %s 尚未实现；可用 full、half 或 oneshot", mode)
 	default:
 		return Bridge{}, fmt.Errorf("不支持的桥接模式：%s", opts.Mode)
 	}
@@ -191,6 +197,7 @@ type httpBridgeDriver struct {
 	close  sync.Once
 	mu     sync.Mutex
 	active map[net.Conn]struct{}
+	caps   DriverCapabilities
 }
 
 func newHTTPBridgeDriver(ctx context.Context, spec Spec, parent *Session) (*httpBridgeDriver, error) {
@@ -216,12 +223,31 @@ func newHTTPBridgeDriver(ctx context.Context, spec Spec, parent *Session) (*http
 	if lang == "php" {
 		max = 2
 	}
+	mode := strings.ToLower(strings.TrimSpace(spec.BridgeMode))
+	if mode == "" {
+		// Streaming stays the default: the short-request mode is opt-in until it
+		// passes its own compatibility checks.
+		mode = BridgeModeFull
+	}
+	switch mode {
+	case BridgeModeFull, BridgeModeHalf, BridgeModeOneshot:
+	case "classic":
+		return nil, fmt.Errorf("桥接模式 %s 尚未实现；可用 full、half 或 oneshot", mode)
+	default:
+		return nil, fmt.Errorf("不支持的桥接模式：%s", spec.BridgeMode)
+	}
+	if mode == BridgeModeOneshot && lang != "php" {
+		return nil, fmt.Errorf("oneshot 目前仅支持 php 桥，%s 模板未实现短请求动作", lang)
+	}
+	if mode == BridgeModeHalf && lang != "php" {
+		return nil, fmt.Errorf("half 目前仅支持 php 桥，%s 模板未实现半双工动作", lang)
+	}
 	d := &httpBridgeDriver{
 		url:    spec.BridgeURL,
 		token:  token,
 		header: BridgeHeaderName(token),
 		lang:   lang,
-		mode:   BridgeModeHalf,
+		mode:   mode,
 		max:    max,
 		parent: parent,
 		active: make(map[net.Conn]struct{}),
@@ -248,6 +274,15 @@ func (d *httpBridgeDriver) dialUnderlying(ctx context.Context, network, addr str
 }
 
 func (d *httpBridgeDriver) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	d.mu.Lock()
+	mode := d.mode
+	d.mu.Unlock()
+	if mode == BridgeModeOneshot {
+		return d.newOneshotConn(ctx, addr), nil
+	}
+	if mode == BridgeModeHalf {
+		return d.newHalfConn(ctx, addr)
+	}
 	parsed, err := url.Parse(d.url)
 	if err != nil {
 		return nil, fmt.Errorf("桥接地址无效：%w", err)
@@ -275,6 +310,22 @@ func (d *httpBridgeDriver) DialContext(ctx context.Context, network, addr string
 		}
 		conn = tlsConn
 	}
+	// A buffering proxy will not forward the request until the body ends, so this
+	// handshake can hang; the caller's deadline must close the raw socket.
+	stop := make(chan struct{})
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		select {
+		case <-dialCtx.Done():
+			_ = conn.Close()
+		case <-stop:
+		}
+	}()
+	defer func() {
+		close(stop)
+		<-stopped
+	}()
 	expiry := time.Now().Add(bridgeHeaderTTL)
 	requestURI := parsed.RequestURI()
 	if requestURI == "" {
@@ -322,6 +373,13 @@ func (d *httpBridgeDriver) DialContext(ctx context.Context, network, addr string
 		delete(d.active, tunnel)
 		d.mu.Unlock()
 	}
+	d.mu.Lock()
+	d.caps = DriverCapabilities{
+		HealthStatus:      HealthAlive,
+		TransportMode:     d.mode,
+		SupportsStreaming: new(true),
+	}
+	d.mu.Unlock()
 	return tunnel, nil
 }
 
@@ -340,8 +398,50 @@ func (d *httpBridgeDriver) Healthy(ctx context.Context) error {
 	if response.StatusCode != http.StatusOK {
 		return fmt.Errorf("桥接健康检查返回状态 %d", response.StatusCode)
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 64))
+	body, err := io.ReadAll(io.LimitReader(response.Body, 4096))
+	if err != nil {
+		return fmt.Errorf("读取桥接能力响应失败：%w", err)
+	}
+	// The ping only proves the endpoint answered. A 200 here does not show that the
+	// streaming handshake survives a buffering proxy, so that mode stays unverified
+	// until a real tunnel is established.
+	_ = body
+	d.mu.Lock()
+	if d.mode == BridgeModeOneshot {
+		d.caps = DriverCapabilities{
+			HealthStatus:      HealthAlive,
+			TransportMode:     BridgeModeOneshot,
+			SupportsStreaming: new(false),
+			HealthDetail:      "短连接单往返模式，仅支持 HTTP 与短探测",
+		}
+	} else {
+		d.caps = DriverCapabilities{
+			HealthStatus:      HealthCapabilityUnverified,
+			TransportMode:     d.mode,
+			SupportsStreaming: nil,
+			HealthDetail:      "健康接口有响应，流式能力尚未端到端验证",
+		}
+	}
+	d.mu.Unlock()
 	return nil
+}
+
+func (d *httpBridgeDriver) Capabilities() DriverCapabilities {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.caps
+}
+
+// MarkVerified records that a real tunnel carried bytes in this mode.
+func (d *httpBridgeDriver) MarkVerified(streaming bool) {
+	d.mu.Lock()
+	d.caps = DriverCapabilities{
+		HealthStatus:      HealthAlive,
+		TransportMode:     d.mode,
+		SupportsStreaming: new(streaming),
+		HealthDetail:      "隧道已通过端到端验证",
+	}
+	d.mu.Unlock()
 }
 
 func (d *httpBridgeDriver) MaxConcurrency() int { return d.max }
@@ -474,3 +574,171 @@ func (c *bridgeConn) SetReadDeadline(t time.Time) error  { return c.raw.SetReadD
 func (c *bridgeConn) SetWriteDeadline(t time.Time) error { return c.raw.SetWriteDeadline(t) }
 
 var _ net.Conn = (*bridgeConn)(nil)
+
+// oneshotConn implements one short request per connection: the first Read or
+// CloseWrite sends the buffered bytes with an explicit Content-Length and streams
+// the reply back. It exists for bridges behind a buffering proxy, where a chunked
+// streaming handshake never completes before the proxy forwards anything.
+type oneshotConn struct {
+	driver   *httpBridgeDriver
+	target   string
+	ctx      context.Context
+	cancel   context.CancelFunc
+	sendDone chan struct{}
+	sendOnce sync.Once
+
+	mu      sync.Mutex
+	buffer  bytes.Buffer
+	started bool
+	closed  bool
+	body    io.ReadCloser
+	sendErr error
+
+	closeOnce sync.Once
+	onClose   func()
+	local     net.Addr
+	remote    net.Addr
+}
+
+var _ net.Conn = (*oneshotConn)(nil)
+
+func (d *httpBridgeDriver) newOneshotConn(ctx context.Context, addr string) net.Conn {
+	connCtx, cancel := context.WithCancel(ctx)
+	c := &oneshotConn{
+		driver:   d,
+		target:   addr,
+		ctx:      connCtx,
+		cancel:   cancel,
+		sendDone: make(chan struct{}),
+	}
+	if host, portText, err := net.SplitHostPort(addr); err == nil {
+		port, _ := strconv.Atoi(portText)
+		c.remote = &net.TCPAddr{IP: net.ParseIP(host), Port: port}
+	}
+	d.mu.Lock()
+	d.active[c] = struct{}{}
+	d.mu.Unlock()
+	c.onClose = func() {
+		d.mu.Lock()
+		delete(d.active, c)
+		d.mu.Unlock()
+	}
+	return c
+}
+
+func (c *oneshotConn) send() error {
+	c.sendOnce.Do(func() {
+		c.mu.Lock()
+		c.started = true
+		payload := append([]byte(nil), c.buffer.Bytes()...)
+		c.mu.Unlock()
+		body, err := c.doRequest(payload)
+		c.mu.Lock()
+		if c.closed {
+			if body != nil {
+				_ = body.Close()
+			}
+			if err == nil {
+				err = io.ErrClosedPipe
+			}
+		} else {
+			c.body = body
+		}
+		c.sendErr = err
+		c.mu.Unlock()
+		close(c.sendDone)
+	})
+	<-c.sendDone
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.sendErr
+}
+
+func (c *oneshotConn) doRequest(payload []byte) (io.ReadCloser, error) {
+	expiry := time.Now().Add(bridgeHeaderTTL)
+	request, err := http.NewRequestWithContext(c.ctx, http.MethodPost, c.driver.url, bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	request.ContentLength = int64(len(payload))
+	request.Header.Set(c.driver.header, SignBridgeRequest(c.driver.token, expiry, "oneshot", c.target))
+	response, err := c.driver.client.Do(request)
+	if err != nil {
+		return nil, fmt.Errorf("短连接桥接请求失败：%w", err)
+	}
+	if response.StatusCode != http.StatusOK {
+		_ = response.Body.Close()
+		switch response.StatusCode {
+		case http.StatusNotFound:
+			return nil, errors.New("桥接端点拒绝认证或模板已过期")
+		case http.StatusBadGateway:
+			return nil, &connectionRefusedError{err: fmt.Errorf("桥接目标拒绝连接")}
+		default:
+			return nil, fmt.Errorf("桥接端点返回状态 %d", response.StatusCode)
+		}
+	}
+	return response.Body, nil
+}
+
+func (c *oneshotConn) Read(p []byte) (int, error) {
+	if err := c.send(); err != nil {
+		return 0, err
+	}
+	c.mu.Lock()
+	body := c.body
+	c.mu.Unlock()
+	if body == nil {
+		return 0, io.EOF
+	}
+	return body.Read(p)
+}
+
+func (c *oneshotConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.started {
+		return 0, io.ErrClosedPipe
+	}
+	if c.buffer.Len()+len(p) > oneshotRequestLimit {
+		return 0, errors.New("短连接请求超过 1MB 上限")
+	}
+	return c.buffer.Write(p)
+}
+
+func (c *oneshotConn) CloseWrite() error { return c.send() }
+
+func (c *oneshotConn) Close() error {
+	c.closeOnce.Do(func() {
+		c.cancel()
+		c.mu.Lock()
+		c.closed = true
+		body := c.body
+		c.body = nil
+		c.mu.Unlock()
+		if body != nil {
+			_ = body.Close()
+		}
+		if c.onClose != nil {
+			c.onClose()
+		}
+	})
+	return nil
+}
+
+func (c *oneshotConn) LocalAddr() net.Addr {
+	if c.local != nil {
+		return c.local
+	}
+	return &net.TCPAddr{}
+}
+
+func (c *oneshotConn) RemoteAddr() net.Addr {
+	if c.remote != nil {
+		return c.remote
+	}
+	return &net.TCPAddr{}
+}
+
+func (c *oneshotConn) SetDeadline(time.Time) error      { return nil }
+func (c *oneshotConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *oneshotConn) SetWriteDeadline(time.Time) error { return nil }

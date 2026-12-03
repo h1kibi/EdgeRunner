@@ -51,6 +51,8 @@ func TestTaskFootholdLifecycle(t *testing.T) {
 		InternalNICs: []InternalNIC{
 			{Iface: "eth0", CIDR: "172.18.0.0/16", IP: "172.18.0.4", Source: "direct"},
 		},
+		SelfIPs:    []string{"172.18.0.4", "::ffff:172.18.0.4", "172.18.0.4"},
+		GatewayIPs: []string{"172.18.0.1"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -58,13 +60,21 @@ func TestTaskFootholdLifecycle(t *testing.T) {
 	if f.ID == 0 || f.State != "active" || len(f.InternalNICs) != 1 {
 		t.Fatalf("unexpected foothold: %+v", f)
 	}
+	if len(f.SelfIPs) != 1 || f.SelfIPs[0] != "172.18.0.4" {
+		t.Fatalf("self ips not normalized: %+v", f.SelfIPs)
+	}
+	if len(f.GatewayIPs) != 1 || f.GatewayIPs[0] != "172.18.0.1" {
+		t.Fatalf("gateway ips = %+v", f.GatewayIPs)
+	}
 	f, err = d.UpsertTaskFoothold(TaskFoothold{
 		TaskID: task.ID, AssetID: assetID, Kind: "ssh", Privilege: "root", PivotName: "pivot-a",
 		InternalNICs: []InternalNIC{
 			{Iface: "eth0", CIDR: "172.18.0.0/16", IP: "172.18.0.5", Source: "direct"},
-			{CIDR: "10.1.0.0/16", Source: "probed"},
-			{CIDR: "10.1.0.0/16", Source: "probed"},
+			{CIDR: "10.1.0.7/32", Source: "probed"},
+			{CIDR: "10.1.0.7/32", Source: "probed"},
 		},
+		SelfIPs:    []string{"172.18.0.5", "10.1.0.7"},
+		GatewayIPs: []string{"172.18.0.1", "10.1.0.1"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -72,16 +82,28 @@ func TestTaskFootholdLifecycle(t *testing.T) {
 	if len(f.InternalNICs) != 2 || f.Privilege != "root" {
 		t.Fatalf("merge failed: %+v", f)
 	}
+	if strings.Join(f.SelfIPs, ",") != "172.18.0.4,172.18.0.5,10.1.0.7" {
+		t.Fatalf("self ips merge = %v", f.SelfIPs)
+	}
+	if strings.Join(f.GatewayIPs, ",") != "172.18.0.1,10.1.0.1" {
+		t.Fatalf("gateway ips merge = %v", f.GatewayIPs)
+	}
 	if f.InternalNICs[0].IP != "172.18.0.5" {
 		t.Fatalf("duplicate CIDR kept stale entry: %+v", f.InternalNICs)
 	}
-	if got := activeCIDRStrings(t, d, task.ID, "pivot-a"); len(got) != 2 {
-		t.Fatalf("active cidrs = %v", got)
+	// Old databases can contain inferred subnets and observations without provenance.
+	if _, err := d.Exec(`UPDATE task_footholds SET internal_nics = internal_nics || $1::jsonb WHERE id=$2`,
+		`[{"cidr":"10.1.0.0/16","source":"probed"},{"cidr":"10.1.0.8/32"}]`, f.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := activeCIDRStrings(t, d, task.ID, "pivot-a"); len(got) != 1 || got[0] != "10.1.0.7/32" {
+		t.Fatalf("only a host observation with provenance may contribute: %v", got)
 	}
 
 	for _, nic := range []InternalNIC{
 		{CIDR: "0.0.0.0/0", Source: "direct"},
 		{CIDR: "::/0", Source: "probed"},
+		{CIDR: "10.1.0.0/16", Source: "probed"},
 		{CIDR: "not-a-cidr", Source: "direct"},
 		{CIDR: "10.9.0.0/16", Source: "route"},
 	} {
@@ -92,15 +114,33 @@ func TestTaskFootholdLifecycle(t *testing.T) {
 			t.Fatalf("accepted invalid internal nic %+v", nic)
 		}
 	}
+	for _, bad := range []string{"not-an-ip", "10.1.0.300"} {
+		if _, err := d.UpsertTaskFoothold(TaskFoothold{
+			TaskID: task.ID, AssetID: assetID, Kind: "ssh", PivotName: "pivot-a",
+			SelfIPs: []string{bad},
+		}); err == nil {
+			t.Fatalf("accepted invalid self ip %q", bad)
+		}
+		if _, err := d.UpsertTaskFoothold(TaskFoothold{
+			TaskID: task.ID, AssetID: assetID, Kind: "ssh", PivotName: "pivot-a",
+			GatewayIPs: []string{bad},
+		}); err == nil {
+			t.Fatalf("accepted invalid gateway ip %q", bad)
+		}
+	}
 
-	if err := d.AppendFootholdProbedCIDR(task.ID, "pivot-a", "192.168.50.0/24"); err != nil {
+	if err := d.AppendFootholdProbedCIDR(task.ID, "pivot-a", "192.168.50.0/24"); err == nil {
+		t.Fatal("accepted a subnet as one observed host")
+	}
+
+	if err := d.AppendFootholdProbedCIDR(task.ID, "pivot-a", "192.168.50.7/32"); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.AppendFootholdProbedCIDR(task.ID, "pivot-a", "192.168.50.0/24"); err != nil {
+	if err := d.AppendFootholdProbedCIDR(task.ID, "pivot-a", "192.168.50.7/32"); err != nil {
 		t.Fatal(err)
 	}
-	if got := activeCIDRStrings(t, d, task.ID, "pivot-a"); len(got) != 3 {
-		t.Fatalf("probed cidr not deduplicated: %v", got)
+	if got := activeCIDRStrings(t, d, task.ID, "pivot-a"); len(got) != 2 || got[0] != "10.1.0.7/32" || got[1] != "192.168.50.7/32" {
+		t.Fatalf("want two distinct host observations, got %v", got)
 	}
 	if err := d.UpdateTaskFootholdState(task.ID, "pivot-a", "degraded", "unstable"); err != nil {
 		t.Fatal(err)
@@ -114,7 +154,7 @@ func TestTaskFootholdLifecycle(t *testing.T) {
 	if err := d.UpdateTaskFootholdState(task.ID, "missing", "active", ""); err == nil {
 		t.Fatal("updated a missing foothold")
 	}
-	if err := d.AppendFootholdProbedCIDR(task.ID, "missing", "192.168.1.0/24"); err == nil {
+	if err := d.AppendFootholdProbedCIDR(task.ID, "missing", "192.168.1.8/32"); err == nil {
 		t.Fatal("appended a cidr to a missing foothold")
 	}
 
@@ -278,11 +318,9 @@ func TestFootholdCredentialArchiveRestore(t *testing.T) {
 	if err := d.EnsureLLMUsageTable(); err != nil {
 		t.Fatal(err)
 	}
-	for _, legacy := range []bool{false, true} {
-		name := "current"
-		if legacy {
-			name = "legacy"
-		}
+	for _, name := range []string{"current", "legacy", "legacy-columns"} {
+		legacy := name == "legacy"
+		legacyColumns := name == "legacy-columns"
 		t.Run(name, func(t *testing.T) {
 			task, assetID := newFootholdCredentialTestTask(t, d, "archive-"+name)
 			defer func() {
@@ -292,6 +330,8 @@ func TestFootholdCredentialArchiveRestore(t *testing.T) {
 			if _, err := d.UpsertTaskFoothold(TaskFoothold{
 				TaskID: task.ID, AssetID: assetID, Kind: "ssh", Privilege: "user", PivotName: "pivot-a",
 				InternalNICs: []InternalNIC{{CIDR: "172.20.0.0/16", Source: "direct"}},
+				SelfIPs:      []string{"172.20.0.5"},
+				GatewayIPs:   []string{"172.20.0.1"},
 			}); err != nil {
 				t.Fatal(err)
 			}
@@ -329,6 +369,20 @@ func TestFootholdCredentialArchiveRestore(t *testing.T) {
 				delete(snapshot.DataCounts, "task_footholds")
 				delete(snapshot.DataCounts, "task_credentials")
 			}
+			if legacyColumns {
+				rows, err := decodeArchiveRows(snapshot.Tables["task_footholds"])
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, row := range rows {
+					delete(row, "self_ips")
+					delete(row, "gateway_ips")
+				}
+				snapshot.Tables["task_footholds"], err = json.Marshal(rows)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
 			if err := d.CompleteTaskArchive(job.ID, snapshot, "/tmp/ledger-test.tar.zst", "fixture", 1, 1); err != nil {
 				t.Fatal(err)
 			}
@@ -357,6 +411,14 @@ func TestFootholdCredentialArchiveRestore(t *testing.T) {
 			}
 			if len(footholds) != 1 || footholds[0].PivotName != "pivot-a" {
 				t.Fatalf("restored footholds = %+v", footholds)
+			}
+			if legacyColumns {
+				if len(footholds[0].SelfIPs) != 0 || len(footholds[0].GatewayIPs) != 0 {
+					t.Fatalf("legacy archive fabricated ip lists: %+v", footholds[0])
+				}
+			} else if strings.Join(footholds[0].SelfIPs, ",") != "172.20.0.5" ||
+				strings.Join(footholds[0].GatewayIPs, ",") != "172.20.0.1" {
+				t.Fatalf("restored foothold ips = %+v", footholds[0])
 			}
 			var footAsset int
 			if err := d.QueryRow(`SELECT count(*) FROM assets WHERE id=$1`, footholds[0].AssetID).Scan(&footAsset); err != nil || footAsset != 1 {

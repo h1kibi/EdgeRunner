@@ -20,9 +20,9 @@ func TestTrafficArchiveRoundTripAndCurrentRowWins(t *testing.T) {
 	)
 	requestHead := "POST /v1/test HTTP/1.1\nHost: archive.example"
 	responseHead := "HTTP/1.1 200 OK\nContent-Type: application/json"
-	if _, err := tr.DB().Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
-VALUES(?,?,?,?,?,?,?,?,?,?,?)`, id, 1, host, "POST", "/v1/test", "https://archive.example/v1/test", 200,
-		"application/json", 7, 11, ""); err != nil {
+	if _, err := tr.DB().Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,task_id,intent_id)
+VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`, id, 1, host, "POST", "/v1/test", "https://archive.example/v1/test", 200,
+		"application/json", 7, 11, "", 42, 7); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := tr.DB().Exec(`INSERT INTO exchange_bodies(id,req_head,req_body,resp_head,resp_body)
@@ -31,7 +31,7 @@ VALUES(?,?,?,?,?)`, id, requestHead, []byte("payload"), responseHead, []byte(`{"
 	}
 
 	archiveDir := filepath.Join(t.TempDir(), "traffic")
-	count, err := tr.ExportHosts([]string{host, host}, archiveDir)
+	count, err := tr.ExportHosts(42, []string{host, host}, archiveDir)
 	if err != nil || count != 1 {
 		t.Fatalf("ExportHosts count=%d err=%v", count, err)
 	}
@@ -51,7 +51,7 @@ VALUES(?,?,?,?,?)`, id, requestHead, []byte("payload"), responseHead, []byte(`{"
 	if _, _, err := tr.Get(id); err == nil {
 		t.Fatal("deleted exchange remained readable")
 	}
-	imported, err := tr.ImportArchive(archiveDir)
+	imported, err := tr.ImportArchive(42, archiveDir)
 	if err != nil || imported != 1 {
 		t.Fatalf("ImportArchive imported=%d err=%v", imported, err)
 	}
@@ -62,13 +62,71 @@ VALUES(?,?,?,?,?)`, id, requestHead, []byte("payload"), responseHead, []byte(`{"
 	if _, err := tr.DB().Exec(`UPDATE exchange_bodies SET resp_body=? WHERE id=?`, []byte(`{"current":true}`), id); err != nil {
 		t.Fatal(err)
 	}
-	imported, err = tr.ImportArchive(archiveDir)
+	imported, err = tr.ImportArchive(42, archiveDir)
 	if err != nil || imported != 0 {
 		t.Fatalf("idempotent import imported=%d err=%v", imported, err)
 	}
 	_, resp, err = tr.Get(id)
 	if err != nil || !strings.Contains(resp, `{"current":true}`) || strings.Contains(resp, `{"ok":true}`) {
 		t.Fatalf("archive overwrote current exchange resp=%q err=%v", resp, err)
+	}
+}
+
+// A host shared by two tasks must not move or restore the other task's rows.
+func TestTrafficArchiveIsolatesTasksSharingAHost(t *testing.T) {
+	trafficDir := t.TempDir()
+	tr, err := Open(trafficDir, "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Close()
+	const host = "shared-host.example"
+	for _, row := range []struct {
+		id     string
+		taskID int64
+	}{
+		{"owned-exchange", 42},
+		{"foreign-exchange", 99},
+	} {
+		if _, err := tr.DB().Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,task_id,intent_id)
+VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`, row.id, 1, host, "GET", "/", "https://"+host+"/", 200, "text/plain", 0, 0, "", row.taskID, 0); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tr.DB().Exec(`INSERT INTO exchange_bodies(id,req_head,req_body,resp_head,resp_body)
+VALUES(?,?,?,?,?)`, row.id, "GET / HTTP/1.1", nil, "HTTP/1.1 200 OK", []byte("ok")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	archiveDir := filepath.Join(t.TempDir(), "traffic")
+	count, err := tr.ExportHosts(42, []string{host}, archiveDir)
+	if err != nil || count != 1 {
+		t.Fatalf("ExportHosts count=%d err=%v, want 1", count, err)
+	}
+	raw, err := os.ReadFile(filepath.Join(archiveDir, "traffic.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "foreign-exchange") {
+		t.Fatal("export included another task's exchange")
+	}
+	if _, err := tr.DB().Exec(`DELETE FROM exchange_bodies WHERE id=?`, "owned-exchange"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tr.DB().Exec(`DELETE FROM exchanges WHERE id=?`, "owned-exchange"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tr.ImportArchive(99, archiveDir); err == nil {
+		t.Fatal("import accepted a package owned by another task")
+	}
+	if _, _, err := tr.Get("owned-exchange"); err == nil {
+		t.Fatal("refused import still restored the row")
+	}
+	imported, err := tr.ImportArchive(42, archiveDir)
+	if err != nil || imported != 1 {
+		t.Fatalf("owner import imported=%d err=%v, want 1", imported, err)
+	}
+	if _, _, err := tr.Get("owned-exchange"); err != nil {
+		t.Fatalf("owner import did not restore the row: %v", err)
 	}
 }
 

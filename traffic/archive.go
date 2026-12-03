@@ -39,14 +39,21 @@ type ArchiveExchange struct {
 	RespHead    string `json:"resp_head"`
 	RespBody    []byte `json:"resp_body,omitempty"`
 	RespBlob    string `json:"resp_blob,omitempty"`
+	TaskID      int64  `json:"task_id"`
+	IntentID    int64  `json:"intent_id"`
 }
 
 // ExportHosts writes an exact-host snapshot to dir. It holds the traffic writer
 // lock while reading SQLite and blobs, so each body and its index row come from
-// one consistent point in time.
-func (t *Traffic) ExportHosts(hosts []string, dir string) (int64, error) {
+// one consistent point in time. Rows are scoped to taskID: a host shared by
+// several tasks must not move another task's exchanges into this package, and an
+// untagged legacy row has no provable owner, so it is not exported.
+func (t *Traffic) ExportHosts(taskID int64, hosts []string, dir string) (int64, error) {
 	if t == nil || len(hosts) == 0 {
 		return 0, nil
+	}
+	if taskID <= 0 {
+		return 0, errors.New("task id must be positive")
 	}
 	if err := os.MkdirAll(filepath.Join(dir, "blobs"), 0o700); err != nil {
 		return 0, err
@@ -55,13 +62,14 @@ func (t *Traffic) ExportHosts(hosts []string, dir string) (int64, error) {
 	defer t.wmu.Unlock()
 	unique := uniqueArchiveHosts(hosts)
 	placeholders := make([]string, len(unique))
-	args := make([]any, len(unique))
+	args := make([]any, 0, len(unique)+1)
+	args = append(args, taskID)
 	for i, host := range unique {
 		placeholders[i] = "?"
-		args[i] = host
+		args = append(args, host)
 	}
-	rows, err := t.db.Query(`SELECT id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path
-FROM exchanges WHERE host IN (`+strings.Join(placeholders, ",")+`) ORDER BY ts,id`, args...)
+	rows, err := t.db.Query(`SELECT id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,task_id,intent_id
+FROM exchanges WHERE task_id=? AND host IN (`+strings.Join(placeholders, ",")+`) ORDER BY ts,id`, args...)
 	if err != nil {
 		return 0, err
 	}
@@ -72,7 +80,7 @@ FROM exchanges WHERE host IN (`+strings.Join(placeholders, ",")+`) ORDER BY ts,i
 		var item ArchiveExchange
 		var legacyPath string
 		if err := rows.Scan(&item.ID, &item.TS, &item.Host, &item.Method, &item.URLTemplate,
-			&item.URL, &item.Status, &item.ContentType, &item.ReqLen, &item.RespLen, &legacyPath); err != nil {
+			&item.URL, &item.Status, &item.ContentType, &item.ReqLen, &item.RespLen, &legacyPath, &item.TaskID, &item.IntentID); err != nil {
 			return 0, err
 		}
 		var reqBlob, respBlob sql.NullString
@@ -128,10 +136,17 @@ FROM exchange_bodies WHERE id=?`, item.ID).Scan(&item.ReqHead, &item.ReqBody, &r
 }
 
 // ImportArchive imports only missing exchange IDs. Current hot rows always win,
-// and repeated restore attempts are safe after a partial external failure.
-func (t *Traffic) ImportArchive(dir string) (int64, error) {
+// and repeated restore attempts are safe after a partial external failure. The
+// package is bound to taskID: an exchange attributed to another task is refused
+// rather than rewritten, and a legacy row without attribution is imported as
+// this task's row because the manifest identity check already tied the package
+// to that task.
+func (t *Traffic) ImportArchive(taskID int64, dir string) (int64, error) {
 	if t == nil {
 		return 0, nil
+	}
+	if taskID <= 0 {
+		return 0, errors.New("task id must be positive")
 	}
 	raw, err := os.ReadFile(filepath.Join(dir, "traffic.json"))
 	if os.IsNotExist(err) {
@@ -146,6 +161,11 @@ func (t *Traffic) ImportArchive(dir string) (int64, error) {
 	}
 	if snapshot.Version != 1 {
 		return 0, fmt.Errorf("unsupported traffic archive version %d", snapshot.Version)
+	}
+	for _, item := range snapshot.Exchanges {
+		if item.TaskID != 0 && item.TaskID != taskID {
+			return 0, fmt.Errorf("traffic archive exchange %q belongs to another task", item.ID)
+		}
 	}
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
@@ -178,9 +198,13 @@ func (t *Traffic) ImportArchive(dir string) (int64, error) {
 	defer tx.Rollback() //nolint:errcheck
 	var imported int64
 	for _, item := range snapshot.Exchanges {
-		res, err := tx.Exec(`INSERT OR IGNORE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
-VALUES(?,?,?,?,?,?,?,?,?,?,'')`, item.ID, item.TS, item.Host, item.Method, item.URLTemplate,
-			item.URL, item.Status, item.ContentType, item.ReqLen, item.RespLen)
+		owner := item.TaskID
+		if owner == 0 {
+			owner = taskID
+		}
+		res, err := tx.Exec(`INSERT OR IGNORE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,task_id,intent_id)
+VALUES(?,?,?,?,?,?,?,?,?,?,'',?,?)`, item.ID, item.TS, item.Host, item.Method, item.URLTemplate,
+			item.URL, item.Status, item.ContentType, item.ReqLen, item.RespLen, owner, item.IntentID)
 		if err != nil {
 			return imported, err
 		}

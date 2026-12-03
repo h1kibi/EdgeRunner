@@ -127,6 +127,7 @@ type FactPayload struct {
 	FactType   string `json:"fact_type,omitempty"`
 	Summary    string `json:"summary,omitempty"`
 	Detail     string `json:"detail,omitempty"`
+	TargetHost string `json:"target_host,omitempty"`
 	Evidence   string `json:"evidence,omitempty"`
 	Confidence string `json:"confidence,omitempty"`
 

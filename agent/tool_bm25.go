@@ -3,7 +3,10 @@ package agent
 import (
 	"encoding/json"
 	"math"
+	"net"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -28,7 +31,6 @@ var deferredWorkerDomainTools = map[string]bool{
 	"pivot_bridge":      true,
 	"pivot_env":         true,
 	"net_context":       true,
-	"net_probe":         true,
 	"ssh_exec":          true,
 	"db_inspect":        true,
 	"tcp_send":          true,
@@ -38,8 +40,142 @@ var deferredWorkerDomainTools = map[string]bool{
 	"credential_list":   true,
 	"credential_add":    true,
 	"session_login":     true,
-	"web_recon":         true,
 	"ssrf_encode":       true,
+}
+
+// intranetWorkerTools is the whole group mounted together once the task shows
+// any intranet signal. Splitting it by keyword would let one tool in while its
+// collaborator stays hidden, so the gate is the task state, not the wording.
+var intranetWorkerTools = map[string]bool{
+	"pivot_open":      true,
+	"pivot_list":      true,
+	"pivot_close":     true,
+	"pivot_bridge":    true,
+	"pivot_env":       true,
+	"foothold_report": true,
+	"ssh_exec":        true,
+	"db_inspect":      true,
+	"tcp_send":        true,
+	"credential_list": true,
+	"credential_add":  true,
+	"session_login":   true,
+}
+
+var internalTargetText = regexp.MustCompile(`(?i)\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2[0-9]|3[01])\.\d{1,3}\.\d{1,3})\b`)
+
+var intranetIntentKeywords = []string{
+	"pivot", "跳板", "内网", "横向", "intranet", "internal network", "socks", "via:",
+}
+
+// nonHTTPProtocolPorts are the service ports that make a target internal even
+// without a private IP literal in the intent text.
+var nonHTTPProtocolPorts = map[int]bool{
+	22: true, 88: true, 389: true, 445: true, 1433: true,
+	3306: true, 5432: true, 6379: true,
+}
+
+func intentReferencesIntranet(intent *db.Node) bool {
+	text := extractIntentQueryText(intent)
+	if text == "" {
+		return false
+	}
+	lower := strings.ToLower(text)
+	for _, keyword := range intranetIntentKeywords {
+		if strings.Contains(lower, keyword) {
+			return true
+		}
+	}
+	return internalTargetText.MatchString(text)
+}
+
+func assetNeedsIntranetToolset(a *db.Asset) bool {
+	if a == nil {
+		return false
+	}
+	if a.ViaAssetID != nil || strings.Contains(strings.ToLower(a.NetworkZone), ":via:") {
+		return true
+	}
+	if ip := net.ParseIP(strings.TrimSpace(a.IP)); ip != nil {
+		if ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() {
+			return true
+		}
+	}
+	if a.Port != nil && nonHTTPProtocolPorts[*a.Port] {
+		return true
+	}
+	for _, entry := range a.OpenPorts {
+		value, ok := entry["port"]
+		if !ok {
+			continue
+		}
+		var port int
+		switch v := value.(type) {
+		case int:
+			port = v
+		case float64:
+			port = int(v)
+		case string:
+			port, _ = strconv.Atoi(v)
+		}
+		if nonHTTPProtocolPorts[port] {
+			return true
+		}
+	}
+	return false
+}
+
+// workerNeedsIntranetTools answers the deterministic mounting question: does the
+// task already hold an intranet foothold, a private/via asset, an untested
+// credential, or an intent that explicitly names the pivot/internal network?
+func workerNeedsIntranetTools(t *ToolSet, intent *db.Node) bool {
+	if intentReferencesIntranet(intent) {
+		return true
+	}
+	if t == nil {
+		return false
+	}
+	if t.pivots != nil && len(t.pivots.List()) > 0 {
+		return true
+	}
+	if t.footholds != nil && t.taskID > 0 {
+		if footholds, err := t.footholds.ListTaskFootholds(t.taskID); err == nil {
+			for _, f := range footholds {
+				if f.State == "active" {
+					return true
+				}
+			}
+		}
+	}
+	if intent != nil && t.ts != nil && t.as != nil {
+		if anchors, err := t.ts.AssetIDsForNodes([]int64{intent.ID}); err == nil {
+			if assets, err := t.as.GetByIDs(anchors[intent.ID]); err == nil {
+				for _, a := range assets {
+					if assetNeedsIntranetToolset(a) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	if t.creds != nil && t.taskID > 0 {
+		if lister, ok := t.creds.(credentialAttemptLister); ok {
+			if rows, err := lister.ListCredentialAttempts(t.taskID, 50); err == nil {
+				for _, row := range rows {
+					if row.Status == db.AttemptUntested {
+						return true
+					}
+				}
+			}
+		}
+		if creds, err := t.creds.List(t.taskID); err == nil {
+			for _, c := range creds {
+				if c.Health == "" || c.Health == "unknown" {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 var intentQueryFields = []string{
@@ -162,45 +298,57 @@ func tokenizeBM25(text string) []string {
 	return tokens
 }
 
-// applyWorkerToolBM25 scores specialized domain tools against the claimed
-// intent metadata, keeps matched tools and their tool families active, and moves
-// unmatched domain tools into DeferredInfo while unlocking them for on-demand
-// discovery via SearchExtraTools / ExecuteExtraTool.
-func applyWorkerToolBM25(intent *db.Node, tools []actool.CoreTool, def DeferredInfo) DeferredInfo {
+// applyWorkerToolSelection mounts the intranet tool group deterministically from
+// task state and uses BM25 only for the remaining peripheral domain tools
+// (listeners, ssrf_encode, net_context). A pure external web intent
+// keeps a small toolset without guessing from keywords.
+func applyWorkerToolSelection(t *ToolSet, intent *db.Node, tools []actool.CoreTool, def DeferredInfo) DeferredInfo {
 	alreadyDeferred := make(map[string]bool, len(def.Deferred))
 	for _, name := range def.Deferred {
 		alreadyDeferred[name] = true
 	}
 
 	seen := make(map[string]bool, len(tools))
-	var candidates []actool.CoreTool
-	for _, t := range tools {
-		if t == nil {
+	mountIntranet := workerNeedsIntranetTools(t, intent)
+	var intranetCandidates, scoredCandidates []actool.CoreTool
+	for _, tool := range tools {
+		if tool == nil {
 			continue
 		}
-		name := t.Name()
+		name := tool.Name()
 		if seen[name] || alreadyDeferred[name] || !deferredWorkerDomainTools[name] {
 			continue
 		}
 		seen[name] = true
-		candidates = append(candidates, t)
+		if intranetWorkerTools[name] {
+			intranetCandidates = append(intranetCandidates, tool)
+		} else {
+			scoredCandidates = append(scoredCandidates, tool)
+		}
 	}
-	if len(candidates) == 0 {
+
+	var toDefer []string
+	if !mountIntranet {
+		for _, tool := range intranetCandidates {
+			toDefer = append(toDefer, tool.Name())
+		}
+	}
+	if len(scoredCandidates) == 0 && len(toDefer) == 0 {
 		return def
 	}
 
 	keepActive := map[string]bool{}
 	queryTokens := dedupeTokens(tokenizeBM25(extractIntentQueryText(intent)))
-	if len(queryTokens) > 0 {
+	if len(queryTokens) > 0 && len(scoredCandidates) > 0 {
 		type docEntry struct {
 			name string
 			tf   map[string]int
 			dl   int
 		}
-		docs := make([]docEntry, len(candidates))
+		docs := make([]docEntry, len(scoredCandidates))
 		df := map[string]int{}
 		totalDL := 0
-		for i, c := range candidates {
+		for i, c := range scoredCandidates {
 			toks := tokenizeBM25(c.Name() + " " + c.Description())
 			tf := make(map[string]int, len(toks))
 			for _, tok := range toks {
@@ -252,39 +400,13 @@ func applyWorkerToolBM25(intent *db.Node, tools []actool.CoreTool, def DeferredI
 		if len(scored) > bm25TopK {
 			scored = scored[:bm25TopK]
 		}
-		for _, s := range scored {
-			keepActive[s.name] = true
+		for _, item := range scored {
+			keepActive[item.name] = true
 		}
 	}
 
-	var keepPivot, keepListener, keepCred bool
-	for name := range keepActive {
-		if strings.HasPrefix(name, "pivot_") {
-			keepPivot = true
-		}
-		if strings.HasPrefix(name, "listener_") {
-			keepListener = true
-		}
-		if strings.HasPrefix(name, "credential_") || name == "session_login" {
-			keepCred = true
-		}
-	}
-	for _, c := range candidates {
-		name := c.Name()
-		if keepPivot && strings.HasPrefix(name, "pivot_") {
-			keepActive[name] = true
-		}
-		if keepListener && strings.HasPrefix(name, "listener_") {
-			keepActive[name] = true
-		}
-		if keepCred && (name == "credential_list" || name == "credential_add" || name == "session_login") {
-			keepActive[name] = true
-		}
-	}
-
-	var toDefer []string
-	for _, c := range candidates {
-		if name := c.Name(); !keepActive[name] {
+	for _, tool := range scoredCandidates {
+		if name := tool.Name(); !keepActive[name] {
 			toDefer = append(toDefer, name)
 		}
 	}

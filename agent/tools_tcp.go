@@ -19,6 +19,12 @@ const (
 	tcpMaxRead  = 256 << 10
 )
 
+// readInitialTCP reads up to readBytes; it is also the banner-only path where the
+// server speaks first.
+func readInitialTCP(conn net.Conn, readBytes int) ([]byte, error) {
+	return io.ReadAll(io.LimitReader(conn, int64(readBytes)))
+}
+
 func (t *ToolSet) tcpSend() actool.CoreTool {
 	return writeTool("tcp_send",
 		"纯 Go 建连并发送原始字节（文本或 hex），读取有界回显，支持 TLS（可跳过校验）与 pivot 跳板。单次发送上限 64KB，读取上限 256KB；不做交互式会话，长连接用 pivot 或 python_exec。",
@@ -60,8 +66,8 @@ func (t *ToolSet) tcpSend() actool.CoreTool {
 					return actool.Errorf("payload_hex 不是合法十六进制：" + err.Error()), nil
 				}
 			}
-			if len(payload) == 0 {
-				return actool.Errorf("payload 与 payload_hex 不能同时为空"), nil
+			if len(payload) == 0 && a.ReadBytes <= 0 {
+				return actool.Errorf("payload 与 payload_hex 为空时需提供 read_bytes>0，用于读取服务端初始横幅"), nil
 			}
 			if len(payload) > tcpMaxWrite {
 				return actool.Errorf(fmt.Sprintf("单次发送上限 %d 字节，实际 %d", tcpMaxWrite, len(payload))), nil
@@ -100,13 +106,17 @@ func (t *ToolSet) tcpSend() actool.CoreTool {
 				conn = tlsConn
 			}
 			_ = conn.SetDeadline(time.Now().Add(timeout))
-			if _, err := conn.Write(payload); err != nil {
-				return actool.Errorf("发送失败：" + err.Error()), nil
+			// Empty payload means banner-only mode: keep the connection writable so
+			// the server can speak first (SSH/FTP/Telnet/custom line protocols).
+			if len(payload) > 0 {
+				if _, err := conn.Write(payload); err != nil {
+					return actool.Errorf("发送失败：" + err.Error()), nil
+				}
+				if cw, ok := conn.(interface{ CloseWrite() error }); ok {
+					_ = cw.CloseWrite()
+				}
 			}
-			if cw, ok := conn.(interface{ CloseWrite() error }); ok {
-				_ = cw.CloseWrite()
-			}
-			response, readErr := io.ReadAll(io.LimitReader(conn, int64(readBytes)))
+			response, readErr := readInitialTCP(conn, readBytes)
 			out := map[string]any{
 				"host": host, "port": port, "sent_bytes": len(payload),
 				"received_bytes": len(response),

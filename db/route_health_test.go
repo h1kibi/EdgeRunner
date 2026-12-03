@@ -112,7 +112,7 @@ func TestRouteHealthRunsSinceFindingAndAutonomy(t *testing.T) {
 	if err := store.SetIntentState(first, "done"); err != nil {
 		t.Fatal(err)
 	}
-	for range 2 {
+	for range 3 {
 		id, _, err := store.AddIntentWithEdges(map[string]any{"summary": "credential run"}, 5, nil, "planner", routeID, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -133,14 +133,16 @@ func TestRouteHealthRunsSinceFindingAndAutonomy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if health.TotalRuns != 3 || health.RunsSinceLastFinding != 2 {
-		t.Fatalf("health=%+v want 3 runs / 2 since finding", health)
+	// A finding and credential events do not advance the objective: four finished
+	// runs without objective_milestone park the route even with zero dry runs.
+	if health.TotalRuns != 4 || health.RunsSinceLastFinding != 3 || health.RunsSinceObjective != 4 {
+		t.Fatalf("health=%+v want 4 runs / 3 since finding / 4 since objective", health)
 	}
 	if health.ConsecutiveDryRuns != 0 {
 		t.Fatalf("credential runs counted as dry: %+v", health)
 	}
-	if health.WorkerSeconds != 2400 {
-		t.Fatalf("worker_seconds=%d want 2400", health.WorkerSeconds)
+	if health.WorkerSeconds != 3600 || health.WorkerSecondsSinceObjective != 3600 {
+		t.Fatalf("worker seconds = %d / %d want 3600", health.WorkerSeconds, health.WorkerSecondsSinceObjective)
 	}
 	if health.AutonomyStatus != RouteAutonomyParkedStagnant {
 		t.Fatalf("autonomy=%q want parked_stagnant", health.AutonomyStatus)
@@ -153,6 +155,68 @@ func TestRouteHealthRunsSinceFindingAndAutonomy(t *testing.T) {
 		t.Fatal(err)
 	} else if health.AutonomyStatus != RouteAutonomyActive {
 		t.Fatalf("human route autonomy=%q want active", health.AutonomyStatus)
+	}
+}
+
+// An objective_milestone resets the stagnation tail: a route with one stays
+// active even after four finished runs and no finding, because findings alone no
+// longer count as objective progress.
+func TestRouteHealthObjectiveMilestoneResetsParking(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) - skipping", err)
+	}
+	defer d.Close()
+	task, err := d.CreateTask("route objective", "objective accounting", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(task.ID)
+	store := d.Exploration(task.ExplorationID)
+
+	first, _, err := store.AddIntentWithEdges(map[string]any{"summary": "objective run", "route_id": int64(1)}, 5, nil, "planner", 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	routeID := ParseIntentRoute(nodeByID(t, store, first)).RouteID
+	if _, err := store.AddNodeLinked(KindFact, map[string]any{
+		"fact_type": FactTypeClaim, "summary": "reached the objective",
+		"progress_event": "objective_milestone",
+	}, 5, "confirmed", "worker", nil, first, RelYields); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetIntentState(first, "done"); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		id, _, err := store.AddIntentWithEdges(map[string]any{"summary": "follow-up run"}, 5, nil, "planner", routeID, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.AddNodeLinked(KindFact, map[string]any{
+			"fact_type": FactTypeClaim, "summary": "credential obtained", "progress_event": "credential_obtained",
+		}, 5, "confirmed", "worker", nil, id, RelYields); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.AddIntentWorkTime(id, 1200*time.Second); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.SetIntentState(id, "done"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	health, err := store.RouteHealth(routeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if health.TotalRuns != 4 || health.RunsSinceObjective != 3 || health.WorkerSecondsSinceObjective != 3600 {
+		t.Fatalf("health=%+v want 4 total / 3 since objective / 3600 seconds", health)
+	}
+	if health.RunsSinceLastFinding != 4 {
+		t.Fatalf("finding metric = %d, want 4", health.RunsSinceLastFinding)
+	}
+	if health.AutonomyStatus != RouteAutonomyActive {
+		t.Fatalf("autonomy=%q want active after objective milestone", health.AutonomyStatus)
 	}
 }
 

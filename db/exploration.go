@@ -229,7 +229,13 @@ VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
 			return 0, err
 		}
 	}
-	return id, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return id, err
+	}
+	if kind == "intent" {
+		s.noteIntentPhase(id, state)
+	}
+	return id, nil
 }
 
 // AddIntent is a convenience: an open intent.
@@ -282,8 +288,19 @@ ON CONFLICT (exploration_id, src_id, rel, dst_id) DO NOTHING`, s.expID, from, re
 // SetNodeState updates any node's state (never deletes). content_version bumps
 // so a folded member's state flip invalidates its digest's cached body (§5.3).
 func (s *ExplorationStore) SetNodeState(id int64, state string) error {
-	_, err := s.db.Exec(`UPDATE exploration_nodes SET state=$1, blocked_reason=NULL, terminal_reason=NULL, content_version=content_version+1 WHERE id=$2 AND exploration_id=$3`, state, id, s.expID)
-	return err
+	var kind string
+	err := s.db.QueryRow(`UPDATE exploration_nodes SET state=$1, blocked_reason=NULL, terminal_reason=NULL, content_version=content_version+1 WHERE id=$2 AND exploration_id=$3 RETURNING kind`, state, id, s.expID).Scan(&kind)
+	if errors.Is(err, sql.ErrNoRows) {
+		// Inherited/foreign ids are a documented no-op for write methods.
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if kind == KindIntent {
+		s.noteIntentPhase(id, state)
+	}
+	return nil
 }
 
 // ProveGoal writes the evidence->goal proves edge and marks the goal met in one
@@ -424,13 +441,26 @@ func (s *ExplorationStore) DeleteGoal(id int64) error {
 // backend restart or crashed worker goroutine left it stuck) would otherwise spin
 // forever in the UI. Workers resume from their transcript, so reopening is safe.
 func (s *ExplorationStore) ResetRunningIntents() (int64, error) {
-	res, err := s.db.Exec(`UPDATE exploration_nodes SET state='open', completed_at=NULL, blocked_reason=NULL, terminal_reason=NULL
-WHERE exploration_id=$1 AND kind='intent' AND state='running'`, s.expID)
+	rows, err := s.db.Query(`UPDATE exploration_nodes SET state='open', completed_at=NULL, blocked_reason=NULL, terminal_reason=NULL
+WHERE exploration_id=$1 AND kind='intent' AND state='running' RETURNING id`, s.expID)
 	if err != nil {
 		return 0, err
 	}
-	n, _ := res.RowsAffected()
-	return n, nil
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	s.noteIntentPhaseBulk(ids, "open")
+	return int64(len(ids)), nil
 }
 
 // ReopenIntent flips ONE not-successfully-finished intent (blocked/exhausted/stopped)
@@ -447,6 +477,9 @@ WHERE id=$1 AND exploration_id=$2 AND kind='intent'
 		return false, err
 	}
 	n, _ := res.RowsAffected()
+	if n > 0 {
+		s.noteIntentPhase(id, "open")
+	}
 	return n > 0, nil
 }
 
@@ -474,18 +507,25 @@ RETURNING COALESCE((n.payload->>'retry_count')::int, 0)`,
 	if err != nil {
 		return 0, false, err
 	}
+	s.noteIntentPhase(id, "open")
 	return retryCount, true, nil
 }
 
 func (s *ExplorationStore) SetIntentState(id int64, state string) error {
 	// terminal states stamp completed_at; reopening (back to open/running) clears it.
 	terminal := IsTerminalIntentState(state)
-	_, err := s.db.Exec(`UPDATE exploration_nodes
+	res, err := s.db.Exec(`UPDATE exploration_nodes
 SET state=$1, blocked_reason=NULL, terminal_reason=NULL,
     worker_started_at = CASE WHEN $1='running' THEN now() ELSE worker_started_at END,
     content_version=content_version+1, completed_at = CASE WHEN $4 THEN now() ELSE NULL END
 WHERE id=$2 AND exploration_id=$3 AND kind='intent'`, state, id, s.expID, terminal)
-	return err
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		s.noteIntentPhase(id, state)
+	}
+	return nil
 }
 
 // CompareAndSetIntentState transitions one local intent only when its current
@@ -512,6 +552,9 @@ WHERE id=$4 AND exploration_id=$5 AND kind='intent' AND state='open'`,
 		return false, err
 	}
 	n, err := res.RowsAffected()
+	if err == nil && n == 1 {
+		s.noteIntentPhase(snapshot.ID, snapshot.State)
+	}
 	return n == 1, err
 }
 
@@ -530,6 +573,9 @@ WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state=$4`, state, id, s.
 		return false, err
 	}
 	n, err := res.RowsAffected()
+	if err == nil && n == 1 {
+		s.noteIntentPhase(id, state)
+	}
 	return n == 1, err
 }
 
@@ -545,6 +591,9 @@ WHERE id=$1 AND exploration_id=$2 AND kind='intent' AND state='running'`, id, s.
 		return false, err
 	}
 	n, err := res.RowsAffected()
+	if err == nil && n == 1 {
+		s.noteIntentPhase(id, "paused")
+	}
 	return n == 1, err
 }
 
@@ -598,7 +647,11 @@ func (s *ExplorationStore) SoftDeleteIntent(id int64, reason string) (string, er
 			summary = sm
 		}
 	}
-	return summary, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return "", err
+	}
+	s.noteIntentPhase(id, "deleted")
+	return summary, nil
 }
 
 // CancelIntent 物理删除一个意图,以及"仅由该意图支撑"的全部独占子孙节点——从该意图沿
@@ -1419,6 +1472,9 @@ WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state='open'`, owner, id
 		return false, err
 	}
 	n, _ := res.RowsAffected()
+	if n == 1 {
+		s.noteIntentPhase(id, "running")
+	}
 	return n == 1, nil
 }
 

@@ -33,16 +33,25 @@ var inlineCredentialPatterns = []struct {
 	{regexp.MustCompile(`(?i)((?:api[_-]?key|access[_-]?token|secret[_-]?key)\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s"',;]+)`), "${1}***"},
 }
 
-func redactReviewText(text string) string {
+// RedactSecrets 调用已注册的密钥替换器；未注册时原样返回。
+func RedactSecrets(text string) string {
 	if text == "" {
 		return text
 	}
 	secretRedactor.mu.RLock()
 	fn := secretRedactor.fn
 	secretRedactor.mu.RUnlock()
-	if fn != nil {
-		text = fn(text)
+	if fn == nil {
+		return text
 	}
+	return fn(text)
+}
+
+func redactReviewText(text string) string {
+	if text == "" {
+		return text
+	}
+	text = RedactSecrets(text)
 	for _, pattern := range inlineCredentialPatterns {
 		text = pattern.re.ReplaceAllString(text, pattern.repl)
 	}

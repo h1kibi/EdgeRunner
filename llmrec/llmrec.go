@@ -62,10 +62,11 @@ func workerFrom(ctx context.Context) string {
 
 // Recorder wraps an llm.Provider and records every completion call.
 type Recorder struct {
-	inner llm.Provider
-	pg    *db.DB
-	model string // model name (from config, not in CompletionRequest)
-	prof  string // LLM profile name (from llm_profiles)
+	inner     llm.Provider
+	pg        *db.DB
+	usageSink func(*db.LLMUsage) error
+	model     string // model name (from config, not in CompletionRequest)
+	prof      string // LLM profile name (from llm_profiles)
 	// thinkingType / reasoningEffort 是配置级思考参数(思考开关 / 思考强度)。它们在
 	// norma 的 buildBody() 里从 provider 配置注入真正的 HTTP body,不出现在
 	// CompletionRequest 上,故 Recorder 需在此单独带一份,序列化时写进录制。
@@ -79,10 +80,14 @@ type Recorder struct {
 // reasoningEffort are the config-level thinking params actually sent to the API
 // (empty = not sent). A nil enabled predicate records unconditionally.
 func Wrap(inner llm.Provider, pg *db.DB, model, profName, thinkingType, reasoningEffort string, enabled func() bool) *Recorder {
-	return &Recorder{
+	recorder := &Recorder{
 		inner: inner, pg: pg, model: model, prof: profName,
 		thinkingType: thinkingType, reasoningEffort: reasoningEffort, enabled: enabled,
 	}
+	if pg != nil {
+		recorder.usageSink = pg.InsertLLMUsage
+	}
+	return recorder
 }
 
 // parseSession extracts task id and worker role from session strings like
@@ -154,6 +159,9 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 			usage       llm.Usage
 			stopReason  string
 			streamErr   error
+			firstEvent  time.Time
+			lastEvent   time.Time
+			maxIdle     time.Duration
 		)
 
 		finished := false
@@ -166,8 +174,13 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 			if err != nil {
 				status = "error"
 			}
+			latencyMs := int(time.Since(start).Milliseconds())
+			ttftMs := latencyMs
+			if !firstEvent.IsZero() {
+				ttftMs = int(firstEvent.Sub(start).Milliseconds())
+			}
 			// Lightweight metering row — always written.
-			r.recordUsage(taskID, expID, worker, usage, int(time.Since(start).Milliseconds()), status)
+			r.recordUsage(taskID, expID, worker, usage, latencyMs, ttftMs, int(maxIdle.Milliseconds()), status)
 			// Heavy trace row — only when body recording is on.
 			if recordBodies {
 				r.record(req, session, taskID, worker, reqBody, capt, start, textBuf.String(), thinkingBuf.String(), usage, stopReason, err)
@@ -184,6 +197,16 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 				}
 				return
 			}
+			now := time.Now()
+			if !lastEvent.IsZero() {
+				if gap := now.Sub(lastEvent); gap > maxIdle {
+					maxIdle = gap
+				}
+			}
+			if firstEvent.IsZero() && isContentStreamEvent(ev.Type) {
+				firstEvent = now
+			}
+			lastEvent = now
 			// Always track usage (cheap); accumulate text/thinking only for bodies.
 			// Anthropic (and the other providers) split token usage across events:
 			// message_start carries ONLY the input side (input + cache), message_delta
@@ -245,11 +268,22 @@ func (r *Recorder) Complete(ctx context.Context, req llm.CompletionRequest) (llm
 	if err != nil {
 		status = "error"
 	}
-	r.recordUsage(taskID, expID, worker, usage, int(time.Since(start).Milliseconds()), status)
+	latencyMs := int(time.Since(start).Milliseconds())
+	r.recordUsage(taskID, expID, worker, usage, latencyMs, latencyMs, 0, status)
 	if recordBodies {
 		r.record(req, session, taskID, worker, reqBody, capt, start, msg.Text(), thinkingText(msg), usage, stopReason, err)
 	}
 	return msg, stopReason, usage, err
+}
+
+// isContentStreamEvent 判断事件是否开始产生模型内容，而非只携带用量或停止元数据。
+func isContentStreamEvent(event llm.StreamEventType) bool {
+	switch event {
+	case llm.SETextDelta, llm.SEThinkingDelta, llm.SEToolUseStart, llm.SEToolInputJSON, llm.SEToolUseSignature:
+		return true
+	default:
+		return false
+	}
 }
 
 func thinkingText(msg llm.Message) string {
@@ -264,21 +298,23 @@ func thinkingText(msg llm.Message) string {
 
 // recordUsage appends one lightweight metering row to llm_usage (no bodies). Skips
 // zero-token calls with no model, which carry nothing worth metering.
-func (r *Recorder) recordUsage(taskID string, expID int64, worker string, usage llm.Usage, latencyMs int, status string) {
-	if r.pg == nil {
+func (r *Recorder) recordUsage(taskID string, expID int64, worker string, usage llm.Usage, latencyMs, ttftMs, maxIdleMs int, status string) {
+	if r.usageSink == nil {
 		return
 	}
 	if r.model == "" && usage.InputTokens == 0 && usage.OutputTokens == 0 &&
 		usage.CacheReadTokens == 0 && usage.CacheWriteTokens == 0 {
 		return
 	}
-	err := r.pg.InsertLLMUsage(&db.LLMUsage{
+	err := r.usageSink(&db.LLMUsage{
 		TaskID:        taskID,
 		ExplorationID: expID,
 		Worker:        worker,
 		Model:         r.model,
 		ProfileName:   r.prof,
 		LatencyMs:     latencyMs,
+		TTFTMs:        ttftMs,
+		MaxIdleMs:     maxIdleMs,
 		InputTokens:   usage.InputTokens,
 		OutputTokens:  usage.OutputTokens,
 		CacheRead:     usage.CacheReadTokens,

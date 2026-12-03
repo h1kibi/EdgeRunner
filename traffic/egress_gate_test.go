@@ -221,3 +221,40 @@ func TestVerifyUpstreamIsExplicit(t *testing.T) {
 		t.Fatal("nil proxy reported verification")
 	}
 }
+
+// The Host header describes request semantics (a test harness may point it at a
+// loopback stub) and must never decide whether the destination is in scope. The
+// absolute request URL is the destination.
+func TestEgressGateUsesURLHostNotHostHeader(t *testing.T) {
+	tr := &Traffic{}
+	var seenHost string
+	tr.SetEgressGate(func(_ int64, host string, _ *http.Request) (bool, string) {
+		seenHost = host
+		if host == "10.0.175.120" {
+			return true, ""
+		}
+		return false, "目标不在允许范围"
+	})
+
+	f := flowFor(t, "http://10.0.175.120:3000/")
+	f.Request.Header.Set("Host", "127.0.0.1:5001")
+	if tr.gateEgress(f) {
+		t.Fatalf("allowed destination was blocked: %+v", f.Response)
+	}
+	if seenHost != "10.0.175.120" {
+		t.Fatalf("gate saw host=%q, want 10.0.175.120", seenHost)
+	}
+
+	req, err := http.NewRequest(http.MethodGet, "http://10.0.175.120:3000/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Host = "127.0.0.1:5001"
+	allowed, _, configured := tr.egressDecision(req)
+	if !configured || !allowed {
+		t.Fatalf("egressDecision used the Host header: allowed=%v configured=%v host=%q", allowed, configured, seenHost)
+	}
+	if seenHost != "10.0.175.120" {
+		t.Fatalf("egressDecision gate saw host=%q, want 10.0.175.120", seenHost)
+	}
+}

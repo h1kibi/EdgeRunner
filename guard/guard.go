@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/internal/egress"
 	"github.com/Autumn-27/norma/hook"
 )
 
@@ -42,6 +43,11 @@ type Guard struct {
 	// assetRules supplies this task's asset block/allow rules (docs §4.5). nil =
 	// no asset-level gating. Read per call, so a rule edit applies immediately.
 	assetRules AssetInterceptHook
+	// egressGuard holds this task's control ports; nil falls back to the shared one.
+	egressGuard *egress.Guard
+	// allowedLoopbackPorts reports the task's live pivot loopback ports. Only these
+	// exact endpoints may bypass the host loopback refusal; block rules still apply.
+	allowedLoopbackPorts func() map[int]struct{}
 }
 
 // Interceptor is the slice of intercept.Interceptor the guard actually uses.

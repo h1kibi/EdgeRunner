@@ -74,7 +74,7 @@ func TestBareIPURLStoredAsIPAsset(t *testing.T) {
 // (old databases), and a keyword scope matches by substring.
 func TestCoverageMatchesIPAndKeywordScope(t *testing.T) {
 	d, av2, _ := testSetup(t)
-	defer d.Close()
+	t.Cleanup(func() { _ = d.Close() })
 
 	task, err := d.CreateTask("coverage ip scope", "goal", nil, 0, 0)
 	if err != nil {
@@ -89,7 +89,7 @@ func TestCoverageMatchesIPAndKeywordScope(t *testing.T) {
 	keyword := fmt.Sprintf("intranet-portal-%d", stamp)
 
 	// New-style asset (ip column filled) via the production path.
-	id, err := av2.UpsertHTTPService(UpsertHTTPServiceReq{URL: fmt.Sprintf("http://%s:8080/", ip)})
+	id, err := av2.UpsertHTTPService(UpsertHTTPServiceReq{URL: fmt.Sprintf("http://%s:8080/", ip), TaskID: task.ID})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,8 +98,8 @@ func TestCoverageMatchesIPAndKeywordScope(t *testing.T) {
 	// Legacy-style asset: address in `domain`, ip column NULL, plus a keyword hit.
 	var legacyID, keywordID int64
 	if err := d.QueryRow(`INSERT INTO assets(type,url,domain,service_type,service_name,port,task_ids,last_seen)
-VALUES ('service',$1,$2,'http','http',8080,ARRAY[]::bigint[],now()) RETURNING id`,
-		"http://"+legacyIP+":8080/", legacyIP).Scan(&legacyID); err != nil {
+VALUES ('service',$1,$2,'http','http',8080,ARRAY[$3]::bigint[],now()) RETURNING id`,
+		"http://"+legacyIP+":8080/", legacyIP, task.ID).Scan(&legacyID); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { deleteAsset(d, legacyID) })
@@ -244,5 +244,106 @@ func TestBareIPHostOverridesConflictingReqIP(t *testing.T) {
 	}
 	if osDomain != nil && *osDomain != "" {
 		t.Fatalf("other service domain=%q want empty", *osDomain)
+	}
+}
+
+func TestHistoricalInternalAssetsRequireTaskOwnership(t *testing.T) {
+	d, assets, _ := testSetup(t)
+	t.Cleanup(func() { _ = d.Close() })
+
+	createTask := func(name string, sourceIDs ...int64) *Task {
+		t.Helper()
+		task, err := d.CreateTaskWithOptions(name, "asset visibility", TaskCreateOptions{SourceTaskIDs: sourceIDs})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = d.DeleteTask(task.ID) })
+		return task
+	}
+	owner := createTask("historical asset owner")
+	unrelated := createTask("unrelated task")
+	inherited := createTask("direct source task", owner.ID)
+
+	const privateIP = "10.197.83.71"
+	const legacyIP = "100.121.83.72"
+	publicDomain := fmt.Sprintf("historical-visibility-%d.example", owner.ID)
+	privateID, err := assets.UpsertIP(UpsertIPReq{IP: privateIP, NetworkZone: "global", TaskID: owner.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { deleteAsset(d, privateID) })
+	var legacyID int64
+	if err := d.QueryRow(`INSERT INTO assets(type,url,domain,service_type,service_name,port,task_ids)
+VALUES ('service',$1,$2,'http','http',8080,ARRAY[$3]::bigint[]) RETURNING id`,
+		"http://"+legacyIP+":8080/", legacyIP, owner.ID).Scan(&legacyID); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { deleteAsset(d, legacyID) })
+	publicID, err := assets.UpsertRootDomain(UpsertRootDomainReq{Domain: publicDomain})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { deleteAsset(d, publicID) })
+
+	for _, task := range []*Task{owner, unrelated} {
+		for _, scope := range []TaskScope{
+			{TaskID: task.ID, Kind: "cidr", Net: privateIP + "/32"},
+			{TaskID: task.ID, Kind: "keyword", Value: legacyIP},
+			{TaskID: task.ID, Kind: "root_domain", Domain: publicDomain},
+		} {
+			if err := assets.upsertTaskScope(scope); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	for _, tc := range []struct {
+		name           string
+		task           *Task
+		privateVisible bool
+	}{
+		{"owner", owner, true},
+		{"unrelated", unrelated, false},
+		{"direct source", inherited, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assertIDs := func(scope string, ids map[int64]bool) {
+				t.Helper()
+				if ids[privateID] != tc.privateVisible || ids[legacyID] != tc.privateVisible || !ids[publicID] {
+					t.Fatalf("%s: visible assets = %v, want private=%v and public=true", scope, ids, tc.privateVisible)
+				}
+			}
+			rows, err := assets.GetByIDsInScope(tc.task.ID, []int64{privateID, legacyID, publicID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			byID := make(map[int64]bool, len(rows))
+			for _, asset := range rows {
+				byID[asset.ID] = true
+			}
+			assertIDs("read by ID", byID)
+
+			backlog, _, err := assets.ListUntestedAssetsWithSources(tc.task.ID, "", 50, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			backlogIDs := make(map[int64]bool, len(backlog))
+			for _, asset := range backlog {
+				backlogIDs[asset.ID] = true
+			}
+			assertIDs("coverage backlog", backlogIDs)
+
+			hosts, err := assets.HostsByTaskWithSources(tc.task.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			seen := make(map[string]bool, len(hosts))
+			for _, host := range hosts {
+				seen[host] = true
+			}
+			if seen[privateIP] != tc.privateVisible || seen[legacyIP] != tc.privateVisible || !seen[publicDomain] {
+				t.Fatalf("host visibility = %v, want private=%v and public=true", hosts, tc.privateVisible)
+			}
+		})
 	}
 }

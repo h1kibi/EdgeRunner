@@ -2,6 +2,7 @@ package db
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 )
 
@@ -40,19 +41,24 @@ func IsHighValueProgressEvent(event string) bool {
 //     cycle termination.
 //   - RunsSinceLastFinding counts finished runs after the newest run that yielded
 //     a confirmed finding; a route that never produced a finding equals TotalRuns.
-//     A long tail means the route keeps spending runs without a confirmed result.
-//   - WorkerSeconds is the accumulated completed worker time on the route.
+//     It remains a display metric and no longer decides parking.
+//   - RunsSinceObjective counts finished runs after the newest run that yielded an
+//     objective_milestone fact; without one it equals TotalRuns.
+//   - WorkerSecondsSinceObjective is the finished worker time in that interval.
+//   - WorkerSeconds is the accumulated worker time on the route.
 //   - AutonomyStatus is derived from the signals above: human > two dry runs >
-//     parked stagnation (no finding for four runs, or two runs with 40 minutes of
-//     worker time) > active.
+//     parked stagnation (four runs without objective progress, or two runs with
+//     at least 90 minutes of worker time since the last objective) > active.
 type RouteHealth struct {
-	RouteID              int64  `json:"route_id"`
-	TotalRuns            int    `json:"total_runs"`
-	ConsecutiveDryRuns   int    `json:"consecutive_dry_runs"`
-	RunsSinceLastFinding int    `json:"runs_since_finding"`
-	WorkerSeconds        int64  `json:"worker_seconds"`
-	HumanInvolved        bool   `json:"human_involved"`
-	AutonomyStatus       string `json:"autonomy_status"`
+	RouteID                     int64  `json:"route_id"`
+	TotalRuns                   int    `json:"total_runs"`
+	ConsecutiveDryRuns          int    `json:"consecutive_dry_runs"`
+	RunsSinceLastFinding        int    `json:"runs_since_finding"`
+	RunsSinceObjective          int    `json:"runs_since_objective"`
+	WorkerSeconds               int64  `json:"worker_seconds"`
+	WorkerSecondsSinceObjective int64  `json:"worker_seconds_since_objective"`
+	HumanInvolved               bool   `json:"human_involved"`
+	AutonomyStatus              string `json:"autonomy_status"`
 }
 
 const (
@@ -131,7 +137,7 @@ WITH intents AS (
      WHERE n.exploration_id = $1 AND n.kind = 'intent'
        AND n.state <> 'deleted'` + `%FILTER%` + `
 ), terminal AS (
-    SELECT id, route_id, origin FROM intents
+    SELECT id, route_id, origin, worker_ms FROM intents
      WHERE state IN ('done','blocked','exhausted','stopped')
 ), productive AS (
     SELECT e.src_id AS intent_id
@@ -155,6 +161,25 @@ WITH intents AS (
 ), last_finding AS (
     SELECT t.route_id, MAX(t.id) AS last_id
       FROM terminal t JOIN finding_runs f ON f.intent_id = t.id
+     GROUP BY t.route_id
+), objective AS (
+    SELECT e.src_id AS intent_id
+      FROM exploration_edges e
+      JOIN exploration_nodes n ON n.id = e.dst_id
+     WHERE e.exploration_id = $1 AND e.rel = $2
+       AND n.kind = 'fact'
+       AND COALESCE(n.payload->>'progress_event','') = 'objective_milestone'
+     GROUP BY e.src_id
+), last_objective AS (
+    SELECT t.route_id, MAX(t.id) AS last_id
+      FROM terminal t JOIN objective o ON o.intent_id = t.id
+     GROUP BY t.route_id
+), objective_runs AS (
+    SELECT t.route_id,
+           COUNT(*) FILTER (WHERE t.id > COALESCE(lo.last_id, 0)) AS since_objective,
+           (COALESCE(SUM(t.worker_ms) FILTER (WHERE t.id > COALESCE(lo.last_id, 0)), 0) / 1000)::bigint AS worker_since
+      FROM terminal t
+      LEFT JOIN last_objective lo ON lo.route_id = t.route_id
      GROUP BY t.route_id
 ), runs AS (
     SELECT o.route_id,
@@ -180,10 +205,12 @@ WITH intents AS (
      WHERE w.answer = 'continue'
 )
 SELECT ar.route_id, COALESCE(r.total, 0), COALESCE(r.dry_tail, 0),
-       COALESCE(r.since_finding, 0), COALESCE(w.worker_seconds, 0),
+       COALESCE(r.since_finding, 0), COALESCE(orun.since_objective, 0),
+       COALESCE(w.worker_seconds, 0), COALESCE(orun.worker_since, 0),
        EXISTS (SELECT 1 FROM human h WHERE h.route_id = ar.route_id) AS human_involved
   FROM (SELECT DISTINCT route_id FROM intents) ar
   LEFT JOIN runs r ON r.route_id = ar.route_id
+  LEFT JOIN objective_runs orun ON orun.route_id = ar.route_id
   LEFT JOIN workers w ON w.route_id = ar.route_id`
 
 	query := strings.Replace(q, "%FILTER%", routeFilter, 1)
@@ -196,7 +223,8 @@ SELECT ar.route_id, COALESCE(r.total, 0), COALESCE(r.dry_tail, 0),
 	for rows.Next() {
 		var h RouteHealth
 		if err := rows.Scan(&h.RouteID, &h.TotalRuns, &h.ConsecutiveDryRuns,
-			&h.RunsSinceLastFinding, &h.WorkerSeconds, &h.HumanInvolved); err != nil {
+			&h.RunsSinceLastFinding, &h.RunsSinceObjective,
+			&h.WorkerSeconds, &h.WorkerSecondsSinceObjective, &h.HumanInvolved); err != nil {
 			return nil, err
 		}
 		h.AutonomyStatus = routeAutonomyStatus(h)
@@ -214,7 +242,7 @@ func routeAutonomyStatus(h RouteHealth) string {
 	if h.ConsecutiveDryRuns >= 2 {
 		return RouteAutonomySuspendedDry
 	}
-	if h.RunsSinceLastFinding >= 4 || (h.RunsSinceLastFinding >= 2 && h.WorkerSeconds >= 2400) {
+	if h.RunsSinceObjective >= 4 || (h.RunsSinceObjective >= 2 && h.WorkerSecondsSinceObjective >= 5400) {
 		return RouteAutonomyParkedStagnant
 	}
 	return RouteAutonomyActive
@@ -304,4 +332,186 @@ func (s *ExplorationStore) NodesOutsideRoute(routeID int64, nodeIDs []int64) (bo
 		return false, err
 	}
 	return ok, nil
+}
+
+// TargetHealth aggregates worker effort per target group. The group key is the
+// representative anchor host: for via-zone assets the foothold entry host, for
+// everything else the anchor IP, then root domain, then domain. Intents without
+// any anchor fall into "unowned" so their effort is not silently dropped.
+type TargetHealth struct {
+	TargetKey               string  `json:"target_key"`
+	WorkerSeconds           int64   `json:"worker_seconds"`
+	WorkerShare             float64 `json:"worker_share"`
+	FinishedIntents         int     `json:"finished_intents"`
+	Routes                  int     `json:"routes"`
+	RunsSinceLastProductive int     `json:"runs_since_last_productive"`
+	HumanInvolved           bool    `json:"human_involved"`
+}
+
+type targetIntent struct {
+	id        int64
+	routeID   int64
+	origin    string
+	state     string
+	workerMS  int64
+	targetKey string
+}
+
+// TargetHealthAll aggregates per-target worker time, finished runs and the tail
+// since the last productive run. It is observational only: no automatic cooling
+// or authorization change is derived from it.
+func (s *ExplorationStore) TargetHealthAll() ([]TargetHealth, error) {
+	if s == nil {
+		return nil, nil
+	}
+	rows, err := s.db.Query(`
+SELECT n.id,
+       COALESCE(NULLIF(n.payload->>'route_id',''), n.id::text)::bigint AS route_id,
+       COALESCE(n.origin,''),
+       n.state,
+       GREATEST(COALESCE(n.worker_ms,0),0),
+       COALESCE(rep.host,'')
+  FROM exploration_nodes n
+  LEFT JOIN LATERAL (
+       SELECT COALESCE(NULLIF(a.ip,''), NULLIF(a.root_domain,''), NULLIF(a.domain,''), 'asset:'||a.id) AS host
+         FROM exploration_anchors ea
+         JOIN assets a ON a.id = ea.asset_id
+        WHERE ea.node_id = n.id
+        ORDER BY (a.network_zone LIKE 'task:%:via:%') DESC, a.id
+        LIMIT 1
+  ) rep ON true
+ WHERE n.exploration_id = $1 AND n.kind = 'intent' AND n.state <> 'deleted'
+ ORDER BY n.id`, s.expID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	intents := make([]targetIntent, 0, 64)
+	for rows.Next() {
+		var it targetIntent
+		if err := rows.Scan(&it.id, &it.routeID, &it.origin, &it.state, &it.workerMS, &it.targetKey); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(it.targetKey) == "" {
+			it.targetKey = "unowned"
+		}
+		intents = append(intents, it)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(intents) == 0 {
+		return nil, nil
+	}
+
+	productive := map[int64]bool{}
+	prows, err := s.db.Query(`
+SELECT DISTINCT e.src_id
+  FROM exploration_edges e
+  JOIN exploration_nodes n ON n.id = e.dst_id
+ WHERE e.exploration_id = $1 AND e.rel = $2
+   AND (n.kind = 'finding'
+        OR (n.kind = 'fact' AND COALESCE(n.payload->>'progress_event','') = ANY($3)))`,
+		s.expID, RelYields, HighValueProgressEvents)
+	if err != nil {
+		return nil, err
+	}
+	for prows.Next() {
+		var id int64
+		if err := prows.Scan(&id); err != nil {
+			prows.Close()
+			return nil, err
+		}
+		productive[id] = true
+	}
+	prows.Close()
+	if err := prows.Err(); err != nil {
+		return nil, err
+	}
+
+	human := map[int64]bool{}
+	for _, it := range intents {
+		if it.origin == "human" {
+			human[it.id] = true
+		}
+	}
+	hrows, err := s.db.Query(`
+SELECT DISTINCT a.node_id FROM activity a
+ WHERE a.exploration_id = $1 AND a.worker = 'user' AND a.node_id IS NOT NULL
+UNION
+SELECT DISTINCT w.intent_id FROM watchdog_requests w
+ WHERE w.answer = 'continue' AND w.intent_id IS NOT NULL`, s.expID)
+	if err != nil {
+		return nil, err
+	}
+	for hrows.Next() {
+		var id int64
+		if err := hrows.Scan(&id); err != nil {
+			hrows.Close()
+			return nil, err
+		}
+		human[id] = true
+	}
+	hrows.Close()
+	if err := hrows.Err(); err != nil {
+		return nil, err
+	}
+
+	type group struct {
+		health   TargetHealth
+		routes   map[int64]bool
+		lastPro  int64
+		runs     int
+		workerMS int64
+	}
+	groups := map[string]*group{}
+	var totalWorkerMS int64
+	for _, it := range intents {
+		g := groups[it.targetKey]
+		if g == nil {
+			g = &group{health: TargetHealth{TargetKey: it.targetKey}, routes: map[int64]bool{}}
+			groups[it.targetKey] = g
+		}
+		g.workerMS += it.workerMS
+		totalWorkerMS += it.workerMS
+		g.routes[it.routeID] = true
+		if human[it.id] {
+			g.health.HumanInvolved = true
+		}
+		switch it.state {
+		case "done", "blocked", "exhausted", "stopped":
+			g.health.FinishedIntents++
+			g.runs++
+			if productive[it.id] {
+				g.lastPro = it.id
+			}
+		}
+	}
+	out := make([]TargetHealth, 0, len(groups))
+	for _, g := range groups {
+		g.health.Routes = len(g.routes)
+		for _, it := range intents {
+			if it.targetKey != g.health.TargetKey {
+				continue
+			}
+			switch it.state {
+			case "done", "blocked", "exhausted", "stopped":
+				if it.id > g.lastPro {
+					g.health.RunsSinceLastProductive++
+				}
+			}
+		}
+		g.health.WorkerSeconds = g.workerMS / 1000
+		if totalWorkerMS > 0 {
+			g.health.WorkerShare = float64(g.workerMS) / float64(totalWorkerMS)
+		}
+		out = append(out, g.health)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].WorkerSeconds == out[j].WorkerSeconds {
+			return out[i].TargetKey < out[j].TargetKey
+		}
+		return out[i].WorkerSeconds > out[j].WorkerSeconds
+	})
+	return out, nil
 }

@@ -35,8 +35,230 @@ if ($__target === false) {
     __not_found();
 }
 if ($__action === 'ping') {
-    header('Content-Type: text/plain');
-    echo 'ok';
+    header('Content-Type: application/json');
+    header('Cache-Control: no-store');
+    $__streaming = !in_array($__mode, array('oneshot'), true);
+    echo json_encode(array(
+        'ok' => true,
+        'mode' => $__mode,
+        'streaming' => $__streaming,
+        'php' => PHP_VERSION,
+    ));
+    exit;
+}
+if ($__action === 'oneshot') {
+    if ($__target === '') {
+        __not_found();
+    }
+    $__payload = (string) file_get_contents('php://input', false, null, 0, 1048577);
+    if (strlen($__payload) > 1048576) {
+        http_response_code(413);
+        exit;
+    }
+    $__errno = 0;
+    $__error = '';
+    $__upstream = @stream_socket_client('tcp://' . $__target, $__errno, $__error, 10);
+    if ($__upstream === false) {
+        http_response_code(502);
+        exit;
+    }
+    if ($__payload !== '') {
+        @fwrite($__upstream, $__payload);
+    }
+    @stream_socket_shutdown($__upstream, STREAM_SHUT_WR);
+    header('Content-Type: application/octet-stream');
+    header('Cache-Control: no-store');
+    header('Content-Encoding: identity');
+    while (ob_get_level() > 0) {
+        ob_end_flush();
+    }
+    while (!feof($__upstream)) {
+        $__chunk = @fread($__upstream, 65536);
+        if ($__chunk === false || $__chunk === '') {
+            break;
+        }
+        echo $__chunk;
+        @flush();
+    }
+    fclose($__upstream);
+    exit;
+}
+if ($__action === 'half_down' || $__action === 'half_up' || $__action === 'half_close') {
+    $__newline = strpos($__target, "\n");
+    if ($__newline === false) {
+        __not_found();
+    }
+    $__hostport = substr($__target, 0, $__newline);
+    $__conn = substr($__target, $__newline + 1);
+    if ($__hostport === '' || !preg_match('/^[A-Za-z0-9_-]+$/', $__conn)) {
+        __not_found();
+    }
+    $__prefix = sys_get_temp_dir() . '/artex_half_' . substr(hash('sha256', $__token), 0, 16) . '_' . $__conn;
+    $__spool = $__prefix . '.up';
+    $__eof = $__prefix . '.eof';
+
+    if ($__action === 'half_up') {
+        $__payload = (string) file_get_contents('php://input', false, null, 0, 1048577);
+        if (strlen($__payload) > 1048576) {
+            http_response_code(413);
+            exit;
+        }
+        $__fp = @fopen($__spool, 'ab');
+        if ($__fp === false) {
+            http_response_code(500);
+            exit;
+        }
+        @chmod($__spool, 0600);
+        $__accepted = 0;
+        if (flock($__fp, LOCK_EX)) {
+            $__stat = fstat($__fp);
+            $__size = isset($__stat['size']) ? (int) $__stat['size'] : 0;
+            if ($__size + strlen($__payload) > 4194304) {
+                flock($__fp, LOCK_UN);
+                fclose($__fp);
+                http_response_code(429);
+                header('Content-Type: application/json');
+                echo json_encode(array('accepted' => 0, 'error' => 'spool_limit'));
+                exit;
+            }
+            $__offsetWrite = 0;
+            $__length = strlen($__payload);
+            while ($__offsetWrite < $__length) {
+                $__written = fwrite($__fp, substr($__payload, $__offsetWrite));
+                if ($__written === false || $__written === 0) {
+                    break;
+                }
+                $__offsetWrite += $__written;
+            }
+            $__accepted = $__offsetWrite;
+            fflush($__fp);
+            flock($__fp, LOCK_UN);
+        }
+        fclose($__fp);
+        header('Content-Type: application/json');
+        header('Cache-Control: no-store');
+        echo json_encode(array('accepted' => $__accepted));
+        exit;
+    }
+
+    if ($__action === 'half_close') {
+        $__fp = @fopen($__eof, 'wb');
+        if ($__fp === false) {
+            http_response_code(500);
+            exit;
+        }
+        @chmod($__eof, 0600);
+        fclose($__fp);
+        header('Content-Type: application/json');
+        header('Cache-Control: no-store');
+        echo json_encode(array('closed' => true));
+        exit;
+    }
+
+    @set_time_limit(0);
+    @ignore_user_abort(true);
+    $__errno = 0;
+    $__error = '';
+    $__upstream = @stream_socket_client('tcp://' . $__hostport, $__errno, $__error, 10);
+    if ($__upstream === false) {
+        http_response_code(502);
+        exit;
+    }
+    @stream_set_blocking($__upstream, false);
+    header('Content-Type: application/octet-stream');
+    header('Cache-Control: no-store');
+    header('Content-Encoding: identity');
+    header('X-Accel-Buffering: no');
+    while (ob_get_level() > 0) {
+        ob_end_flush();
+    }
+    @ob_flush();
+    @flush();
+    $__offset = 0;
+    $__eofSent = false;
+    $__last = time();
+    while (true) {
+        if (file_exists($__spool)) {
+            $__fp = @fopen($__spool, 'c+b');
+            if ($__fp !== false) {
+                if (flock($__fp, LOCK_EX)) {
+                    $__drained = true;
+                    if (fseek($__fp, $__offset) === 0) {
+                        while (!feof($__fp)) {
+                            $__chunk = fread($__fp, 65536);
+                            if ($__chunk === false) {
+                                $__drained = false;
+                                break;
+                            }
+                            if ($__chunk === '') {
+                                if (!feof($__fp)) {
+                                    $__drained = false;
+                                }
+                                break;
+                            }
+                            $__length = strlen($__chunk);
+                            $__written = 0;
+                            while ($__written < $__length) {
+                                $__n = @fwrite($__upstream, substr($__chunk, $__written));
+                                if ($__n === false || $__n === 0) {
+                                    break;
+                                }
+                                $__written += $__n;
+                                $__offset += $__n;
+                                $__last = microtime(true);
+                            }
+                            if ($__written < $__length) {
+                                $__drained = false;
+                                break;
+                            }
+                        }
+                    } else {
+                        $__drained = false;
+                    }
+                    if ($__drained && feof($__fp) && @ftruncate($__fp, 0)) {
+                        $__offset = 0;
+                    }
+                    flock($__fp, LOCK_UN);
+                }
+                fclose($__fp);
+            }
+        }
+        if (!$__eofSent && file_exists($__eof)) {
+            @stream_socket_shutdown($__upstream, STREAM_SHUT_WR);
+            $__eofSent = true;
+        }
+        $__read = array($__upstream);
+        $__write = null;
+        $__except = null;
+        $__ready = @stream_select($__read, $__write, $__except, 0, 200000);
+        if ($__ready === false) {
+            break;
+        }
+        if ($__ready > 0 && in_array($__upstream, $__read, true)) {
+            $__chunk = @fread($__upstream, 65536);
+            if ($__chunk === false) {
+                break;
+            }
+            if ($__chunk === '') {
+                if (feof($__upstream)) {
+                    break;
+                }
+            } else {
+                echo $__chunk;
+                @flush();
+                $__last = microtime(true);
+            }
+        }
+        if (connection_aborted()) {
+            break;
+        }
+        if (microtime(true) - $__last > 300) {
+            break;
+        }
+    }
+    @fclose($__upstream);
+    @unlink($__spool);
+    @unlink($__eof);
     exit;
 }
 if ($__action === 'probe') {
@@ -109,6 +331,8 @@ if ($__upstream === false) {
 }
 header('Content-Type: application/octet-stream');
 header('Cache-Control: no-store');
+header('Content-Encoding: identity');
+header('X-Accel-Buffering: no');
 while (ob_get_level() > 0) {
     ob_end_flush();
 }
@@ -154,7 +378,7 @@ while ($__openIn || $__openOut) {
             @flush();
         }
     }
-    if (microtime(true) - $__last > 300 && $__mode !== 'classic') {
+    if (microtime(true) - $__last > 300) {
         break;
     }
 }

@@ -300,6 +300,21 @@ func egressRequestForRule(req *http.Request) *http.Request {
 	return &out
 }
 
+// egressDestinationHost returns the destination named by the request URL. The
+// Host header describes request semantics and only stands in when the URL truly
+// carries no destination.
+func egressDestinationHost(req *http.Request) string {
+	if req == nil {
+		return ""
+	}
+	if req.URL != nil {
+		if host := req.URL.Hostname(); host != "" {
+			return host
+		}
+	}
+	return hostOnly(req.Host)
+}
+
 // egressDecision evaluates the gate for a raw inbound request without writing a
 // response or counting a block. configured=false means no gate is installed.
 func (t *Traffic) egressDecision(req *http.Request) (allowed bool, reason string, configured bool) {
@@ -309,7 +324,7 @@ func (t *Traffic) egressDecision(req *http.Request) (allowed bool, reason string
 	}
 	req = egressRequestForRule(req)
 	tag := t.tagForRequest(req)
-	allowed, reason = (*g)(tag.TaskID, hostOnly(req.Host), req)
+	allowed, reason = (*g)(tag.TaskID, egressDestinationHost(req), req)
 	return allowed, reason, true
 }
 
@@ -324,8 +339,8 @@ func (t *Traffic) gateEgress(f *mproxy.Flow) bool {
 	tag := t.tagFor(f)
 	req := egressRequestForRule(gateRequest(f))
 	host := f.Request.URL.Hostname()
-	if host == "" && req != nil && req.URL != nil {
-		host = req.URL.Hostname()
+	if host == "" {
+		host = egressDestinationHost(req)
 	}
 	allowed, reason := (*g)(tag.TaskID, host, req)
 	if allowed {

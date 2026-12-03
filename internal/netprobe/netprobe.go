@@ -85,6 +85,7 @@ type Result struct {
 	Target      string   `json:"target"`
 	Port        int      `json:"port"`
 	Open        bool     `json:"open"`
+	Denied      bool     `json:"denied,omitempty"`
 	ConnectMS   int64    `json:"connect_ms,omitempty"`
 	Banner      string   `json:"banner,omitempty"`
 	TLSSubject  string   `json:"tls_subject,omitempty"`
@@ -111,8 +112,10 @@ func Probe(ctx context.Context, req Request) ([]Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	if privateScope && len(ports) > MaxPrivatePorts {
-		return nil, fmt.Errorf("私网自动发现最多探测 %d 个端口，实际 %d", MaxPrivatePorts, len(ports))
+	// The 64-port ceiling exists for subnet discovery across many hosts. A single
+	// host can still be swept within the normal per-target limit.
+	if privateScope && len(hosts) > 1 && len(ports) > MaxPrivatePorts {
+		return nil, fmt.Errorf("私网多主机发现最多探测 %d 个端口，实际 %d", MaxPrivatePorts, len(ports))
 	}
 	if len(ports) == 0 {
 		return nil, errors.New("探测端口列表为空")
@@ -164,9 +167,14 @@ func Probe(ctx context.Context, req Request) ([]Result, error) {
 		bannerSize: bannerBytes,
 	}
 
-	if batch, ok := req.Driver.(BatchProber); ok && len(ports) > 1 && !req.HTTPProbe && !req.TLS {
+	if batch, ok := req.Driver.(BatchProber); ok && len(ports) > 1 {
 		if results, ok := p.probeBatch(ctx, hosts, ports, batch); ok {
-			return results, nil
+			if !req.HTTPProbe && !req.TLS {
+				return results, nil
+			}
+			// Two-phase: the batch already found the open ports; only those get a
+			// second dial for HTTP/TLS fingerprints, never the closed ones.
+			return p.fingerprintOpen(ctx, results), nil
 		}
 	}
 
@@ -214,6 +222,22 @@ type prober struct {
 	dials      atomic.Int64
 }
 
+// fingerprintOpen re-dials only the ports the batch reported open so HTTP/TLS
+// fingerprinting never pays for closed ports.
+func (p *prober) fingerprintOpen(ctx context.Context, results []Result) []Result {
+	out := make([]Result, len(results))
+	for i, r := range results {
+		if !r.Open || ctx.Err() != nil {
+			out[i] = r
+			continue
+		}
+		probed := p.probeOne(ctx, r.Target, r.Port)
+		probed.Open = true // the batch proved reachability; keep it even if the second dial raced
+		out[i] = probed
+	}
+	return out
+}
+
 func (p *prober) probeBatch(ctx context.Context, hosts []string, ports []int, batch BatchProber) ([]Result, bool) {
 	results := make([]Result, 0, len(hosts)*len(ports))
 	for _, host := range hosts {
@@ -251,6 +275,7 @@ func (p *prober) probeBatch(ctx context.Context, hosts []string, ports []int, ba
 				result.Open = true
 			}
 			if reason, ok := denied[port]; ok {
+				result.Denied = true
 				result.Error = reason
 			}
 			results = append(results, result)
@@ -261,6 +286,11 @@ func (p *prober) probeBatch(ctx context.Context, hosts []string, ports []int, ba
 
 func (p *prober) probeOne(ctx context.Context, host string, port int) Result {
 	result := Result{Target: host, Port: port}
+	if err := p.checkGuard(host, port); err != nil {
+		result.Denied = true
+		result.Error = err.Error()
+		return result
+	}
 	dialCtx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
 	start := time.Now()
@@ -572,6 +602,11 @@ func incrementIP(ip net.IP) {
 			return
 		}
 	}
+}
+
+// ParsePorts 暴露端口表达式解析，供需要在调用 Probe 前分片的大范围单主机探测使用。
+func ParsePorts(spec string) ([]int, error) {
+	return parsePorts(spec)
 }
 
 func parsePorts(spec string) ([]int, error) {

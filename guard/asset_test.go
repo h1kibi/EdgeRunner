@@ -349,6 +349,94 @@ func TestAssetGateMatchesIPv6Literals(t *testing.T) {
 	}
 }
 
+// Array indices, Python slices and language scopes are not IPv6 targets. Reading
+// them as addresses blocked ordinary code before any rule could decide.
+func TestBracketedSyntaxIsNotATarget(t *testing.T) {
+	g := New()
+	// A hook makes the gate evaluate targets; host protection then runs for any
+	// extracted IP even though no rule matches.
+	g.SetAssetIntercept(func() (block, allow []db.AssetInterceptRule, err error) { return nil, nil, nil })
+	for _, input := range []string{
+		`{"command":"python3 -c 'print(arr[0], arr[1], arr[0x7f], arr[1:2], arr[::])'"}`,
+		`{"command":"echo foo :: bar && php -r 'echo Foo::bar();'"}`,
+		`{"command":"awk '{print a[1]}' && echo a::b"}`,
+	} {
+		if blockedBy(g, input) {
+			t.Errorf("syntax token was treated as a target: %s", input)
+		}
+	}
+	for _, input := range []string{
+		`{"command":"curl http://[::1]/"}`,
+		`{"command":"curl http://[::]:8787/"}`,
+	} {
+		if !blockedBy(g, input) {
+			t.Fatalf("loopback or unspecified IPv6 was allowed: %s", input)
+		}
+	}
+}
+
+// http_request is a structured call: only its URL names a destination, so header
+// and query text must not be judged as targets while a real loopback or metadata
+// URL is still refused.
+func TestHTTPRequestGatesOnlyItsURL(t *testing.T) {
+	g := New()
+	g.SetAssetIntercept(func() (block, allow []db.AssetInterceptRule, err error) { return nil, nil, nil })
+	allowed := `{"url":"https://api.example.com/v1/items","headers":{"X-Forwarded-For":"127.0.0.1"},"query":{"next":"http://127.0.0.1/"}}`
+	blocked, _, _ := g.Hooks().PreToolUse(context.Background(), "http_request", json.RawMessage(allowed))
+	if blocked {
+		t.Fatal("header or query text was treated as a destination")
+	}
+	for _, input := range []string{
+		`{"url":"http://127.0.0.1:8080/"}`,
+		`{"url":"http://169.254.169.254/latest/meta-data/"}`,
+	} {
+		blocked, _, _ := g.Hooks().PreToolUse(context.Background(), "http_request", json.RawMessage(input))
+		if !blocked {
+			t.Fatalf("http_request destination was allowed: %s", input)
+		}
+	}
+}
+
+// A live pivot's loopback port is a platform-created endpoint for this task, so it
+// is reachable even under an allow list; block rules, control ports and every other
+// loopback port keep their normal treatment.
+func TestActivePivotPortExemption(t *testing.T) {
+	allowAPI := func() (block, allow []db.AssetInterceptRule, err error) {
+		return nil, []db.AssetInterceptRule{{Kind: "fuzzy_domain", Pattern: "api.example.com", Enabled: true, Action: "allow"}}, nil
+	}
+	const proxied = `{"command":"curl --proxy socks5://artex:tok@127.0.0.1:18080 https://api.example.com/v1"}`
+
+	g := New()
+	g.SetAssetIntercept(allowAPI)
+	g.SetAllowedLoopbackPorts(func() map[int]struct{} { return map[int]struct{}{18080: {}} })
+	if blockedBy(g, proxied) {
+		t.Fatal("live pivot port was refused under an allow list")
+	}
+
+	g = New()
+	g.SetAssetIntercept(allowAPI)
+	g.SetAllowedLoopbackPorts(func() map[int]struct{} { return map[int]struct{}{18081: {}} })
+	if !blockedBy(g, proxied) {
+		t.Fatal("unregistered loopback port was allowed")
+	}
+
+	g = New()
+	g.SetAssetIntercept(allowAPI)
+	g.SetAllowedLoopbackPorts(func() map[int]struct{} { return map[int]struct{}{8787: {}} })
+	if !blockedBy(g, `{"command":"curl http://127.0.0.1:8787/api/tasks"}`) {
+		t.Fatal("control port was exempted")
+	}
+
+	g = New()
+	g.SetAssetIntercept(func() (block, allow []db.AssetInterceptRule, err error) {
+		return []db.AssetInterceptRule{{Kind: "exact_ip", Pattern: "127.0.0.1", Enabled: true}}, nil, nil
+	})
+	g.SetAllowedLoopbackPorts(func() map[int]struct{} { return map[int]struct{}{18080: {}} })
+	if !blockedBy(g, proxied) {
+		t.Fatal("block rule was bypassed by the pivot exemption")
+	}
+}
+
 // Deferred MCP / custom tools dispatched through ExecuteExtraTool must reach the
 // DB rules AND the LLM judge. The enabled-tools list only names eight built-ins, so
 // gating on the INNER name silently dropped every deferred tool — the wrapper was
@@ -454,5 +542,22 @@ func TestAssetGateAllowsLocalWriteBackOnRuleReadError(t *testing.T) {
 	// An unknown tool name defaults to the gated side.
 	if blocked, _, _ := g.Hooks().PreToolUse(context.Background(), "some_mcp_fetcher", json.RawMessage(`{"url":"https://x.example/"}`)); !blocked {
 		t.Fatal("unknown tool treated as local")
+	}
+}
+
+func TestCanReachTargetLocalWriteBackTools(t *testing.T) {
+	local := []string{
+		"foothold_report", "pivot_list", "pivot_close", "pivot_env",
+		"credential_list", "credential_add", "read_output", "net_context",
+	}
+	for _, tool := range local {
+		if canReachTarget(tool, json.RawMessage(`{}`)) {
+			t.Fatalf("%s treated as outbound", tool)
+		}
+	}
+	for _, tool := range []string{"Bash", "http_request"} {
+		if !canReachTarget(tool, json.RawMessage(`{}`)) {
+			t.Fatalf("%s treated as local write-back", tool)
+		}
 	}
 }

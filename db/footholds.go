@@ -10,9 +10,8 @@ import (
 	"time"
 )
 
-// InternalNIC is one network interface or probed subnet reachable from a
-// foothold. Source is "direct" for a real interface and "probed" for a subnet
-// confirmed by a live response.
+// InternalNIC records interface configuration (direct) or a verified host
+// observation (probed). A configured prefix does not prove reachability.
 type InternalNIC struct {
 	Iface  string `json:"iface"`
 	CIDR   string `json:"cidr"`
@@ -28,6 +27,8 @@ type TaskFoothold struct {
 	Kind         string        `json:"kind"`
 	Privilege    string        `json:"privilege"`
 	InternalNICs []InternalNIC `json:"internal_nics"`
+	SelfIPs      []string      `json:"self_ips"`
+	GatewayIPs   []string      `json:"gateway_ips"`
 	PivotName    string        `json:"pivot_name"`
 	State        string        `json:"state"`
 	HealthNote   string        `json:"health_note"`
@@ -37,23 +38,84 @@ type TaskFoothold struct {
 }
 
 const taskFootholdCols = `id, task_id, asset_id, kind, privilege, internal_nics,
- pivot_name, state, health_note, source_fact_id, created_at, updated_at`
+ self_ips, gateway_ips, pivot_name, state, health_note, source_fact_id, created_at, updated_at`
+
+func normalizeIPList(ips []string) ([]string, error) {
+	out := make([]string, 0, len(ips))
+	seen := make(map[string]struct{}, len(ips))
+	for _, raw := range ips {
+		ip := net.ParseIP(strings.TrimSpace(raw))
+		if ip == nil {
+			return nil, fmt.Errorf("invalid ip %q", raw)
+		}
+		canonical := ip.String()
+		if _, ok := seen[canonical]; ok {
+			continue
+		}
+		seen[canonical] = struct{}{}
+		out = append(out, canonical)
+	}
+	return out, nil
+}
+
+func mergeIPLists(existing, incoming []string) []string {
+	out := make([]string, 0, len(existing)+len(incoming))
+	seen := make(map[string]struct{}, len(existing)+len(incoming))
+	add := func(raw string) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return
+		}
+		if ip := net.ParseIP(raw); ip != nil {
+			raw = ip.String()
+		}
+		if _, ok := seen[raw]; ok {
+			return
+		}
+		seen[raw] = struct{}{}
+		out = append(out, raw)
+	}
+	for _, raw := range existing {
+		add(raw)
+	}
+	for _, raw := range incoming {
+		add(raw)
+	}
+	return out
+}
+
+func decodeIPList(raw []byte) ([]string, error) {
+	out := []string{}
+	if len(raw) == 0 {
+		return out, nil
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	if out == nil {
+		out = []string{}
+	}
+	return out, nil
+}
 
 func normalizeInternalNIC(nic InternalNIC) (InternalNIC, error) {
 	nic.Iface = strings.TrimSpace(nic.Iface)
 	nic.IP = strings.TrimSpace(nic.IP)
 	nic.Source = strings.ToLower(strings.TrimSpace(nic.Source))
-	if nic.Source != "direct" && nic.Source != "probed" {
-		return InternalNIC{}, fmt.Errorf("internal nic source %q must be direct or probed", nic.Source)
+	if nic.Source != "direct" && nic.Source != "probed" && nic.Source != "interface" {
+		return InternalNIC{}, fmt.Errorf("internal nic source %q must be direct, interface or probed", nic.Source)
 	}
 	cidr := strings.TrimSpace(nic.CIDR)
 	_, network, err := net.ParseCIDR(cidr)
 	if err != nil {
 		return InternalNIC{}, fmt.Errorf("internal nic cidr %q: %w", cidr, err)
 	}
-	ones, _ := network.Mask.Size()
+	ones, bits := network.Mask.Size()
 	if ones == 0 {
 		return InternalNIC{}, fmt.Errorf("internal nic cidr %q is a default route", cidr)
+	}
+	if nic.Source == "probed" && ones != bits {
+		return InternalNIC{}, errors.New("probed CIDR must identify a single address")
 	}
 	if nic.IP != "" && net.ParseIP(nic.IP) == nil {
 		return InternalNIC{}, fmt.Errorf("internal nic ip %q is invalid", nic.IP)
@@ -96,16 +158,23 @@ func normalizeInternalNICs(in []InternalNIC) ([]InternalNIC, error) {
 
 func scanTaskFoothold(sc interface{ Scan(...any) error }) (TaskFoothold, error) {
 	var f TaskFoothold
-	var nics []byte
+	var nics, selfIPs, gatewayIPs []byte
 	var fact sql.NullInt64
 	if err := sc.Scan(&f.ID, &f.TaskID, &f.AssetID, &f.Kind, &f.Privilege, &nics,
-		&f.PivotName, &f.State, &f.HealthNote, &fact, &f.CreatedAt, &f.UpdatedAt); err != nil {
+		&selfIPs, &gatewayIPs, &f.PivotName, &f.State, &f.HealthNote, &fact, &f.CreatedAt, &f.UpdatedAt); err != nil {
 		return TaskFoothold{}, err
 	}
 	if len(nics) > 0 {
 		if err := json.Unmarshal(nics, &f.InternalNICs); err != nil {
 			return TaskFoothold{}, fmt.Errorf("decode foothold %d internal nics: %w", f.ID, err)
 		}
+	}
+	var err error
+	if f.SelfIPs, err = decodeIPList(selfIPs); err != nil {
+		return TaskFoothold{}, fmt.Errorf("decode foothold %d self ips: %w", f.ID, err)
+	}
+	if f.GatewayIPs, err = decodeIPList(gatewayIPs); err != nil {
+		return TaskFoothold{}, fmt.Errorf("decode foothold %d gateway ips: %w", f.ID, err)
 	}
 	if fact.Valid {
 		f.SourceFactID = &fact.Int64
@@ -130,6 +199,22 @@ func (d *DB) UpsertTaskFoothold(in TaskFoothold) (TaskFoothold, error) {
 	if err != nil {
 		return TaskFoothold{}, err
 	}
+	selfIPs, err := normalizeIPList(in.SelfIPs)
+	if err != nil {
+		return TaskFoothold{}, fmt.Errorf("foothold self ips: %w", err)
+	}
+	gatewayIPs, err := normalizeIPList(in.GatewayIPs)
+	if err != nil {
+		return TaskFoothold{}, fmt.Errorf("foothold gateway ips: %w", err)
+	}
+	selfEncoded, err := json.Marshal(selfIPs)
+	if err != nil {
+		return TaskFoothold{}, err
+	}
+	gatewayEncoded, err := json.Marshal(gatewayIPs)
+	if err != nil {
+		return TaskFoothold{}, err
+	}
 	tx, err := d.Begin()
 	if err != nil {
 		return TaskFoothold{}, err
@@ -137,17 +222,19 @@ func (d *DB) UpsertTaskFoothold(in TaskFoothold) (TaskFoothold, error) {
 	defer tx.Rollback() //nolint:errcheck
 
 	var id int64
-	var stored []byte
-	err = tx.QueryRow(`SELECT id, internal_nics FROM task_footholds
+	var stored, storedSelf, storedGateway []byte
+	err = tx.QueryRow(`SELECT id, internal_nics, self_ips, gateway_ips FROM task_footholds
 WHERE task_id=$1 AND asset_id=$2 AND kind=$3 AND pivot_name=$4 FOR UPDATE`,
-		in.TaskID, in.AssetID, in.Kind, in.PivotName).Scan(&id, &stored)
+		in.TaskID, in.AssetID, in.Kind, in.PivotName).Scan(&id, &stored, &storedSelf, &storedGateway)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		out, err := scanTaskFoothold(tx.QueryRow(`INSERT INTO task_footholds(
- task_id, asset_id, kind, privilege, internal_nics, pivot_name, state, health_note, source_fact_id)
-VALUES($1,$2,$3,COALESCE(NULLIF($4,''),'user'),$5,$6,COALESCE(NULLIF($7,''),'active'),$8,$9)
+ task_id, asset_id, kind, privilege, internal_nics, self_ips, gateway_ips,
+ pivot_name, state, health_note, source_fact_id)
+VALUES($1,$2,$3,COALESCE(NULLIF($4,''),'user'),$5,$6,$7,$8,COALESCE(NULLIF($9,''),'active'),$10,$11)
 RETURNING `+taskFootholdCols,
-			in.TaskID, in.AssetID, in.Kind, in.Privilege, string(encoded), in.PivotName,
+			in.TaskID, in.AssetID, in.Kind, in.Privilege, string(encoded),
+			string(selfEncoded), string(gatewayEncoded), in.PivotName,
 			in.State, in.HealthNote, in.SourceFactID))
 		if err != nil {
 			return TaskFoothold{}, err
@@ -170,11 +257,27 @@ RETURNING `+taskFootholdCols,
 	if err != nil {
 		return TaskFoothold{}, err
 	}
+	existingSelf, err := decodeIPList(storedSelf)
+	if err != nil {
+		return TaskFoothold{}, fmt.Errorf("decode foothold %d self ips: %w", id, err)
+	}
+	existingGateway, err := decodeIPList(storedGateway)
+	if err != nil {
+		return TaskFoothold{}, fmt.Errorf("decode foothold %d gateway ips: %w", id, err)
+	}
+	mergedSelf, err := json.Marshal(mergeIPLists(existingSelf, selfIPs))
+	if err != nil {
+		return TaskFoothold{}, err
+	}
+	mergedGateway, err := json.Marshal(mergeIPLists(existingGateway, gatewayIPs))
+	if err != nil {
+		return TaskFoothold{}, err
+	}
 	out, err := scanTaskFoothold(tx.QueryRow(`UPDATE task_footholds SET
- internal_nics=$2, privilege=COALESCE(NULLIF($3,''),privilege),
- source_fact_id=COALESCE($4,source_fact_id), updated_at=now()
+ internal_nics=$2, self_ips=$3, gateway_ips=$4, privilege=COALESCE(NULLIF($5,''),privilege),
+ source_fact_id=COALESCE($6,source_fact_id), updated_at=now()
 WHERE id=$1 RETURNING `+taskFootholdCols,
-		id, string(merged), in.Privilege, in.SourceFactID))
+		id, string(merged), string(mergedSelf), string(mergedGateway), in.Privilege, in.SourceFactID))
 	if err != nil {
 		return TaskFoothold{}, err
 	}
@@ -205,7 +308,7 @@ func (d *DB) ListTaskFootholds(taskID int64) ([]TaskFoothold, error) {
 	return out, rows.Err()
 }
 
-// ListActiveFootholdCIDRs returns the verified subnets of active footholds.
+// ListActiveFootholdCIDRs returns verified host observations for active footholds.
 // An empty pivotName includes every active foothold of the task.
 func (d *DB) ListActiveFootholdCIDRs(taskID int64, pivotName string) ([]*net.IPNet, error) {
 	if taskID <= 0 {
@@ -235,11 +338,16 @@ func (d *DB) ListActiveFootholdCIDRs(taskID int64, pivotName string) ([]*net.IPN
 			}
 		}
 		for _, nic := range nics {
+			if nic.Source != "probed" {
+				continue
+			}
 			_, network, err := net.ParseCIDR(nic.CIDR)
 			if err != nil {
 				return nil, fmt.Errorf("foothold cidr %q: %w", nic.CIDR, err)
 			}
-			out = append(out, network)
+			if ones, bits := network.Mask.Size(); ones == bits {
+				out = append(out, network)
+			}
 		}
 	}
 	return out, rows.Err()
@@ -267,8 +375,8 @@ WHERE task_id=$1 AND pivot_name=$2`, taskID, pivotName, state, healthNote)
 	return nil
 }
 
-// AppendFootholdProbedCIDR adds one probed subnet to every foothold sharing the
-// pivot name. Re-appending the same CIDR leaves the stored list unchanged.
+// AppendFootholdProbedCIDR records a single observed address for the given
+// pivot. Re-appending the same host prefix leaves the list unchanged.
 func (d *DB) AppendFootholdProbedCIDR(taskID int64, pivotName, cidrStr string) error {
 	nic, err := normalizeInternalNIC(InternalNIC{CIDR: cidrStr, Source: "probed"})
 	if err != nil {

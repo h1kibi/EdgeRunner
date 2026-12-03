@@ -202,7 +202,7 @@ func (w *watchdogService) runJob(ctx context.Context, job *db.WatchdogJob, cfg w
 
 	if report.Classification == agent.WatchdogAskUser && w.s.watchdog != nil && w.s.watchdog.fast != nil {
 		// Slow Path 在周期中途要求用户判断：立即出卡，截止时间仍是当前周期边界。
-		w.s.watchdog.fast.createAsk(ctx, t, *current, cfg, false)
+		w.s.watchdog.fast.createAsk(ctx, t, *current, cfg, false, "")
 	}
 	if report.Classification == agent.WatchdogTerminate {
 		// 慢速判断明确要求终止时立即执行，不等到 20 分钟边界；ask_user/continue

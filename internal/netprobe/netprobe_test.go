@@ -12,8 +12,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/internal/egress"
 )
+
+var testLoopbackRules = []db.AssetInterceptRule{{Action: "allow", Enabled: true, Kind: "exact_ip", Pattern: "127.0.0.1"}}
 
 type testDriver struct {
 	max    int
@@ -112,13 +115,14 @@ func TestProbeTLSHTTPAndFavicon(t *testing.T) {
 
 	driver := &testDriver{max: 8}
 	results, err := Probe(context.Background(), Request{
-		Targets:   []string{target},
-		Ports:     portText,
-		TLS:       true,
-		HTTPProbe: true,
-		Timeout:   3 * time.Second,
-		Driver:    driver,
-		Guard:     egress.NewGuard(),
+		Targets:    []string{target},
+		Ports:      portText,
+		TLS:        true,
+		HTTPProbe:  true,
+		Timeout:    3 * time.Second,
+		Driver:     driver,
+		Guard:      egress.NewGuard(),
+		AllowRules: testLoopbackRules,
 	})
 	if err != nil {
 		t.Fatalf("probe: %v", err)
@@ -178,11 +182,12 @@ func TestProbeBanner(t *testing.T) {
 	}()
 	_, portText, _ := net.SplitHostPort(listener.Addr().String())
 	results, err := Probe(context.Background(), Request{
-		Targets: []string{"127.0.0.1"},
-		Ports:   portText,
-		Timeout: 2 * time.Second,
-		Driver:  &testDriver{max: 4},
-		Guard:   egress.NewGuard(),
+		Targets:    []string{"127.0.0.1"},
+		Ports:      portText,
+		Timeout:    2 * time.Second,
+		Driver:     &testDriver{max: 4},
+		Guard:      egress.NewGuard(),
+		AllowRules: testLoopbackRules,
 	})
 	if err != nil {
 		t.Fatalf("probe: %v", err)
@@ -201,6 +206,7 @@ func TestProbeConcurrencyClamp(t *testing.T) {
 		Timeout:     500 * time.Millisecond,
 		Driver:      driver,
 		Guard:       egress.NewGuard(),
+		AllowRules:  testLoopbackRules,
 	})
 	if err != nil {
 		t.Fatalf("probe: %v", err)
@@ -219,14 +225,29 @@ func TestProbeConcurrencyClamp(t *testing.T) {
 func TestProbeLimits(t *testing.T) {
 	driver := &testDriver{max: 8}
 	guard := egress.NewGuard()
-	_, err := Probe(context.Background(), Request{
+	// A single private host may use the normal per-target port limit.
+	results65, err := Probe(context.Background(), Request{
 		Targets: []string{"127.0.0.1"},
 		Ports:   "1-65",
 		Driver:  driver,
 		Guard:   guard,
 	})
+	if err != nil {
+		t.Fatalf("single-host private probe hit the multi-host cap: %v", err)
+	}
+	if len(results65) != 65 {
+		t.Fatalf("single-host results = %d want 65", len(results65))
+	}
+
+	// Multiple private hosts still obey the bounded discovery ceiling.
+	_, err = Probe(context.Background(), Request{
+		Targets: []string{"10.0.0.1", "10.0.0.2"},
+		Ports:   "1-65",
+		Driver:  driver,
+		Guard:   guard,
+	})
 	if err == nil || !strings.Contains(err.Error(), "64") {
-		t.Fatalf("private port cap error = %v", err)
+		t.Fatalf("multi-host private port cap error = %v", err)
 	}
 
 	var hosts []string
@@ -253,5 +274,126 @@ func TestProbeLimits(t *testing.T) {
 	}
 	if len(results) == 0 || !strings.Contains(results[0].Error, "出站检查拒绝") {
 		t.Fatalf("direct loopback should be denied: %+v", results)
+	}
+}
+
+type batchRecordingDriver struct {
+	open       map[int]bool
+	batchCalls int
+	dials      map[string]int
+}
+
+func (d *batchRecordingDriver) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	if d.dials == nil {
+		d.dials = map[string]int{}
+	}
+	d.dials[addr]++
+	var dialer net.Dialer
+	return dialer.DialContext(ctx, network, addr)
+}
+
+func (d *batchRecordingDriver) MaxConcurrency() int { return 8 }
+
+func (d *batchRecordingDriver) ProbeBatch(_ context.Context, _ string, ports []int) ([]int, error) {
+	d.batchCalls++
+	var out []int
+	for _, port := range ports {
+		if d.open[port] {
+			out = append(out, port)
+		}
+	}
+	return out, nil
+}
+
+func TestProbeTwoPhaseFingerprintsOnlyOpenPorts(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Server", "phase-two")
+		_, _ = w.Write([]byte("<html><head><title>Phase Two</title></head></html>"))
+	}))
+	defer server.Close()
+	_, portText, _ := net.SplitHostPort(strings.TrimPrefix(server.URL, "http://"))
+	openPort, _ := strconv.Atoi(portText)
+
+	probe, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, closedPortText, _ := net.SplitHostPort(probe.Addr().String())
+	closedPort, _ := strconv.Atoi(closedPortText)
+	_ = probe.Close()
+
+	driver := &batchRecordingDriver{open: map[int]bool{openPort: true}}
+	results, err := Probe(context.Background(), Request{
+		Targets:    []string{"127.0.0.1"},
+		Ports:      fmt.Sprintf("%d,%d", openPort, closedPort),
+		HTTPProbe:  true,
+		Timeout:    2 * time.Second,
+		Driver:     driver,
+		Guard:      egress.NewGuard(),
+		AllowRules: testLoopbackRules,
+	})
+	if err != nil {
+		t.Fatalf("probe: %v", err)
+	}
+	if driver.batchCalls != 1 {
+		t.Fatalf("batch calls = %d", driver.batchCalls)
+	}
+	closedAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(closedPort))
+	if driver.dials[closedAddr] != 0 {
+		t.Fatalf("closed port was dialed during fingerprint phase: %v", driver.dials)
+	}
+	if driver.dials[net.JoinHostPort("127.0.0.1", strconv.Itoa(openPort))] < 1 {
+		t.Fatalf("open port was not fingerprinted: %v", driver.dials)
+	}
+	for _, r := range results {
+		if r.Port == closedPort && r.Open {
+			t.Fatalf("closed port reported open: %+v", r)
+		}
+		if r.Port == openPort {
+			if !r.Open || r.HTTPTitle != "Phase Two" || r.Server != "phase-two" {
+				t.Fatalf("open port fingerprint = %+v", r)
+			}
+		}
+	}
+}
+
+func TestProbeMarksPolicyDeniedPorts(t *testing.T) {
+	guard := egress.NewGuard()
+	driver := &batchRecordingDriver{open: map[int]bool{}}
+	batch, err := Probe(context.Background(), Request{
+		Targets: []string{"10.0.0.5"},
+		Ports:   "80,443",
+		Driver:  driver,
+		Guard:   guard,
+	})
+	if err != nil {
+		t.Fatalf("probe: %v", err)
+	}
+	if len(batch) != 2 {
+		t.Fatalf("results = %d, want 2", len(batch))
+	}
+	for _, r := range batch {
+		if !r.Denied || r.Open || !strings.Contains(r.Error, "出站检查拒绝") {
+			t.Fatalf("denied result not marked: %+v", r)
+		}
+	}
+	if driver.batchCalls != 0 {
+		t.Fatalf("batch probe ran despite every port being denied: %d calls", driver.batchCalls)
+	}
+
+	single, err := Probe(context.Background(), Request{
+		Targets: []string{"10.0.0.5"},
+		Ports:   "8080",
+		Driver:  driver,
+		Guard:   guard,
+	})
+	if err != nil {
+		t.Fatalf("single probe: %v", err)
+	}
+	if len(single) != 1 || !single[0].Denied || single[0].Open {
+		t.Fatalf("single denied result not marked: %+v", single)
+	}
+	if len(driver.dials) != 0 {
+		t.Fatalf("denied port reached the driver: %v", driver.dials)
 	}
 }

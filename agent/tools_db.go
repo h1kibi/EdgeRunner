@@ -114,6 +114,7 @@ func (t *ToolSet) dbInspect() actool.CoreTool {
 			}
 			pivotName := strings.TrimSpace(a.Pivot)
 			if err := t.checkEgress(ctx, pivotName, host, port, kind+"://"+host+":"+strconv.Itoa(port), true); err != nil {
+				t.recordCredentialOutcome(a.CredentialID, host, port, kind, db.AttemptNetErr, err.Error())
 				return actool.Errorf("db_inspect 被出站检查拒绝：" + err.Error()), nil
 			}
 			ref := dbInspectRef(kind, host, port, a.Database)
@@ -142,16 +143,29 @@ func (t *ToolSet) dbInspect() actool.CoreTool {
 			case "redis":
 				out, runErr = t.dbInspectRedis(runCtx, dial, host, port, a.Database, a.Username, password, mode, a.Query, limit, ref)
 			}
-			if a.CredentialID > 0 && t.creds != nil {
-				if runErr != nil && looksLikeAuthFailure(runErr) {
-					_ = t.creds.RecordResult(t.taskID, a.CredentialID, "auth_failed", time.Now())
-				} else if runErr == nil {
-					_ = t.creds.RecordResult(t.taskID, a.CredentialID, "ok", time.Now())
+			if a.CredentialID > 0 {
+				status := db.AttemptOK
+				detail := ""
+				if runErr != nil {
+					status = db.AttemptNetErr
+					detail = classifyDBError(runErr)
+					if looksLikeAuthFailure(runErr) {
+						status = db.AttemptFail
+					}
+				}
+				t.recordCredentialOutcome(a.CredentialID, host, port, kind, status, detail)
+				if runErr == nil {
 					out["credential_health"] = "ok"
 				}
 			}
 			if runErr != nil {
-				out = map[string]any{"ref": ref, "kind": kind, "host": host, "port": port, "error": classifyDBError(runErr)}
+				result, err := jsonResult(map[string]any{
+					"ref": ref, "kind": kind, "host": host, "port": port,
+					"error_kind": classifyDBErrorKind(runErr),
+					"error":      classifyDBError(runErr),
+				})
+				result.IsError = true
+				return result, err
 			}
 			out["ref"] = ref
 			return jsonResult(out)
@@ -704,12 +718,13 @@ func cjkCount(s string) int {
 	return n
 }
 
-func classifyDBError(err error) string {
+// dbErrorCategory returns the stable machine-readable kind and the user-facing
+// category in one place so the two never drift.
+func dbErrorCategory(err error) (kind, message string) {
 	if err == nil {
-		return ""
+		return "", ""
 	}
-	msg := err.Error()
-	lower := strings.ToLower(msg)
+	lower := strings.ToLower(err.Error())
 	switch {
 	case strings.Contains(lower, "access denied"),
 		strings.Contains(lower, "password authentication failed"),
@@ -717,15 +732,30 @@ func classifyDBError(err error) string {
 		strings.Contains(lower, "authentication"),
 		strings.Contains(lower, "wrongpass"),
 		strings.Contains(lower, "no auth"):
-		return "认证失败：" + msg + "；检查用户名/口令或改用 credential_id"
-	case strings.Contains(lower, "timeout"), strings.Contains(lower, "deadline exceeded"):
-		return "连接或查询超时：" + msg + "；检查跳板健康与目标负载"
-	case strings.Contains(lower, "connection refused"), strings.Contains(lower, "no route to host"),
-		strings.Contains(lower, "i/o timeout"), strings.Contains(lower, "network is unreachable"):
-		return "网络不可达：" + msg
+		return "auth_fail", "认证失败"
+	case strings.Contains(lower, "timeout"),
+		strings.Contains(lower, "deadline exceeded"):
+		return "net_err", "连接或查询超时"
+	case strings.Contains(lower, "connection refused"),
+		strings.Contains(lower, "no route to host"),
+		strings.Contains(lower, "i/o timeout"),
+		strings.Contains(lower, "network is unreachable"):
+		return "net_err", "网络不可达"
 	default:
-		return msg
+		return "query_err", "数据库操作失败"
 	}
+}
+
+// classifyDBErrorKind maps a driver error onto the stable machine-readable
+// categories used by logs, the attempt matrix and callers.
+func classifyDBErrorKind(err error) string {
+	kind, _ := dbErrorCategory(err)
+	return kind
+}
+
+func classifyDBError(err error) string {
+	_, message := dbErrorCategory(err)
+	return message
 }
 
 // dbInspectRedis only issues bounded read commands.

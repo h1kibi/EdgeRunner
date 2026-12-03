@@ -61,16 +61,18 @@ type WebSearchOpts struct {
 
 // TaskRuntimeServices carries server-managed runtime subsystems for one task run.
 type TaskRuntimeServices struct {
-	Pivots         *pivot.Manager
-	Credentials    CredentialService
-	Footholds      FootholdStore
-	Egress         *egress.Guard
-	AuthLimiter    *egress.AuthLimiter
-	RawTraffic     RawTrafficRecorder
-	Listeners      *ListenerManager
-	BudgetProgress func(context.Context) (spent, total float64)
-	OnHTTPResponse func(u *url.URL, status int, hdr http.Header, body []byte)
-	OnHTTPExfil    func(feature, targetURL string)
+	Pivots             *pivot.Manager
+	Credentials        CredentialService
+	Footholds          FootholdStore
+	Egress             *egress.Guard
+	AuthLimiter        *egress.AuthLimiter
+	RawTraffic         RawTrafficRecorder
+	Listeners          *ListenerManager
+	BudgetProgress     func(context.Context) (spent, total float64)
+	OnHTTPResponse     func(u *url.URL, status int, hdr http.Header, body []byte)
+	OnHTTPExfil        func(feature, targetURL string)
+	AutoPivotScope     bool
+	PivotCloudMetadata bool
 }
 
 type taskRuntimeKey struct{}
@@ -126,6 +128,8 @@ func (t *ToolSet) applyTaskRuntime(ctx context.Context, taskID int64) (TaskRunti
 	if svc.BudgetProgress != nil {
 		t.SetBudgetProgress(svc.BudgetProgress)
 	}
+	t.SetAutoPivotScope(svc.AutoPivotScope)
+	t.SetPivotCloudMetadata(svc.PivotCloudMetadata)
 	return svc, true
 }
 
@@ -691,6 +695,15 @@ func (t *ToolSet) renderWorkerTacticalContext(intent *db.Node) string {
 			related++
 		}
 	}
+	if t.as != nil && len(assetIDs) > 0 {
+		if assets, err := t.as.GetByIDs(assetIDs); err == nil {
+			for _, asset := range assets {
+				if assetNetworkRole(asset) == "gateway" {
+					appendLine("目标资产 #" + strconv.FormatInt(asset.ID, 10) + "（" + asset.IP + "）标记为 gateway：无独立凭据/证据时不要把它当作深入或扩散目标。")
+				}
+			}
+		}
+	}
 	creds := t.reusableCredentialSummaries(8)
 	credLines := 0
 	for _, c := range creds {
@@ -716,7 +729,14 @@ func (t *ToolSet) renderWorkerTacticalContext(intent *db.Node) string {
 		pivotName, _ := f["pivot_name"].(string)
 		state, _ := f["state"].(string)
 		cidrs, _ := f["reachable_cidrs"].([]string)
-		if !appendLine("立足点 asset#" + strconv.FormatInt(assetID, 10) + " pivot=" + pivotName + " state=" + state + " 可达: " + strings.Join(cidrs, ",")) {
+		line := "立足点 asset#" + strconv.FormatInt(assetID, 10) + " pivot=" + pivotName + " state=" + state + " 可达: " + strings.Join(cidrs, ",")
+		if selfIPs, ok := f["self_ips"].([]string); ok && len(selfIPs) > 0 {
+			line += " 自接口(禁横向)=" + strings.Join(selfIPs, ",")
+		}
+		if gateways, ok := f["gateway_ips"].([]string); ok && len(gateways) > 0 {
+			line += " 网关(已降权)=" + strings.Join(gateways, ",")
+		}
+		if !appendLine(line) {
 			break
 		}
 		footholdLines++
@@ -731,6 +751,20 @@ func (t *ToolSet) renderWorkerTacticalContext(intent *db.Node) string {
 			parts = append(parts, strconv.FormatInt(id, 10))
 		}
 		if !appendLine("同族待验凭据 credential#" + strconv.FormatInt(id, 10) + " role=" + role + " user=" + username + " 可试资产:" + strings.Join(parts, ",")) {
+			break
+		}
+	}
+	for _, a := range t.credentialMatrixPending(3) {
+		id, _ := a["credential_id"].(int64)
+		target, _ := a["target"].(string)
+		protocol, _ := a["protocol"].(string)
+		status, _ := a["status"].(string)
+		attempts, _ := a["attempts"].(int)
+		line := "待复核凭据组合 credential#" + strconv.FormatInt(id, 10) + " → " + target + "/" + protocol + " 状态=" + status + " 次数=" + strconv.Itoa(attempts)
+		if detail, _ := a["last_error"].(string); detail != "" {
+			line += " 最近错误=" + oneLineRunes(detail, 60)
+		}
+		if !appendLine(line) {
 			break
 		}
 	}
@@ -813,7 +847,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	ctx = WithRunInfo(ctx, ri)
 	tools, def, cleanup := AugmentTools(ctx, "worker", base)
 	defer cleanup()
-	def = applyWorkerToolBM25(intent, tools, def)
+	def = applyWorkerToolSelection(tsx, intent, tools, def)
 
 	// 意图是 worker 的【唯一职责、贯穿整个 run 的不变量】→ 连同启动指令、意图锚定的目标资产
 	// 原始数据一起放进 system prompt：system 每次 run 都重新拼一遍、绝不会被 compaction 压掉，
@@ -848,6 +882,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// 意图块 → 意图锚定资产块 → 启动指令，依次追加到 system 尾部（与 constraintBlock 同一套追加法）。
 	sysBody += renderIntentTask(intent)
 	sysBody += renderPriorCheckpoint(ts, intent)
+	sysBody += footholdFirstCheckBlock(tsx)
 	if as != nil {
 		if ids := intentAssetIDs(intent); len(ids) > 0 {
 			if assets, err := as.GetByIDs(ids); err == nil && len(assets) > 0 {

@@ -298,6 +298,10 @@ export const api = {
       pivot_cloud_metadata?: boolean;
     },
   ) => patch<Task>(`/tasks/${encodeURIComponent(id)}`, input),
+  taskAuthorizedCIDRs: (id: string) =>
+    get<{ cidrs: string[] }>(`/tasks/${encodeURIComponent(id)}/authorized-cidrs`).then((r) => r.cidrs),
+  setTaskAuthorizedCIDRs: (id: string, cidrs: string[]) =>
+    put<{ cidrs: string[] }>(`/tasks/${encodeURIComponent(id)}/authorized-cidrs`, { cidrs }).then((r) => r.cidrs),
   renameTask: (id: string, name: string) => patch<Task>(`/tasks/${id}`, { name }),
   pinTask: (id: string, pinned: boolean) => patch<Task>(`/tasks/${id}`, { pinned }),
   createTaskCategory: (name: string) => post<TaskCategory>("/task-categories", { name }),

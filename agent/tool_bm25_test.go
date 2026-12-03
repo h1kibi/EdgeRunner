@@ -2,6 +2,7 @@ package agent
 
 import (
 	"encoding/json"
+	"net"
 	"strings"
 	"testing"
 
@@ -17,7 +18,7 @@ func TestWorkerToolBM25PureWebDefersIntranetTools(t *testing.T) {
 		Payload: json.RawMessage(`{"summary":"检查评论区反射型 XSS"}`),
 	}
 
-	def := applyWorkerToolBM25(intent, tools, DeferredInfo{})
+	def := applyWorkerToolSelection(NewToolSet(nil, "worker"), intent, tools, DeferredInfo{})
 	deferredSet := map[string]bool{}
 	for _, name := range def.Deferred {
 		deferredSet[name] = true
@@ -27,7 +28,7 @@ func TestWorkerToolBM25PureWebDefersIntranetTools(t *testing.T) {
 		globalSet[name] = true
 	}
 
-	for _, wantDeferred := range []string{"db_inspect", "ssh_exec", "pivot_open", "listener_start"} {
+	for _, wantDeferred := range []string{"db_inspect", "ssh_exec", "pivot_open", "credential_list", "listener_start"} {
 		if !deferredSet[wantDeferred] {
 			t.Errorf("%s should be deferred for pure Web XSS intent, got Deferred=%v", wantDeferred, def.Deferred)
 		}
@@ -39,7 +40,7 @@ func TestWorkerToolBM25PureWebDefersIntranetTools(t *testing.T) {
 		}
 	}
 
-	for _, wantActive := range []string{"http_request", "python_exec", "record_fact", "Bash", "Read"} {
+	for _, wantActive := range []string{"http_request", "python_exec", "record_fact", "net_probe", "Bash", "Read"} {
 		if deferredSet[wantActive] {
 			t.Errorf("core tool %s must remain active, got Deferred=%v", wantActive, def.Deferred)
 		}
@@ -55,7 +56,7 @@ func TestWorkerToolBM25IntranetIntentKeepsMatchedAndFamilyTools(t *testing.T) {
 		Payload: json.RawMessage(`{"summary":"经 SSH 跳板连接内网 MySQL 数据库检查凭据"}`),
 	}
 
-	def := applyWorkerToolBM25(intent, tools, DeferredInfo{})
+	def := applyWorkerToolSelection(NewToolSet(nil, "worker"), intent, tools, DeferredInfo{})
 	deferredSet := map[string]bool{}
 	for _, name := range def.Deferred {
 		deferredSet[name] = true
@@ -99,5 +100,99 @@ func TestExtractIntentQueryTextIgnoresUntrustedKeys(t *testing.T) {
 	}
 	if extractIntentQueryText(nil) != "" {
 		t.Fatal("nil intent should produce empty query text")
+	}
+}
+
+type stubFootholds struct {
+	rows []db.TaskFoothold
+}
+
+func (s stubFootholds) UpsertTaskFoothold(in db.TaskFoothold) (db.TaskFoothold, error) {
+	return in, nil
+}
+func (s stubFootholds) ListTaskFootholds(int64) ([]db.TaskFoothold, error)          { return s.rows, nil }
+func (s stubFootholds) UpdateTaskFootholdState(int64, string, string, string) error { return nil }
+func (s stubFootholds) AppendFootholdProbedCIDR(int64, string, string) error        { return nil }
+func (s stubFootholds) ListActiveFootholdCIDRs(int64, string) ([]*net.IPNet, error) {
+	return nil, nil
+}
+
+func TestWorkerIntranetMountingFollowsTaskState(t *testing.T) {
+	web := &db.Node{ID: 201, Kind: db.KindIntent, Payload: json.RawMessage(`{"summary":"检查评论页反射型 XSS"}`)}
+	if workerNeedsIntranetTools(NewToolSet(nil, "worker"), web) {
+		t.Fatal("plain external web intent should not mount the intranet group")
+	}
+
+	toolset := NewToolSet(nil, "worker")
+	toolset.SetTaskID(7)
+	toolset.SetFootholdStore(stubFootholds{rows: []db.TaskFoothold{{TaskID: 7, PivotName: "p1", State: "active"}}})
+	if !workerNeedsIntranetTools(toolset, web) {
+		t.Fatal("active foothold must mount the intranet group")
+	}
+
+	fromText := &db.Node{ID: 202, Kind: db.KindIntent, Payload: json.RawMessage(`{"summary":"经跳板进入内网 10.20.30.0/24 横向"}`)}
+	if !workerNeedsIntranetTools(NewToolSet(nil, "worker"), fromText) {
+		t.Fatal("internal CIDR intent must mount the intranet group")
+	}
+
+	withCreds := NewToolSet(nil, "worker")
+	withCreds.SetTaskID(7)
+	creds := newFakeCredentialService()
+	creds.items[1] = db.TaskCredential{ID: 1, TaskID: 7, Health: "unknown"}
+	withCreds.SetCredentialService(creds)
+	if !workerNeedsIntranetTools(withCreds, web) {
+		t.Fatal("untested credential must mount the intranet group")
+	}
+
+	withAttempts := NewToolSet(nil, "worker")
+	withAttempts.SetTaskID(7)
+	withAttempts.SetCredentialService(&attemptRecordingService{
+		fakeCredentialService: newFakeCredentialService(),
+		attempts:              []db.CredentialAttempt{{CredentialID: 9, Status: db.AttemptUntested}},
+	})
+	if !workerNeedsIntranetTools(withAttempts, web) {
+		t.Fatal("untested credential_attempts cell must mount the intranet group")
+	}
+}
+
+func TestAssetNeedsIntranetToolset(t *testing.T) {
+	port := 3306
+	cases := []struct {
+		name  string
+		asset *db.Asset
+		want  bool
+	}{
+		{"private ip", &db.Asset{IP: "10.1.2.3"}, true},
+		{"public ip", &db.Asset{IP: "203.0.113.9"}, false},
+		{"via zone", &db.Asset{Domain: "app.example", NetworkZone: "task:1:via:4"}, true},
+		{"db port", &db.Asset{IP: "203.0.113.9", Port: &port}, true},
+		{"web port", &db.Asset{IP: "203.0.113.9", Port: new(443)}, false},
+	}
+	for _, tc := range cases {
+		if got := assetNeedsIntranetToolset(tc.asset); got != tc.want {
+			t.Errorf("%s: got %v want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestWorkerToolsExcludeWebRecon(t *testing.T) {
+	ts := NewToolSet(nil, "worker")
+	names := map[string]bool{}
+	for _, tool := range ts.WorkerTools() {
+		names[tool.Name()] = true
+	}
+	if names["web_recon"] {
+		t.Fatal("web_recon should not be in the worker default toolset")
+	}
+	if !names["net_probe"] {
+		t.Fatal("net_probe should stay resident in the worker toolset")
+	}
+	if deferredWorkerDomainTools["web_recon"] {
+		t.Fatal("web_recon should not be deferred to workers")
+	}
+	for _, tool := range ts.IntranetTools() {
+		if tool.Name() == "web_recon" {
+			t.Fatal("web_recon should not be in IntranetTools")
+		}
 	}
 }

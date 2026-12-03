@@ -14,6 +14,10 @@
 - **分层出站门禁与分域资产隔离（`internal/egress`、`network_zone`）**：`EgressGuard` 区分宿主机直连与远端跳板两套保护集，比较前将十进制、
   八进制、十六进制及 IPv4-mapped IPv6 统一归一化为标准 IPv4；支持任务级 `auto_pivot_scope`（健康立足点可达私网自动探测）与
   `pivot_cloud_metadata`（远端云元数据受控放行）开关；`assets` 与 `task_scope` 新增 `network_zone` 与 `via_asset_id`，隔离不同任务的私网同址资产。
+- **跳板内网预授权范围与凭据脱敏（`task_authorized_cidrs`、`internal/egress`、`agent`）**：新增任务级预授权 CIDR 台账与
+  `/api/tasks/{id}/authorized-cidrs` 接口，任务详情可维护内网范围；无 `allow` 规则时，跳板请求必须落在预授权范围且命中当前立足点可达观测，
+  回环、控制面端口、云元数据与显式阻断规则仍优先拒绝。任务描述中的显式令牌与已加载凭据密钥在活动记录、工具入参与工具结果落盘前统一脱敏，
+  避免明文密钥在审计与回放中扩散。
 - **任务级加密凭据账本与同族目标配对（`internal/vault`、`task_credentials`）**：采用 XChaCha20-Poly1305 加密存储任务凭据，模型上下文、
   活动记录与 REST 接口仅暴露 `credential_id`、角色、`secret_hint` 与健康状态，支持登录失败计数、冷却期与冻结熔断；新增 `session_login`
   凭据提交工具、同组件指纹候选资产配对及 `/api/tasks/{id}/credentials` 增删查接口。
@@ -180,9 +184,48 @@
   标记；默认触发消息与运行时指引使用 `finding_node_id`，只替换仍含旧写法的内置提示词，用户自定义提示词保持原样。
 - **`playwright-cli` 默认可见**：`db.builtinSkillVisibility` 与 `seedPlaywrightSkillVisibility` 将
   `playwright-cli` 默认开放给 `worker`、`pentest` 与 `auto`。
+- **HTTP 桥短请求模式与能力状态（`internal/pivot`、`agent`、`bridge.php`）**：`http_bridge` 新增 PHP 模板的 `oneshot` 传输
+  （显式 `Content-Length`、单请求单响应、≤1MB），用于目标前置缓冲代理时；`ping` 返回模式与流式能力，`Session`
+  增加 `health_status`、`transport_mode`、`supports_streaming`、`health_detail`，`pivot_open`/`pivot_list` 透出；
+  流式握手受调用方截止时间约束，缓冲代理下不再无限等待，健康接口的 200 不再被当作流式已验证。
+- **凭据×目标验证矩阵（`credential_attempts`、`db`、`agent`）**：新增按 `(credential_id, target_host, target_port, protocol)`
+  归并的尝试表；凭据写入时按 endpoint/protocol 播种 `untested` 单元（重写不覆盖既有验证状态）；
+  `db_inspect`、`ssh_exec`、`session_login` 在认证后写回 `auth_ok`/`auth_fail`/`net_err`。
+  网络超时、连接拒绝与门禁拒绝只记录矩阵，不递增失败数、不触发冷却或冻结；规划概览与 Worker 战术上下文
+  新增 `credential_matrix_pending`（受既有体积裁剪管理）。
+- **目标组工时统计（`db/route_health.go`、`agent/tools_overview.go`）**：新增按代表锚点主机（via 分域优先
+  取立足点入口，其次 IP/根域/域名，无锚点归 `unowned`）聚合的 `TargetHealth`：累计 Worker 秒数、占任务工时
+  比例、已完成意图数、路线数与距上次有效产出的已完成意图数；仅作观测，不派生自动冷却或授权变更。
+- **内网工具确定性挂载**：Worker 仅在任务已有活跃立足点/跳板会话、意图锚点含私网或 via 资产/非 HTTP
+  协议端口、已有未测凭据、或意图文本显式引用跳板/内网网段时整组挂载 `pivot_*`、`ssh_exec`、`db_inspect`、
+  `tcp_send`、`credential_*`、`session_login`；纯外网 Web 意图不再按词频猜测。`net_probe` 转为常驻核心工具，
+  `web_recon` 从 Worker 默认集合移除（planner/pentest 保留）。
+- **多目标路线自动分叉**：对多目标测绘路线发起 `standard`/`deep` 接续时，不再整条拒绝；新意图获得独立
+  `route_id`、重置 checkpoint/预算使用量，原意图写入 `parent_ids` 并保留 `derived_from` 血缘，不保留
+  `continuation_of`，返回值与 payload 标记 `auto_forked_from`；`parent_ids` 中的 checkpoint 沿 `yields`
+  边解析为来源意图并按接续处理。
+- **五段意图计时（`intent_phase_timing`）**：排队/暂停/重试等待/活跃执行/收尾五个互斥区间随状态迁移落库，
+  同阶段重复进入不重置；墙钟独立记录，历史意图标记不可分段；规划概览的 `running_intents` 与 `node_detail`
+  返回实时累计值。
+- **`add_intent` 入参容错**：统一解包 `{"intent": {...}}`、`{"intent": [...]}` 及字符串化数组；`parent_ids`
+  中误带的 checkpoint 节点按记账信息丢弃，不再拒绝整条意图。
+- **零摩擦凭据捕获**：`credential_add` 的来源改为可选；省略时自动检索本意图最近 20 条执行步骤与产物文件
+  （≤20 个、单个 ≤64KB），按 JSON/`key=value`/URL userinfo/SQL INSERT 种子/SSH 私钥/32 位 NTLM 模式逐字核对后
+  加密入库，返回 `source_ref`；`record_fact` 写入 `credential_obtained` 而未登记凭据时附一步式提醒。
+- **立足点首检与网关降权**：新增 `foothold_report` 工具写回 `self_ips`、`gateway_ips`、`interface_cidrs`
+  （source=interface）与 `probed_cidrs`（单地址按 /32）；网关资产标记 `extra.network_role=gateway`，
+  概览显式降权，`deep` 意图无 `parent_ids`/`continuation_of` 证据时拒绝；立足点自身接口地址禁止作为外部横向目标。
+  Worker 系统提示与 `redteam-ops` 技能加入单轮只读首检流程。
+- **高频工具补齐**：`net_probe` 的单主机私网扫描改用 1024 端口上限（64 仅用于多主机发现），HTTP/TLS 指纹改为
+  “先批量筛开放端口、再只对开放端口补指纹”的两阶段；`tcp_send` 支持空 payload + `read_bytes>0` 读取服务端
+  初始横幅；`db_inspect` 错误结果新增稳定 `error_kind`（`net_err`/`auth_fail`/`query_err`）。
 
 #### 修复的问题
 
+- **阶段一权限收紧、拒绝审计与错误上报（`internal/egress`、`internal/pivot`、`db`、`agent`、`server`）**：转发路径对私网、共享地址、内部域名、回环与云元数据均要求命中任务启用的 `allow` 规则，观测记录、`auto_pivot_scope` 与元数据开关不再单独授予访问权限；服务端按任务实时加载规则并在任务缺失时 fail-closed；`internal/pivot` 在 SOCKS5 返回 `0x02` 时记录脱敏结构化原因码与规则编号；历史无归属 `global` 私网资产仅对归属任务及其直接来源可见；`task_footholds` 探针观测限定为单地址 `/32` 并区分来源，台账写入失败不再静默忽略且关闭未持久化的会话；`db_inspect` 超时与故障按脱敏分类返回工具错误。
+- **产物读取与台账兼容**：`read_output` 优先读取当前意图目录，文件不存在时才回查任务根目录，继续拒绝越界路径和符号链接逃逸。立足点台账新增自身地址和网关地址字段，旧归档缺少这些字段时按空列表恢复。
+- **归档任务隔离**：流量导出按任务过滤并按原始归属恢复，拒绝其他任务的记录；归档恢复只接受本任务的工作区与 `exp<explorationID>-*` 会话记录，外来会话直接拒绝。
+- **登录凭据保护**：`session_login` 不允许通过查询参数提交凭据，不自动跟随重定向，结果不回显原始请求错误或跳转地址。
 - **Watchdog 裁决 JSON 尾随噪声解析失败**：`agent/watchdog.go` 的 `parseJSONObject` 改为去除对象外围尾随逗号后使用
   `json.NewDecoder` 解码首个顶层对象，兼容尾随逗号、连续双对象以及代码围栏后含花括号的说明文字，`Validate()` 字段校验不变。
 - **任务授权会话的旁路快照被拒**：`side_question_sessions` 的校验原要求会话行的 `task_id` 为空，而绑定任务的会话
