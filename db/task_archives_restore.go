@@ -406,7 +406,24 @@ func rowExists(tx *sql.Tx, table string, id int64) bool {
 
 func insertArchiveRows(tx *sql.Tx, table string, raw json.RawMessage) error {
 	// json_populate_recordset inserts NULL for absent columns, bypassing SQL
-	// defaults. Preserve compatibility with v3 archives predating side memory.
+	// defaults. Preserve compatibility with archives predating side memory and
+	// llm_usage.error_code.
+	if table == "llm_usage" && len(raw) > 0 {
+		var rows []map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &rows); err != nil {
+			return err
+		}
+		for _, row := range rows {
+			if len(row["error_code"]) == 0 || string(row["error_code"]) == "null" {
+				row["error_code"] = json.RawMessage(`""`)
+			}
+		}
+		var err error
+		raw, err = json.Marshal(rows)
+		if err != nil {
+			return err
+		}
+	}
 	if (table == "side_question_sessions" || table == "side_question_requests") && len(raw) > 0 {
 		var rows []map[string]json.RawMessage
 		if err := json.Unmarshal(raw, &rows); err != nil {

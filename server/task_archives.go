@@ -1,10 +1,13 @@
 package server
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -15,6 +18,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	pgdb "github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/traffic"
 )
 
@@ -171,6 +175,15 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 	}
 	if snapshot.ExplorationID != task.ExplorationID {
 		return errors.New("任务探索记录在归档快照期间发生变化")
+	}
+	// The archive is a durable copy: historical activity/LLM rows may predate the
+	// write-layer scrubber. Re-redact both the table snapshot and the streamed
+	// LLM-record file before it enters the package.
+	s.m.ensureTaskSecretsLoaded(job.TaskID)
+	s.m.rememberDescriptionSecrets(job.TaskID, task.Description)
+	s.m.redactArchiveTables(snapshot.Tables)
+	if err := s.m.redactArchiveLLMRecords(streamPath); err != nil {
+		return err
 	}
 	if s.m.traffic != nil && len(snapshot.Hosts) > 0 {
 		_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "snapshot_traffic", 38)
@@ -716,6 +729,120 @@ func topoTaskIDs(ids []string, sources map[string][]string, restore bool) []stri
 		}
 	}
 	return ordered
+}
+
+// archiveRedactedText applies both the task's known-secret dictionary and the
+// generic credential patterns. Archive redaction must not depend on the row
+// having passed the write-layer scrubber at the time it was created.
+func (m *Manager) archiveRedactedText(text string) string {
+	if m == nil || text == "" {
+		return text
+	}
+	return intercept.RedactSecrets(m.redactKnownSecrets(text))
+}
+
+func (m *Manager) redactArchiveValue(value any) any {
+	switch v := value.(type) {
+	case string:
+		return m.archiveRedactedText(v)
+	case []any:
+		for i := range v {
+			v[i] = m.redactArchiveValue(v[i])
+		}
+		return v
+	case map[string]any:
+		for key, item := range v {
+			v[key] = m.redactArchiveValue(item)
+		}
+		return v
+	default:
+		return value
+	}
+}
+
+// redactArchiveTables walks decoded table rows with UseNumber so bigint ids
+// survive re-encoding. Credential ciphertext is deliberately left untouched;
+// plaintext never lives in that table.
+func (m *Manager) redactArchiveTables(tables map[string]json.RawMessage) {
+	for name, raw := range tables {
+		if name == "task_credentials" || len(raw) == 0 {
+			continue
+		}
+		decoder := json.NewDecoder(bytes.NewReader(raw))
+		decoder.UseNumber()
+		var rows []any
+		if err := decoder.Decode(&rows); err != nil {
+			continue
+		}
+		for i := range rows {
+			rows[i] = m.redactArchiveValue(rows[i])
+		}
+		next, err := json.Marshal(rows)
+		if err != nil {
+			continue
+		}
+		tables[name] = next
+	}
+}
+
+// redactArchiveLLMRecords rewrites the streamed JSONL file line by line. The
+// stream is already one complete JSON record per line; redacting the text
+// preserves valid JSON because every replacement stays inside a JSON string.
+func (m *Manager) redactArchiveLLMRecords(path string) error {
+	src, err := os.Open(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".llm-records-redact-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	reader := bufio.NewReaderSize(src, 1<<20)
+	writer := bufio.NewWriterSize(tmp, 1<<20)
+	for {
+		line, readErr := reader.ReadString('\n')
+		if line != "" {
+			if _, err := writer.WriteString(m.archiveRedactedText(line)); err != nil {
+				tmp.Close()
+				return err
+			}
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			tmp.Close()
+			return readErr
+		}
+	}
+	if err := src.Close(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := writer.Flush(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(archiveFileMode); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return os.Rename(tmpName, path)
 }
 
 func writeArchiveError(w http.ResponseWriter, err error) {

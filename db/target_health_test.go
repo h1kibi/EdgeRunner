@@ -106,3 +106,49 @@ VALUES ($1,$2,$3,$4)`, expID, intentA2, milestone, RelYields); err != nil {
 		t.Fatalf("groups = %+v", health)
 	}
 }
+
+func TestTargetHealthCredentialCountsAsTargetProgress(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	task, assetID := newFootholdCredentialTestTask(t, d, "targethealth-cred")
+	defer d.DeleteTask(task.ID)
+	expID, err := d.CreateExploration("target health credential", "aggregate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := d.Exploration(expID)
+	first, err := s.AddIntent(map[string]any{"summary": "dry run"}, 0, []int64{assetID}, "agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := s.AddIntent(map[string]any{"summary": "credential found"}, 0, []int64{assetID}, "agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cred, err := s.AddNode(KindFact, map[string]any{
+		"fact_type": FactTypeClaim, "summary": "database credential",
+		"progress_event": "credential_obtained",
+	}, 0, "confirmed", "agent", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`INSERT INTO exploration_edges(exploration_id, src_id, dst_id, rel)
+VALUES ($1,$2,$3,$4)`, expID, second, cred, RelYields); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []int64{first, second} {
+		if err := s.SetNodeState(id, "done"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	health, err := s.TargetHealthAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(health) != 1 || health[0].RunsSinceLastProductive != 0 {
+		t.Fatalf("credential did not reset target tail: %+v", health)
+	}
+}

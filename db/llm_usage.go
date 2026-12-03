@@ -21,6 +21,7 @@ type LLMUsage struct {
 	LatencyMs     int    `json:"latency_ms"`
 	TTFTMs        int    `json:"ttft_ms"`
 	MaxIdleMs     int    `json:"max_idle_ms"`
+	ErrorCode     string `json:"error_code,omitempty"` // provider/transport classification, not a secret
 	InputTokens   int    `json:"input_tokens"`
 	OutputTokens  int    `json:"output_tokens"`
 	CacheRead     int    `json:"cache_read"`
@@ -40,6 +41,7 @@ CREATE TABLE IF NOT EXISTS llm_usage (
     latency_ms     INTEGER,
     ttft_ms        INTEGER,
     max_idle_ms    INTEGER,
+    error_code     TEXT NOT NULL DEFAULT '',
     input_tokens   INTEGER NOT NULL DEFAULT 0,
     output_tokens  INTEGER NOT NULL DEFAULT 0,
     cache_read     INTEGER NOT NULL DEFAULT 0,
@@ -48,6 +50,7 @@ CREATE TABLE IF NOT EXISTS llm_usage (
 );
 ALTER TABLE llm_usage ADD COLUMN IF NOT EXISTS ttft_ms INTEGER;
 ALTER TABLE llm_usage ADD COLUMN IF NOT EXISTS max_idle_ms INTEGER;
+ALTER TABLE llm_usage ADD COLUMN IF NOT EXISTS error_code TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_llm_usage_task  ON llm_usage(task_id);
 CREATE INDEX IF NOT EXISTS idx_llm_usage_model ON llm_usage(task_id, model);
 CREATE INDEX IF NOT EXISTS idx_llm_usage_exp   ON llm_usage(exploration_id);
@@ -77,10 +80,10 @@ func (d *DB) InsertLLMUsage(u *LLMUsage) error {
 		expID = u.ExplorationID
 	}
 	_, err := d.Exec(`
-INSERT INTO llm_usage(task_id, exploration_id, worker, model, profile_name, latency_ms, ttft_ms, max_idle_ms, input_tokens, output_tokens, cache_read, cache_write, status)
-VALUES (NULLIF($1,''),$2,NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),$6,$7,$8,$9,$10,$11,$12,$13)`,
+INSERT INTO llm_usage(task_id, exploration_id, worker, model, profile_name, latency_ms, ttft_ms, max_idle_ms, error_code, input_tokens, output_tokens, cache_read, cache_write, status)
+VALUES (NULLIF($1,''),$2,NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
 		u.TaskID, expID, u.Worker, u.Model, u.ProfileName,
-		u.LatencyMs, u.TTFTMs, u.MaxIdleMs, u.InputTokens, u.OutputTokens, u.CacheRead, u.CacheWrite, u.Status)
+		u.LatencyMs, u.TTFTMs, u.MaxIdleMs, u.ErrorCode, u.InputTokens, u.OutputTokens, u.CacheRead, u.CacheWrite, u.Status)
 	return err
 }
 

@@ -397,6 +397,23 @@ WHERE task_id=$1 AND pivot_name=$2`, taskID, pivotName, state, healthNote)
 	return nil
 }
 
+// MarkTaskFootholdsLostExcept expires active rows whose pivot session no longer
+// exists. The process that owned a pivot cannot restore it after a restart, so a
+// manager created with no live sessions must purge the ledger before it is used
+// as an observation grant.
+func (d *DB) MarkTaskFootholdsLostExcept(taskID int64, live []string, reason string) (int64, error) {
+	if taskID <= 0 {
+		return 0, nil
+	}
+	res, err := d.Exec(`UPDATE task_footholds SET state='lost', health_note=$3, updated_at=now()
+WHERE task_id=$1 AND state='active' AND NOT (pivot_name = ANY($2::text[]))`,
+		taskID, marshalStringArray(live), reason)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
 // SupersedeTaskFootholdsForAsset marks older active footholds for one entry asset
 // superseded when a rebuilt instance is observed. The current pivot name is
 // exempt; a non-empty fingerprint only supersedes rows whose fingerprint differs

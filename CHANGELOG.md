@@ -21,6 +21,10 @@
 - **立足点实例生命周期与网络命名空间（`task_footholds`、`assets.via_foothold_id`）**：新增 `instance_epoch`、`entry_fingerprint`、
   `last_verified_at` 与 `expired`/`superseded` 状态；跳板会话关闭、连续故障与入口指纹变化同步归档旧实例，`net_probe`、`http_request(pivot)`、
   `insert_assets(via_pivot)`、`db_inspect` 与 `foothold_report` 的私网资产统一绑定 `task:<id>:via:fh:<foothold_id>` 命名空间。
+- **归档二次脱敏、僵尸立足点清理与 LLM 错误归因**：归档包生成前对 `activity`、`exploration_nodes`、`findings` 与流式
+  `llm-records` 再做一次已知凭据/通用凭据模式脱敏（`task_credentials` 密文保持原样）；跳板管理器首次创建时
+  将所有无对应会话的 `active` 立足点标记为 `lost`，避免进程重启后旧观测继续授权；`target_health` 将
+  `credential_obtained` 计入目标级推进；`llm_usage.error_code` 记录 `http_429`/`provider_overloaded`/`timeout` 等稳定错误分类。
 - **目标级有效推进闸门与路由健康口径统一（`target_closures`、`route_health`、`llm_usage`）**：路线让位改用
   `objective_milestone` 计数与工时，次级发现不再刷新停滞；`TargetHealth` 输出 `active/soft/parked/closed` 状态并在 `add_intent` 前
   执行软预警降权与硬阻断，任务收口目标禁止重复派发；`llm_usage` 增加首包、流空闲与总量分段，为供应商容错提供依据。

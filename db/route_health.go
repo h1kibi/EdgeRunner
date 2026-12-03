@@ -368,8 +368,9 @@ type targetIntent struct {
 
 // TargetHealthAll aggregates per-target worker time, finished runs and the tail
 // since the last TARGET-LEVEL advance. Ordinary findings and observations do not
-// reset the tail; only an objective milestone, a new lateral foothold, or a
-// privilege change does. The resulting state feeds the add_intent soft gate.
+// reset the tail; only an objective milestone, a new lateral foothold, a new
+// credential/auth result, or a privilege change does. The resulting state feeds
+// the add_intent soft gate.
 func (s *ExplorationStore) TargetHealthAll() ([]TargetHealth, error) {
 	if s == nil {
 		return nil, nil
@@ -421,7 +422,7 @@ SELECT DISTINCT e.src_id
   JOIN exploration_nodes n ON n.id = e.dst_id
  WHERE e.exploration_id = $1 AND e.rel = $2
    AND n.kind = 'fact'
-   AND COALESCE(n.payload->>'progress_event','') IN ('objective_milestone','lateral_progress','privilege_change')`,
+   AND COALESCE(n.payload->>'progress_event','') IN ('objective_milestone','lateral_progress','privilege_change','credential_obtained')`,
 		s.expID, RelYields)
 	if err != nil {
 		return nil, err

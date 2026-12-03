@@ -337,6 +337,12 @@ func (m *Manager) buildPivotConfig(t *Task, taskID int64) pivot.Config {
 	}
 	var footholdCIDRs, authorizedCIDRs []*net.IPNet
 	if m != nil && m.pg != nil && taskID > 0 {
+		// A newly-created manager has no live sessions. Active ledger rows are
+		// therefore leftovers from a previous process or a closed task and must
+		// not keep granting an observation scope.
+		if _, err := m.pg.MarkTaskFootholdsLostExcept(taskID, nil, "跳板管理器未恢复对应会话"); err != nil {
+			log.Printf("[egress] 清理僵尸立足点失败 task_id=%d: %v", taskID, err)
+		}
 		footholdCIDRs, _ = m.pg.ListActiveFootholdCIDRs(taskID, "")
 		authorizedCIDRs, _ = m.pg.ListTaskAuthorizedCIDRs(taskID)
 	}

@@ -37,6 +37,46 @@ func activeCIDRStrings(t *testing.T, d *DB, taskID int64, pivot string) []string
 	return out
 }
 
+func TestMarkTaskFootholdsLostExcept(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	task, assetID := newFootholdCredentialTestTask(t, d, "foothold-purge")
+	defer d.DeleteTask(task.ID)
+	for _, name := range []string{"live-pivot", "stale-pivot"} {
+		if _, err := d.UpsertTaskFoothold(TaskFoothold{
+			TaskID: task.ID, AssetID: assetID, Kind: "ssh", Privilege: "user", PivotName: name,
+			InternalNICs: []InternalNIC{{CIDR: "10.1.0.7/32", Source: "probed"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	n, err := d.MarkTaskFootholdsLostExcept(task.ID, []string{"live-pivot"}, "process restart")
+	if err != nil || n != 1 {
+		t.Fatalf("purge = %d, err=%v", n, err)
+	}
+	rows, err := d.ListTaskFootholds(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := map[string]string{}
+	for _, row := range rows {
+		state[row.PivotName] = row.State
+	}
+	if state["live-pivot"] != "active" || state["stale-pivot"] != "lost" {
+		t.Fatalf("unexpected states: %+v", state)
+	}
+	active, err := d.ListActiveFootholdCIDRs(task.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(active) != 1 || active[0].String() != "10.1.0.7/32" {
+		t.Fatalf("stale CIDR still active: %v", active)
+	}
+}
+
 func TestTaskFootholdLifecycle(t *testing.T) {
 	d, err := Open(testDSN(t))
 	if err != nil {

@@ -42,6 +42,27 @@ func (errorStreamProvider) Stream(context.Context, llm.CompletionRequest) iter.S
 	}
 }
 
+func TestLLMErrorCodeClassification(t *testing.T) {
+	cases := map[string]string{
+		"":                                   "",
+		"provider: status 429: rate limited": "http_429",
+		"overloaded_error: try later":        "provider_overloaded",
+		"context length exceeded":            "context_length",
+		"i/o timeout":                        "timeout",
+		"connection reset by peer":           "transport",
+		"some opaque provider rejection":     "error",
+	}
+	for message, want := range cases {
+		var err error
+		if message != "" {
+			err = errors.New(message)
+		}
+		if got := llmErrorCode(err); got != want {
+			t.Fatalf("llmErrorCode(%q)=%q want %q", message, got, want)
+		}
+	}
+}
+
 func TestStreamRecordsTTFTAndMaxIdle(t *testing.T) {
 	var got db.LLMUsage
 	calls := 0
@@ -109,7 +130,7 @@ func TestStreamErrorWithoutEventsUsesTotalLatency(t *testing.T) {
 	if !sawError {
 		t.Fatal("stream error was not propagated")
 	}
-	if got.Status != "error" || got.MaxIdleMs != 0 || got.TTFTMs != got.LatencyMs || got.LatencyMs < 10 {
+	if got.Status != "error" || got.ErrorCode != "error" || got.MaxIdleMs != 0 || got.TTFTMs != got.LatencyMs || got.LatencyMs < 10 {
 		t.Fatalf("usage=%+v", got)
 	}
 }

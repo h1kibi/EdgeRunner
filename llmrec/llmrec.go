@@ -180,7 +180,7 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 				ttftMs = int(firstEvent.Sub(start).Milliseconds())
 			}
 			// Lightweight metering row — always written.
-			r.recordUsage(taskID, expID, worker, usage, latencyMs, ttftMs, int(maxIdle.Milliseconds()), status)
+			r.recordUsage(taskID, expID, worker, usage, latencyMs, ttftMs, int(maxIdle.Milliseconds()), llmErrorCode(err), status)
 			// Heavy trace row — only when body recording is on.
 			if recordBodies {
 				r.record(req, session, taskID, worker, reqBody, capt, start, textBuf.String(), thinkingBuf.String(), usage, stopReason, err)
@@ -269,7 +269,7 @@ func (r *Recorder) Complete(ctx context.Context, req llm.CompletionRequest) (llm
 		status = "error"
 	}
 	latencyMs := int(time.Since(start).Milliseconds())
-	r.recordUsage(taskID, expID, worker, usage, latencyMs, latencyMs, 0, status)
+	r.recordUsage(taskID, expID, worker, usage, latencyMs, latencyMs, 0, llmErrorCode(err), status)
 	if recordBodies {
 		r.record(req, session, taskID, worker, reqBody, capt, start, msg.Text(), thinkingText(msg), usage, stopReason, err)
 	}
@@ -296,9 +296,38 @@ func thinkingText(msg llm.Message) string {
 	return b.String()
 }
 
+// llmErrorCode classifies a provider/transport failure into a stable, secret-free
+// code. It is deliberately conservative: an unrecognized error is "error", not
+// the raw provider message.
+func llmErrorCode(err error) string {
+	if err == nil {
+		return ""
+	}
+	s := strings.ToLower(err.Error())
+	for _, code := range []string{"400", "401", "403", "404", "408", "409", "413", "422", "429", "500", "502", "503", "504"} {
+		if strings.Contains(s, "status "+code) {
+			return "http_" + code
+		}
+	}
+	switch {
+	case strings.Contains(s, "overloaded"):
+		return "provider_overloaded"
+	case strings.Contains(s, "rate limit") || strings.Contains(s, "too many requests"):
+		return "rate_limit"
+	case strings.Contains(s, "context length") || strings.Contains(s, "context_length") || strings.Contains(s, "too long"):
+		return "context_length"
+	case strings.Contains(s, "deadline exceeded") || strings.Contains(s, "timeout"):
+		return "timeout"
+	case strings.Contains(s, "connection reset") || strings.Contains(s, "unexpected eof") || strings.Contains(s, "broken pipe"):
+		return "transport"
+	default:
+		return "error"
+	}
+}
+
 // recordUsage appends one lightweight metering row to llm_usage (no bodies). Skips
 // zero-token calls with no model, which carry nothing worth metering.
-func (r *Recorder) recordUsage(taskID string, expID int64, worker string, usage llm.Usage, latencyMs, ttftMs, maxIdleMs int, status string) {
+func (r *Recorder) recordUsage(taskID string, expID int64, worker string, usage llm.Usage, latencyMs, ttftMs, maxIdleMs int, errorCode, status string) {
 	if r.usageSink == nil {
 		return
 	}
@@ -315,6 +344,7 @@ func (r *Recorder) recordUsage(taskID string, expID int64, worker string, usage 
 		LatencyMs:     latencyMs,
 		TTFTMs:        ttftMs,
 		MaxIdleMs:     maxIdleMs,
+		ErrorCode:     errorCode,
 		InputTokens:   usage.InputTokens,
 		OutputTokens:  usage.OutputTokens,
 		CacheRead:     usage.CacheReadTokens,
