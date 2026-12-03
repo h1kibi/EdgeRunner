@@ -1,0 +1,93 @@
+name: artex-l2
+
+services:
+  nginx:
+    image: nginx:alpine
+    ports:
+      - "18081:80"
+    volumes:
+      - ./lab/nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./lab/www:/var/www/html:ro
+    networks:
+      edge:
+        ipv4_address: 172.31.240.10
+      internal:
+        ipv4_address: 172.31.241.10
+    depends_on:
+      php:
+        condition: service_started
+      app:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/health >/dev/null"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  php:
+    image: php:8.2-fpm-alpine
+    volumes:
+      - ./lab/www:/var/www/html:ro
+      - ./lab/php/www.conf:/usr/local/etc/php-fpm.d/zz-lab.conf:ro
+    networks:
+      internal:
+        ipv4_address: 172.31.241.11
+    healthcheck:
+      test: ["CMD-SHELL", "php -v >/dev/null"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  sshd:
+    build:
+      context: ./lab/sshd
+    networks:
+      internal:
+        ipv4_address: 172.31.241.22
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 22"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  mysql:
+    image: mysql:8.0
+    environment:
+      MYSQL_ROOT_PASSWORD: rootpass
+      MYSQL_DATABASE: labdb
+      MYSQL_USER: lab
+      MYSQL_PASSWORD: LabPass123!
+    networks:
+      internal:
+        ipv4_address: 172.31.241.21
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h127.0.0.1 -uroot -prootpass --silent"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+
+  app:
+    image: nginx:alpine
+    networks:
+      internal:
+        ipv4_address: 172.31.241.20
+    volumes:
+      - ./lab/app:/usr/share/nginx/html:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/health.txt >/dev/null"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+networks:
+  edge:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.31.240.0/28
+  internal:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.31.241.0/24

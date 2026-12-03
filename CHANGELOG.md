@@ -25,6 +25,12 @@
   `llm-records` 再做一次已知凭据/通用凭据模式脱敏（`task_credentials` 密文保持原样）；跳板管理器首次创建时
   将所有无对应会话的 `active` 立足点标记为 `lost`，避免进程重启后旧观测继续授权；`target_health` 将
   `credential_obtained` 计入目标级推进；`llm_usage.error_code` 记录 `http_429`/`provider_overloaded`/`timeout` 等稳定错误分类。
+- **L2 四容器集成靶场与 HTTP 半双工修复（`docker-compose.lab.yml`、`internal/pivot/halfconn.go`）**：新增
+  Nginx+PHP-FPM（`pm.max_children=5`、请求/响应缓冲开启）、限流 SSHD、MySQL 与独立业务容器的真实 Docker 靶场，
+  `go test -tags l2lab ./agent -run TestL2DockerLab` 验证自动模式协商、`net_probe`、MySQL 与 SSH 穿透；修复真实
+  FastCGI 缓冲下 `half_down` 响应头等待导致的死锁，并允许 `half_up` 在连接注册前短暂重试 404。
+- **L3 基准报告（`internal/bench`、`cmd/artex-bench`）**：新增 `pass^k`/`Pass@k`、flags 中位数与极差、每有效交付 Token/Worker 秒、
+  工程错误率聚合，强制每次运行携带二进制 SHA256、Git Commit、配置摘要、模型档位与预算模式；工程错误率 ≥3% 产出告警。
 - **目标级有效推进闸门与路由健康口径统一（`target_closures`、`route_health`、`llm_usage`）**：路线让位改用
   `objective_milestone` 计数与工时，次级发现不再刷新停滞；`TargetHealth` 输出 `active/soft/parked/closed` 状态并在 `add_intent` 前
   执行软预警降权与硬阻断，任务收口目标禁止重复派发；`llm_usage` 增加首包、流空闲与总量分段，为供应商容错提供依据。

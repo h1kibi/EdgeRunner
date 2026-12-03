@@ -20,7 +20,10 @@ const (
 	halfDefaultWriteLimit = 30 * time.Second
 )
 
-var errHalfQueueFull = errors.New("桥接上行队列超出上限")
+var (
+	errHalfQueueFull  = errors.New("桥接上行队列超出上限")
+	errBridgeNotFound = errors.New("桥接端点拒绝认证或模板已过期")
+)
 
 // halfConn carries one TCP stream as a long half_down response plus short
 // half_up POSTs. A connection id ties both directions together on the bridge.
@@ -31,6 +34,8 @@ type halfConn struct {
 
 	mu            sync.Mutex
 	body          io.ReadCloser
+	bodyReady     chan struct{}
+	bodyErr       error
 	downCancel    context.CancelFunc
 	closed        bool
 	readTimer     *time.Timer
@@ -54,7 +59,7 @@ func (d *httpBridgeDriver) newHalfConn(ctx context.Context, addr string) (net.Co
 		return nil, err
 	}
 	downCtx, cancel := context.WithCancel(context.Background())
-	conn := &halfConn{driver: d, target: addr, connID: connID, downCancel: cancel}
+	conn := &halfConn{driver: d, target: addr, connID: connID, downCancel: cancel, bodyReady: make(chan struct{})}
 	if host, portText, splitErr := net.SplitHostPort(addr); splitErr == nil {
 		port, _ := strconv.Atoi(portText)
 		conn.remote = &net.TCPAddr{IP: net.ParseIP(host), Port: port}
@@ -69,51 +74,54 @@ func (d *httpBridgeDriver) newHalfConn(ctx context.Context, addr string) (net.Co
 	request.ContentLength = 0
 	request.Header.Set(d.header, SignBridgeRequest(d.token, expiry, "half_down", addr+"\n"+connID))
 
-	type answer struct {
-		resp *http.Response
-		err  error
+	conn.onClose = func() {
+		d.mu.Lock()
+		delete(d.active, conn)
+		d.mu.Unlock()
 	}
-	result := make(chan answer, 1)
 	go func() {
 		resp, err := d.client.Do(request)
-		result <- answer{resp: resp, err: err}
-	}()
-
-	select {
-	case got := <-result:
-		if got.err != nil {
-			cancel()
-			return nil, fmt.Errorf("桥接 half_down 连接失败：%w", got.err)
+		if err != nil {
+			conn.mu.Lock()
+			if !conn.closed {
+				conn.bodyErr = fmt.Errorf("桥接 half_down 连接失败：%w", err)
+			}
+			conn.mu.Unlock()
+			close(conn.bodyReady)
+			return
 		}
-		if got.resp.StatusCode != http.StatusOK {
-			_, _ = io.Copy(io.Discard, io.LimitReader(got.resp.Body, 4096))
-			_ = got.resp.Body.Close()
-			cancel()
-			return nil, bridgeResponseError(got.resp.StatusCode)
+		if resp.StatusCode != http.StatusOK {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			conn.mu.Lock()
+			if !conn.closed {
+				conn.bodyErr = bridgeResponseError(resp.StatusCode)
+			}
+			conn.mu.Unlock()
+			close(conn.bodyReady)
+			return
 		}
-		conn.body = got.resp.Body
-		conn.onClose = func() {
-			d.mu.Lock()
-			delete(d.active, conn)
-			d.mu.Unlock()
+		conn.mu.Lock()
+		if conn.closed {
+			conn.mu.Unlock()
+			_ = resp.Body.Close()
+			close(conn.bodyReady)
+			return
 		}
+		conn.body = resp.Body
+		conn.mu.Unlock()
 		d.mu.Lock()
 		d.active[conn] = struct{}{}
 		d.mu.Unlock()
-		return conn, nil
-	case <-ctx.Done():
-		cancel()
-		return nil, ctx.Err()
-	case <-time.After(15 * time.Second):
-		cancel()
-		return nil, errors.New("桥接 half_down 连接超时")
-	}
+		close(conn.bodyReady)
+	}()
+	return conn, nil
 }
 
 func bridgeResponseError(status int) error {
 	switch status {
 	case http.StatusNotFound:
-		return errors.New("桥接端点拒绝认证或模板已过期")
+		return errBridgeNotFound
 	case http.StatusTooManyRequests:
 		return errHalfQueueFull
 	case http.StatusBadGateway:
@@ -168,9 +176,30 @@ func (c *halfConn) Read(p []byte) (int, error) {
 		return 0, os.ErrDeadlineExceeded
 	}
 	body := c.body
+	ready := c.bodyReady
+	bodyErr := c.bodyErr
 	c.mu.Unlock()
 	if body == nil {
-		return 0, io.EOF
+		if bodyErr != nil {
+			return 0, bodyErr
+		}
+		<-ready
+		c.mu.Lock()
+		timedOut, closed := c.readTimedOut, c.closed
+		body, bodyErr = c.body, c.bodyErr
+		c.mu.Unlock()
+		if body == nil {
+			if closed {
+				return 0, net.ErrClosed
+			}
+			if timedOut {
+				return 0, os.ErrDeadlineExceeded
+			}
+			if bodyErr != nil {
+				return 0, bodyErr
+			}
+			return 0, io.EOF
+		}
 	}
 	n, err := body.Read(p)
 	if err != nil {
@@ -230,7 +259,11 @@ func (c *halfConn) Write(p []byte) (int, error) {
 		c.mu.Unlock()
 
 		written, err := c.send(ctx, "half_up", chunk)
-		for attempt := 0; errors.Is(err, errHalfQueueFull) && attempt < 40; attempt++ {
+		// A stateful PHP bridge can accept half_up before its half_down request
+		// has registered the connection; the reference loopback server does the
+		// same. Retry that transient 404 briefly instead of tearing down a
+		// working stream.
+		for attempt := 0; (errors.Is(err, errHalfQueueFull) || errors.Is(err, errBridgeNotFound)) && attempt < 40; attempt++ {
 			select {
 			case <-time.After(50 * time.Millisecond):
 			case <-ctx.Done():

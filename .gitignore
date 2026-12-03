@@ -73,3 +73,6 @@ Thumbs.db
 /.omp-work/
 # 本地数据库快照与一次性排查产物（不提交）
 /.tmpifc/
+
+# L2 靶场运行时生成的桥接模板（含一次性令牌）
+/lab/www/bridge.php
