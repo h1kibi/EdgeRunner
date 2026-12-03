@@ -76,3 +76,6 @@ Thumbs.db
 
 # L2 靶场运行时生成的桥接模板（含一次性令牌）
 /lab/www/bridge.php
+
+# L3 TSecBench task token / VPN path（由 scripts/tsecbench-l3-setup.sh 写入）
+/.env.l3
