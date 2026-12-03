@@ -41,6 +41,20 @@ func (p *scriptedLLMProvider) Complete(ctx context.Context, req llm.CompletionRe
 	return accumulateStreamForTest(ctx, p.Stream, req)
 }
 
+type blockingStreamProvider struct{ calls int }
+
+func (p *blockingStreamProvider) Stream(ctx context.Context, _ llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	p.calls++
+	return func(yield func(llm.StreamEvent, error) bool) {
+		<-ctx.Done()
+		yield(llm.StreamEvent{}, ctx.Err())
+	}
+}
+
+func (p *blockingStreamProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	return accumulateStreamForTest(ctx, p.Stream, req)
+}
+
 // accumulateStreamForTest drains a mock's Stream to satisfy the non-streaming
 // Complete method.
 func accumulateStreamForTest(ctx context.Context, stream func(context.Context, llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error], req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
@@ -235,6 +249,26 @@ func TestTaskLLMStateRejectsOlderRevision(t *testing.T) {
 	if state.ChainRevision != 2 || state.ActiveID == nil || *state.ActiveID != current ||
 		len(state.ProfileIDs) != 1 || state.ProfileIDs[0] != current || state.FailoverReason != "" {
 		t.Fatalf("older LLM snapshot overwrote current state: %+v", state)
+	}
+}
+
+func TestTaskLLMStreamIdleAbortsWithoutReplay(t *testing.T) {
+	prevTimeout, prevBackoff := streamIdleTimeout, sameProviderRetryBackoff
+	streamIdleTimeout = 20 * time.Millisecond
+	sameProviderRetryBackoff = func(int) time.Duration { return 0 }
+	defer func() { streamIdleTimeout, sameProviderRetryBackoff = prevTimeout, prevBackoff }()
+	provider := &blockingStreamProvider{}
+	hooks := taskLLMStreamHooks{
+		current: func() (taskLLMSelection, error) {
+			return taskLLMSelection{profileID: 11, provider: provider, retry: agent.RetryConfig{StreamAttempts: -1}}, nil
+		},
+	}
+	_, err := collectTaskLLMStream(streamTaskLLM(context.Background(), "7", llm.CompletionRequest{}, hooks))
+	if err == nil || !strings.Contains(err.Error(), "stream idle") {
+		t.Fatalf("err=%v, want stream idle", err)
+	}
+	if provider.calls != 1 {
+		t.Fatalf("calls=%d, want no duplicate replay", provider.calls)
 	}
 }
 

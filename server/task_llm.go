@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
@@ -303,7 +304,21 @@ func streamTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest
 				committed = false
 				pending = nil
 				streamErr = nil
-				for event, err := range selection.provider.Stream(ctx, req) {
+				attemptCtx, attemptCancel := context.WithCancel(ctx)
+				defer attemptCancel()
+				var idle atomic.Bool
+				var idleTimer *time.Timer
+				if streamIdleTimeout > 0 {
+					idleTimer = time.AfterFunc(streamIdleTimeout, func() {
+						idle.Store(true)
+						attemptCancel()
+					})
+					defer idleTimer.Stop()
+				}
+				for event, err := range selection.provider.Stream(attemptCtx, req) {
+					if idleTimer != nil {
+						idleTimer.Reset(streamIdleTimeout)
+					}
 					if err != nil {
 						streamErr = err
 						break
@@ -324,6 +339,13 @@ func streamTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest
 					if !yield(event, nil) {
 						return
 					}
+				}
+				if idleTimer != nil {
+					idleTimer.Stop()
+				}
+				attemptCancel()
+				if idle.Load() {
+					streamErr = fmt.Errorf("stream idle: no event for %s", streamIdleTimeout)
 				}
 				if streamErr != nil && !committed && ctx.Err() == nil &&
 					attempt < retries && isRetryableStreamError(streamErr) {
@@ -404,6 +426,11 @@ const sameProviderStreamRetries = 2
 // sameProviderRetryBackoff 是第 attempt 次重试前的【默认】退避(0.5s、1s…,上限 4s),
 // 与 SDK 的指数梯度同风格但封顶更小,避免拖住 worker 的收尾/取消响应。
 // 以变量形式暴露,便于测试将退避置零。
+// streamIdleTimeout aborts a provider stream that produces no event for this
+// long. It is an idle timer, not a total reasoning budget: a model that keeps
+// thinking/streaming resets it. Tests may shorten it.
+var streamIdleTimeout = 2 * time.Minute
+
 var sameProviderRetryBackoff = func(attempt int) time.Duration {
 	return min(500*time.Millisecond*(1<<attempt), 4*time.Second)
 }

@@ -324,6 +324,8 @@ func llmErrorCode(err error) string {
 		return "rate_limit"
 	case strings.Contains(s, "context length") || strings.Contains(s, "context_length") || strings.Contains(s, "too long"):
 		return "context_length"
+	case strings.Contains(s, "stream idle"):
+		return "stream_idle"
 	case strings.Contains(s, "deadline exceeded") || strings.Contains(s, "timeout"):
 		return "timeout"
 	case strings.Contains(s, "connection reset") || strings.Contains(s, "unexpected eof") || strings.Contains(s, "broken pipe"):

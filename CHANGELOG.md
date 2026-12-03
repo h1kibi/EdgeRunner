@@ -38,6 +38,7 @@
   HTTP 桥与 SSH 入口指纹分别纳入实际 ping 响应/主机公钥，同址重建可归档旧实例；`TargetHealth` 按
   `task:<id>:via:fh:<id>` 分开同址异实例的工时；SSH 通过 `ClientAuthCallback.AllowedMethods` 区分“口令被拒”和
   “服务端不接受口令”；硬让位仅在任务仍有未覆盖资产时阻断；`llm_usage.queue_ms` 记录首事件排队、`ttft_ms` 记录首内容；
+  流式调用增加 2 分钟无事件看门狗：提交前可安全重试，提交后只报 `stream idle` 不重放；
   `pass^k`/`Pass@k` 改为按 k 子集计算并拒绝不足 `N` 轮的组；L3 向导默认写入 `.env.l3`。
 - **L3 基准报告（`internal/bench`、`cmd/artex-bench`）**：新增 `pass^k`/`Pass@k`、flags 中位数与极差、每有效交付 Token/Worker 秒、
   工程错误率聚合，强制每次运行携带二进制 SHA256、Git Commit、配置摘要、模型档位与预算模式；工程错误率 ≥3% 产出告警。
