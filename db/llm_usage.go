@@ -19,6 +19,7 @@ type LLMUsage struct {
 	Model         string `json:"model"`
 	ProfileName   string `json:"profile_name"`
 	LatencyMs     int    `json:"latency_ms"`
+	QueueMs       int    `json:"queue_ms"`
 	TTFTMs        int    `json:"ttft_ms"`
 	MaxIdleMs     int    `json:"max_idle_ms"`
 	ErrorCode     string `json:"error_code,omitempty"` // provider/transport classification, not a secret
@@ -39,6 +40,7 @@ CREATE TABLE IF NOT EXISTS llm_usage (
     model          TEXT,
     profile_name   TEXT,
     latency_ms     INTEGER,
+    queue_ms       INTEGER NOT NULL DEFAULT 0,
     ttft_ms        INTEGER,
     max_idle_ms    INTEGER,
     error_code     TEXT NOT NULL DEFAULT '',
@@ -48,6 +50,7 @@ CREATE TABLE IF NOT EXISTS llm_usage (
     cache_write    INTEGER NOT NULL DEFAULT 0,
     status         TEXT
 );
+ALTER TABLE llm_usage ADD COLUMN IF NOT EXISTS queue_ms INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE llm_usage ADD COLUMN IF NOT EXISTS ttft_ms INTEGER;
 ALTER TABLE llm_usage ADD COLUMN IF NOT EXISTS max_idle_ms INTEGER;
 ALTER TABLE llm_usage ADD COLUMN IF NOT EXISTS error_code TEXT NOT NULL DEFAULT '';
@@ -80,10 +83,10 @@ func (d *DB) InsertLLMUsage(u *LLMUsage) error {
 		expID = u.ExplorationID
 	}
 	_, err := d.Exec(`
-INSERT INTO llm_usage(task_id, exploration_id, worker, model, profile_name, latency_ms, ttft_ms, max_idle_ms, error_code, input_tokens, output_tokens, cache_read, cache_write, status)
-VALUES (NULLIF($1,''),$2,NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
+INSERT INTO llm_usage(task_id, exploration_id, worker, model, profile_name, latency_ms, queue_ms, ttft_ms, max_idle_ms, error_code, input_tokens, output_tokens, cache_read, cache_write, status)
+VALUES (NULLIF($1,''),$2,NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
 		u.TaskID, expID, u.Worker, u.Model, u.ProfileName,
-		u.LatencyMs, u.TTFTMs, u.MaxIdleMs, u.ErrorCode, u.InputTokens, u.OutputTokens, u.CacheRead, u.CacheWrite, u.Status)
+		u.LatencyMs, u.QueueMs, u.TTFTMs, u.MaxIdleMs, u.ErrorCode, u.InputTokens, u.OutputTokens, u.CacheRead, u.CacheWrite, u.Status)
 	return err
 }
 

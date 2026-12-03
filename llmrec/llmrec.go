@@ -154,14 +154,15 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 
 	return func(yield func(llm.StreamEvent, error) bool) {
 		var (
-			textBuf     strings.Builder
-			thinkingBuf strings.Builder
-			usage       llm.Usage
-			stopReason  string
-			streamErr   error
-			firstEvent  time.Time
-			lastEvent   time.Time
-			maxIdle     time.Duration
+			textBuf          strings.Builder
+			thinkingBuf      strings.Builder
+			usage            llm.Usage
+			stopReason       string
+			streamErr        error
+			firstStreamEvent time.Time
+			firstEvent       time.Time
+			lastEvent        time.Time
+			maxIdle          time.Duration
 		)
 
 		finished := false
@@ -179,8 +180,12 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 			if !firstEvent.IsZero() {
 				ttftMs = int(firstEvent.Sub(start).Milliseconds())
 			}
+			queueMs := 0
+			if !firstStreamEvent.IsZero() {
+				queueMs = int(firstStreamEvent.Sub(start).Milliseconds())
+			}
 			// Lightweight metering row — always written.
-			r.recordUsage(taskID, expID, worker, usage, latencyMs, ttftMs, int(maxIdle.Milliseconds()), llmErrorCode(err), status)
+			r.recordUsage(taskID, expID, worker, usage, latencyMs, queueMs, ttftMs, int(maxIdle.Milliseconds()), llmErrorCode(err), status)
 			// Heavy trace row — only when body recording is on.
 			if recordBodies {
 				r.record(req, session, taskID, worker, reqBody, capt, start, textBuf.String(), thinkingBuf.String(), usage, stopReason, err)
@@ -202,6 +207,9 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 				if gap := now.Sub(lastEvent); gap > maxIdle {
 					maxIdle = gap
 				}
+			}
+			if firstStreamEvent.IsZero() {
+				firstStreamEvent = now
 			}
 			if firstEvent.IsZero() && isContentStreamEvent(ev.Type) {
 				firstEvent = now
@@ -269,7 +277,7 @@ func (r *Recorder) Complete(ctx context.Context, req llm.CompletionRequest) (llm
 		status = "error"
 	}
 	latencyMs := int(time.Since(start).Milliseconds())
-	r.recordUsage(taskID, expID, worker, usage, latencyMs, latencyMs, 0, llmErrorCode(err), status)
+	r.recordUsage(taskID, expID, worker, usage, latencyMs, 0, latencyMs, 0, llmErrorCode(err), status)
 	if recordBodies {
 		r.record(req, session, taskID, worker, reqBody, capt, start, msg.Text(), thinkingText(msg), usage, stopReason, err)
 	}
@@ -327,7 +335,7 @@ func llmErrorCode(err error) string {
 
 // recordUsage appends one lightweight metering row to llm_usage (no bodies). Skips
 // zero-token calls with no model, which carry nothing worth metering.
-func (r *Recorder) recordUsage(taskID string, expID int64, worker string, usage llm.Usage, latencyMs, ttftMs, maxIdleMs int, errorCode, status string) {
+func (r *Recorder) recordUsage(taskID string, expID int64, worker string, usage llm.Usage, latencyMs, queueMs, ttftMs, maxIdleMs int, errorCode, status string) {
 	if r.usageSink == nil {
 		return
 	}
@@ -342,6 +350,7 @@ func (r *Recorder) recordUsage(taskID string, expID int64, worker string, usage 
 		Model:         r.model,
 		ProfileName:   r.prof,
 		LatencyMs:     latencyMs,
+		QueueMs:       queueMs,
 		TTFTMs:        ttftMs,
 		MaxIdleMs:     maxIdleMs,
 		ErrorCode:     errorCode,

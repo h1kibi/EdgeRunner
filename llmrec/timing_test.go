@@ -85,6 +85,9 @@ func TestStreamRecordsTTFTAndMaxIdle(t *testing.T) {
 	if got.TTFTMs < 90 || got.TTFTMs > 400 {
 		t.Fatalf("ttft_ms=%d want ~110 (first content event)", got.TTFTMs)
 	}
+	if got.QueueMs < 20 || got.QueueMs > 400 || got.QueueMs > got.TTFTMs {
+		t.Fatalf("queue_ms=%d ttft_ms=%d", got.QueueMs, got.TTFTMs)
+	}
 	if got.MaxIdleMs < 50 || got.MaxIdleMs > 400 {
 		t.Fatalf("max_idle_ms=%d want ~70", got.MaxIdleMs)
 	}
@@ -107,7 +110,7 @@ func TestStreamWithoutContentEventsUsesTotalLatency(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if got.MaxIdleMs != 0 || got.TTFTMs != got.LatencyMs || got.LatencyMs < 20 {
+	if got.MaxIdleMs != 0 || got.QueueMs == 0 || got.TTFTMs != got.LatencyMs || got.LatencyMs < 20 {
 		t.Fatalf("usage=%+v", got)
 	}
 }

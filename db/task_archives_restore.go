@@ -417,6 +417,9 @@ func insertArchiveRows(tx *sql.Tx, table string, raw json.RawMessage) error {
 			if len(row["error_code"]) == 0 || string(row["error_code"]) == "null" {
 				row["error_code"] = json.RawMessage(`""`)
 			}
+			if len(row["queue_ms"]) == 0 || string(row["queue_ms"]) == "null" {
+				row["queue_ms"] = json.RawMessage(`0`)
+			}
 		}
 		var err error
 		raw, err = json.Marshal(rows)
