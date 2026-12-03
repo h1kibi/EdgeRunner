@@ -1601,9 +1601,14 @@ CREATE TABLE IF NOT EXISTS task_footholds (
     health_note    TEXT NOT NULL DEFAULT '',
     source_fact_id BIGINT,
     created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
-    UNIQUE (task_id, asset_id, kind, pivot_name)
+    updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- Keep one active instance per pivot name, but retain superseded instances for
+-- same-address container rebuilds.
+ALTER TABLE task_footholds DROP CONSTRAINT IF EXISTS task_footholds_task_id_asset_id_kind_pivot_name_key;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_footholds_active_pivot
+    ON task_footholds(task_id, asset_id, kind, pivot_name)
+    WHERE state IN ('active','degraded');
 ALTER TABLE task_footholds ADD COLUMN IF NOT EXISTS self_ips JSONB NOT NULL DEFAULT '[]';
 ALTER TABLE task_footholds ADD COLUMN IF NOT EXISTS gateway_ips JSONB NOT NULL DEFAULT '[]';
 ALTER TABLE task_footholds ADD COLUMN IF NOT EXISTS instance_epoch BIGINT NOT NULL DEFAULT 0;

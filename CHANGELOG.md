@@ -37,7 +37,8 @@
   归档任务工作区/会话转录/二进制产物也会按已知密钥做二次脱敏；SSH 普通认证失败不再误标为“不支持认证方式”；
   HTTP 桥与 SSH 入口指纹分别纳入实际 ping 响应/主机公钥，同址重建可归档旧实例；`TargetHealth` 按
   `task:<id>:via:fh:<id>` 分开同址异实例的工时；SSH 通过 `ClientAuthCallback.AllowedMethods` 区分“口令被拒”和
-  “服务端不接受口令”；硬让位仅在任务仍有未覆盖资产时阻断；`llm_usage.queue_ms` 记录首事件排队、`ttft_ms` 记录首内容；
+  “服务端不接受口令”；目标软/硬让位同时要求连续无推进棒数与累计工时（2 棒/1800 秒软，4 棒/5400 秒硬），
+  且仅在任务仍有未覆盖资产时硬阻断；`llm_usage.queue_ms` 记录首事件排队、`ttft_ms` 记录首内容；
   流式调用增加 2 分钟无事件看门狗：提交前可安全重试，提交后只报 `stream idle` 不重放；
   `pass^k`/`Pass@k` 改为按 k 子集计算并拒绝不足 `N` 轮的组；L3 向导默认写入 `.env.l3`。
 - **L3 基准报告（`internal/bench`、`cmd/artex-bench`）**：新增 `pass^k`/`Pass@k`、flags 中位数与极差、每有效交付 Token/Worker 秒、

@@ -105,6 +105,44 @@ func TestUpsertTaskFootholdReactivatesSameName(t *testing.T) {
 	}
 }
 
+func TestSamePivotNameKeepsSupersededInstance(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	task, assetID := newFootholdCredentialTestTask(t, d, "foothold-history")
+	defer d.DeleteTask(task.ID)
+	base := TaskFoothold{
+		TaskID: task.ID, AssetID: assetID, Kind: "ssh", Privilege: "user", PivotName: "same",
+		InternalNICs: []InternalNIC{{CIDR: "10.1.0.7/32", Source: "probed"}},
+		State:        "active", InstanceEpoch: 1, EntryFingerprint: "old",
+	}
+	if _, err := d.UpsertTaskFoothold(base); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.SupersedeTaskFootholdsForAsset(task.ID, assetID, "same", "new"); err != nil {
+		t.Fatal(err)
+	}
+	next := base
+	next.InstanceEpoch = 2
+	next.EntryFingerprint = "new"
+	if _, err := d.UpsertTaskFoothold(next); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := d.ListTaskFootholds(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	states := map[string]int{}
+	for _, row := range rows {
+		states[row.State]++
+	}
+	if states["superseded"] != 1 || states["active"] != 1 {
+		t.Fatalf("same-name history = %+v rows=%+v", states, rows)
+	}
+}
+
 func TestTaskFootholdLifecycle(t *testing.T) {
 	d, err := Open(testDSN(t))
 	if err != nil {

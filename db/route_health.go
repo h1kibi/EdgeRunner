@@ -339,16 +339,17 @@ func (s *ExplorationStore) NodesOutsideRoute(routeID int64, nodeIDs []int64) (bo
 // everything else the anchor IP, then root domain, then domain. Intents without
 // any anchor fall into "unowned" so their effort is not silently dropped.
 type TargetHealth struct {
-	TargetKey               string  `json:"target_key"`
-	InstanceKey             string  `json:"instance_key,omitempty"`
-	WorkerSeconds           int64   `json:"worker_seconds"`
-	WorkerShare             float64 `json:"worker_share"`
-	FinishedIntents         int     `json:"finished_intents"`
-	Routes                  int     `json:"routes"`
-	RunsSinceLastProductive int     `json:"runs_since_last_productive"`
-	HumanInvolved           bool    `json:"human_involved"`
-	State                   string  `json:"state"`
-	Reason                  string  `json:"reason,omitempty"`
+	TargetKey                        string  `json:"target_key"`
+	InstanceKey                      string  `json:"instance_key,omitempty"`
+	WorkerSeconds                    int64   `json:"worker_seconds"`
+	WorkerSecondsSinceLastProductive int64   `json:"worker_seconds_since_last_productive"`
+	WorkerShare                      float64 `json:"worker_share"`
+	FinishedIntents                  int     `json:"finished_intents"`
+	Routes                           int     `json:"routes"`
+	RunsSinceLastProductive          int     `json:"runs_since_last_productive"`
+	HumanInvolved                    bool    `json:"human_involved"`
+	State                            string  `json:"state"`
+	Reason                           string  `json:"reason,omitempty"`
 }
 
 const (
@@ -473,11 +474,12 @@ SELECT DISTINCT w.intent_id FROM watchdog_requests w
 	}
 
 	type group struct {
-		health   TargetHealth
-		routes   map[int64]bool
-		lastPro  int64
-		runs     int
-		workerMS int64
+		health      TargetHealth
+		routes      map[int64]bool
+		lastPro     int64
+		runs        int
+		workerMS    int64
+		workerSince int64
 	}
 	groups := map[string]*group{}
 	var totalWorkerMS int64
@@ -514,20 +516,22 @@ SELECT DISTINCT w.intent_id FROM watchdog_requests w
 			case "done", "blocked", "exhausted", "stopped":
 				if it.id > g.lastPro {
 					g.health.RunsSinceLastProductive++
+					g.workerSince += it.workerMS
 				}
 			}
 		}
 		g.health.WorkerSeconds = g.workerMS / 1000
+		g.health.WorkerSecondsSinceLastProductive = g.workerSince / 1000
 		if totalWorkerMS > 0 {
 			g.health.WorkerShare = float64(g.workerMS) / float64(totalWorkerMS)
 		}
 		g.health.State = TargetStateActive
-		if g.health.RunsSinceLastProductive >= 4 {
+		if g.health.RunsSinceLastProductive >= 4 && g.health.WorkerSecondsSinceLastProductive >= 5400 {
 			g.health.State = TargetStateParked
-			g.health.Reason = fmt.Sprintf("连续 %d 棒无目标级推进", g.health.RunsSinceLastProductive)
-		} else if g.health.RunsSinceLastProductive >= 2 {
+			g.health.Reason = fmt.Sprintf("连续 %d 棒无目标级推进且累计 %d 秒", g.health.RunsSinceLastProductive, g.health.WorkerSecondsSinceLastProductive)
+		} else if g.health.RunsSinceLastProductive >= 2 && g.health.WorkerSecondsSinceLastProductive >= 1800 {
 			g.health.State = TargetStateSoft
-			g.health.Reason = fmt.Sprintf("连续 %d 棒无目标级推进，新意图需声明未测假设", g.health.RunsSinceLastProductive)
+			g.health.Reason = fmt.Sprintf("连续 %d 棒无目标级推进且累计 %d 秒，新意图需声明未测假设", g.health.RunsSinceLastProductive, g.health.WorkerSecondsSinceLastProductive)
 		}
 		out = append(out, g.health)
 	}

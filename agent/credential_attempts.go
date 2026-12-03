@@ -127,15 +127,16 @@ func (t *ToolSet) targetHealthOverview(limit int) []map[string]any {
 	out := make([]map[string]any, 0, limit)
 	for _, target := range targets {
 		item := map[string]any{
-			"target":                     target.TargetKey,
-			"worker_seconds":             target.WorkerSeconds,
-			"worker_share":               target.WorkerShare,
-			"finished_intents":           target.FinishedIntents,
-			"routes":                     target.Routes,
-			"runs_since_last_productive": target.RunsSinceLastProductive,
-			"human_involved":             target.HumanInvolved,
-			"state":                      target.State,
-			"reason":                     target.Reason,
+			"target":                               target.TargetKey,
+			"worker_seconds":                       target.WorkerSeconds,
+			"worker_seconds_since_last_productive": target.WorkerSecondsSinceLastProductive,
+			"worker_share":                         target.WorkerShare,
+			"finished_intents":                     target.FinishedIntents,
+			"routes":                               target.Routes,
+			"runs_since_last_productive":           target.RunsSinceLastProductive,
+			"human_involved":                       target.HumanInvolved,
+			"state":                                target.State,
+			"reason":                               target.Reason,
 		}
 		if target.InstanceKey != "" {
 			item["instance"] = target.InstanceKey

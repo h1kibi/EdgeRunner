@@ -236,7 +236,8 @@ func (d *DB) UpsertTaskFoothold(in TaskFoothold) (TaskFoothold, error) {
 	var id int64
 	var stored, storedSelf, storedGateway []byte
 	err = tx.QueryRow(`SELECT id, internal_nics, self_ips, gateway_ips FROM task_footholds
-WHERE task_id=$1 AND asset_id=$2 AND kind=$3 AND pivot_name=$4 FOR UPDATE`,
+WHERE task_id=$1 AND asset_id=$2 AND kind=$3 AND pivot_name=$4
+  AND state IN ('active','degraded') FOR UPDATE`,
 		in.TaskID, in.AssetID, in.Kind, in.PivotName).Scan(&id, &stored, &storedSelf, &storedGateway)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
@@ -384,7 +385,7 @@ func (d *DB) UpdateTaskFootholdState(taskID int64, pivotName, state, healthNote 
 	res, err := d.Exec(`UPDATE task_footholds SET state=$3, health_note=$4,
 last_verified_at=CASE WHEN $3 IN ('active','degraded') THEN now() ELSE last_verified_at END,
 updated_at=now()
-WHERE task_id=$1 AND pivot_name=$2`, taskID, pivotName, state, healthNote)
+WHERE task_id=$1 AND pivot_name=$2 AND state IN ('active','degraded')`, taskID, pivotName, state, healthNote)
 	if err != nil {
 		return err
 	}
@@ -426,12 +427,14 @@ func (d *DB) SupersedeTaskFootholdsForAsset(taskID, assetID int64, exceptPivot, 
 	fingerprint = strings.TrimSpace(fingerprint)
 	query := `UPDATE task_footholds
 SET state='superseded', health_note='入口实例已更新，旧立足点归档', updated_at=now()
-WHERE task_id=$1 AND asset_id=$2 AND state IN ('active','degraded') AND pivot_name <> $3`
+WHERE task_id=$1 AND asset_id=$2 AND state IN ('active','degraded')
+  AND (pivot_name <> $3`
 	args := []any{taskID, assetID, strings.TrimSpace(exceptPivot)}
 	if fingerprint != "" {
-		query += ` AND (entry_fingerprint = '' OR entry_fingerprint <> $4)`
+		query += ` OR (pivot_name = $3 AND (entry_fingerprint = '' OR entry_fingerprint <> $4))`
 		args = append(args, fingerprint)
 	}
+	query += `)`
 	res, err := d.Exec(query, args...)
 	if err != nil {
 		return 0, err

@@ -118,7 +118,7 @@ func TestL2DockerLab(t *testing.T) {
 		state[row.PivotName] = row.State
 	}
 	if state["lab-auto"] != "superseded" || state["lab-auto-rebuilt"] != "active" {
-		t.Fatalf("foothold supersede failed: %+v", state)
+		t.Fatalf("foothold supersede failed: %+v rows=%+v", state, rows)
 	}
 }
 

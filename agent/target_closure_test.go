@@ -204,6 +204,9 @@ func TestAddIntentTargetHealthSoftGate(t *testing.T) {
 		if err := store.SetNodeState(id, "done"); err != nil {
 			t.Fatal(err)
 		}
+		if _, err := d.Exec(`UPDATE exploration_nodes SET worker_ms=1000000 WHERE id=$1`, id); err != nil {
+			t.Fatal(err)
+		}
 	}
 	health, err := store.TargetHealthAll()
 	if err != nil || len(health) != 1 || health[0].State != db.TargetStateSoft {
