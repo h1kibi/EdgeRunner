@@ -15,9 +15,15 @@
   八进制、十六进制及 IPv4-mapped IPv6 统一归一化为标准 IPv4；支持任务级 `auto_pivot_scope`（健康立足点可达私网自动探测）与
   `pivot_cloud_metadata`（远端云元数据受控放行）开关；`assets` 与 `task_scope` 新增 `network_zone` 与 `via_asset_id`，隔离不同任务的私网同址资产。
 - **跳板内网预授权范围与凭据脱敏（`task_authorized_cidrs`、`internal/egress`、`agent`）**：新增任务级预授权 CIDR 台账与
-  `/api/tasks/{id}/authorized-cidrs` 接口，任务详情可维护内网范围；无 `allow` 规则时，跳板请求必须落在预授权范围且命中当前立足点可达观测，
-  回环、控制面端口、云元数据与显式阻断规则仍优先拒绝。任务描述中的显式令牌与已加载凭据密钥在活动记录、工具入参与工具结果落盘前统一脱敏，
-  避免明文密钥在审计与回放中扩散。
+  `/api/tasks/{id}/authorized-cidrs` 接口，任务创建、任务模板与任务详情均可维护内网范围；直连与跳板共用同一包络判定，无 `allow` 规则时
+  目标必须落在预授权范围内，开启自动范围时跳板还需命中当前立足点观测；回环、控制面端口、云元数据与显式阻断规则仍优先拒绝。
+  任务描述中的显式令牌与已加载凭据密钥在活动记录、工具入参与工具结果落盘前统一脱敏，避免明文密钥在审计与回放中扩散。
+- **立足点实例生命周期与网络命名空间（`task_footholds`、`assets.via_foothold_id`）**：新增 `instance_epoch`、`entry_fingerprint`、
+  `last_verified_at` 与 `expired`/`superseded` 状态；跳板会话关闭、连续故障与入口指纹变化同步归档旧实例，`net_probe`、`http_request(pivot)`、
+  `insert_assets(via_pivot)`、`db_inspect` 与 `foothold_report` 的私网资产统一绑定 `task:<id>:via:fh:<foothold_id>` 命名空间。
+- **目标级有效推进闸门与路由健康口径统一（`target_closures`、`route_health`、`llm_usage`）**：路线让位改用
+  `objective_milestone` 计数与工时，次级发现不再刷新停滞；`TargetHealth` 输出 `active/soft/parked/closed` 状态并在 `add_intent` 前
+  执行软预警降权与硬阻断，任务收口目标禁止重复派发；`llm_usage` 增加首包、流空闲与总量分段，为供应商容错提供依据。
 - **任务级加密凭据账本与同族目标配对（`internal/vault`、`task_credentials`）**：采用 XChaCha20-Poly1305 加密存储任务凭据，模型上下文、
   活动记录与 REST 接口仅暴露 `credential_id`、角色、`secret_hint` 与健康状态，支持登录失败计数、冷却期与冻结熔断；新增 `session_login`
   凭据提交工具、同组件指纹候选资产配对及 `/api/tasks/{id}/credentials` 增删查接口。
@@ -80,8 +86,10 @@
   `/mnt/<drive>/...` 写法统一归一到工作目录相对路径。
 - **三图按角色投影**：`Planner` 唤醒预取改用 `plannerOverviewData()`，在 `graphOverviewData()` 快照上补齐单行路线账本、
   未测目标样本、可复用凭据与同组件指纹候选资产，序列化体积硬上限 `12,288` 字节并按固定顺序裁剪；`Worker` 启动消息
-  改用 `renderWorkerTacticalContext`，只带任务目标、人工提示、锚定资产局部事实与可复用凭据，截断到 `4 KB`。
+  改用 `renderWorkerTacticalContext`，只带任务目标、人工提示、锚定资产局部事实与可复用凭据，截断到 `2 KB` 以内。
   `graph_overview` 工具处理器与跨任务编排的 `get_task_graph` 读取同一投影，远端任务视图同样受该上限约束。
+  Worker 战术上下文进一步压缩到 `1,800` 字节，并在立足点行内附带真实 `transport_mode`/`supports_streaming`/`health_status`
+  与任务近期的 WAF/429 归因，避免把 oneshot 或未验证桥接误当长时间流式通道。
 - **路线双层止损**：`db.RouteHealth` 增加 `runs_since_finding`、`worker_seconds` 与 `autonomy_status`
   （`active`/`suspended_dry`/`parked_stagnant`）；接续同一路线时依次裁决连续两棒无产出挂起、连续四棒无新漏洞
   （或两棒满 40 分钟）且仍有未测目标的冷却让位；跨路线重激活要求外部凭据/提权事实或与路线共享目标资产；

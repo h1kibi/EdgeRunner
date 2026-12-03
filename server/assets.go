@@ -446,6 +446,27 @@ func (s *Server) deleteAssets(w http.ResponseWriter, r *http.Request) {
 // POST /api/assets
 // =====================================================================
 
+// footholdZoneForPivot maps a task foothold name to the asset zone and ledger
+// ids. An unknown/empty pivot leaves the default zone; the asset is then handled
+// like any other API insert.
+func (s *Server) footholdZoneForPivot(taskID int64, pivotName string) (zone string, viaAssetID, viaFootholdID int64) {
+	pivotName = strings.TrimSpace(pivotName)
+	if s == nil || s.m == nil || s.m.pg == nil || taskID <= 0 || pivotName == "" {
+		return "", 0, 0
+	}
+	rows, err := s.m.pg.ListTaskFootholds(taskID)
+	if err != nil {
+		return "", 0, 0
+	}
+	for _, row := range rows {
+		if row.PivotName != pivotName || row.ID <= 0 {
+			continue
+		}
+		return fmt.Sprintf("task:%d:via:fh:%d", taskID, row.ID), row.AssetID, row.ID
+	}
+	return "", 0, 0
+}
+
 func (s *Server) insertAssets(w http.ResponseWriter, r *http.Request) {
 	as := s.assetStore()
 	if as == nil {
@@ -486,6 +507,8 @@ func (s *Server) insertAssets(w http.ResponseWriter, r *http.Request) {
 			// endpoint
 			Method string           `json:"method"`
 			Params []map[string]any `json:"params"`
+			// foothold binding
+			ViaPivot string `json:"via_pivot"`
 		} `json:"assets"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -508,13 +531,18 @@ func (s *Server) insertAssets(w http.ResponseWriter, r *http.Request) {
 	for i, a := range req.Assets {
 		var id int64
 		var err error
+		zone, viaAssetID, viaFootholdID := s.footholdZoneForPivot(req.TaskID, a.ViaPivot)
+		if strings.TrimSpace(a.ViaPivot) != "" && viaFootholdID == 0 {
+			errs = append(errs, errEntry{Index: i, Error: "跳板 " + a.ViaPivot + " 不存在或不属于该任务"})
+			continue
+		}
 		switch a.Type {
 		case "root_domain":
-			id, err = as.UpsertRootDomain(db.UpsertRootDomainReq{Domain: a.Domain, ICP: a.ICP, TaskID: req.TaskID})
+			id, err = as.UpsertRootDomain(db.UpsertRootDomainReq{Domain: a.Domain, ICP: a.ICP, TaskID: req.TaskID, NetworkZone: zone, ViaAssetID: viaAssetID, ViaFootholdID: viaFootholdID})
 		case "ip":
-			id, err = as.UpsertIP(db.UpsertIPReq{IP: a.IP, BoundDomains: a.BoundDomains, OpenPorts: a.OpenPorts, TaskID: req.TaskID})
+			id, err = as.UpsertIP(db.UpsertIPReq{IP: a.IP, BoundDomains: a.BoundDomains, OpenPorts: a.OpenPorts, TaskID: req.TaskID, NetworkZone: zone, ViaAssetID: viaAssetID, ViaFootholdID: viaFootholdID})
 		case "subdomain":
-			id, err = as.UpsertSubdomain(db.UpsertSubdomainReq{Domain: a.Domain, RecordType: a.RecordType, RecordValue: a.RecordValue, ICP: a.ICP, TaskID: req.TaskID})
+			id, err = as.UpsertSubdomain(db.UpsertSubdomainReq{Domain: a.Domain, RecordType: a.RecordType, RecordValue: a.RecordValue, ICP: a.ICP, TaskID: req.TaskID, NetworkZone: zone, ViaAssetID: viaAssetID, ViaFootholdID: viaFootholdID})
 		case "app":
 			id, err = as.UpsertApp(db.UpsertAppReq{Name: a.AppName, BundleID: a.BundleID, Category: a.Category, Description: a.Description, ICP: a.AppICP, TaskID: req.TaskID})
 		case "service":
@@ -523,16 +551,16 @@ func (s *Server) insertAssets(w http.ResponseWriter, r *http.Request) {
 				if svcIP == "" {
 					svcIP = a.IP
 				}
-				id, err = as.UpsertHTTPService(db.UpsertHTTPServiceReq{URL: a.URL, Technologies: a.Technologies, StatusCode: a.StatusCode, ContentLength: a.ContentLength, PageTitle: a.PageTitle, FaviconMMH3: a.FaviconMMH3, Auth: a.Auth, IP: svcIP, TaskID: req.TaskID})
+				id, err = as.UpsertHTTPService(db.UpsertHTTPServiceReq{URL: a.URL, Technologies: a.Technologies, StatusCode: a.StatusCode, ContentLength: a.ContentLength, PageTitle: a.PageTitle, FaviconMMH3: a.FaviconMMH3, Auth: a.Auth, IP: svcIP, TaskID: req.TaskID, NetworkZone: zone, ViaAssetID: viaAssetID, ViaFootholdID: viaFootholdID})
 			} else {
-				id, err = as.UpsertOtherService(db.UpsertOtherServiceReq{Domain: a.Domain, IP: a.IP, Port: a.Port, ServiceName: a.ServiceName, Auth: a.Auth, TaskID: req.TaskID})
+				id, err = as.UpsertOtherService(db.UpsertOtherServiceReq{Domain: a.Domain, IP: a.IP, Port: a.Port, ServiceName: a.ServiceName, Auth: a.Auth, TaskID: req.TaskID, NetworkZone: zone, ViaAssetID: viaAssetID, ViaFootholdID: viaFootholdID})
 			}
 		case "endpoint":
 			svcIP := a.ServiceIP
 			if svcIP == "" {
 				svcIP = a.IP
 			}
-			id, err = as.UpsertEndpoint(db.UpsertEndpointReq{URL: a.URL, Method: a.Method, Params: a.Params, IP: svcIP, TaskID: req.TaskID})
+			id, err = as.UpsertEndpoint(db.UpsertEndpointReq{URL: a.URL, Method: a.Method, Params: a.Params, IP: svcIP, TaskID: req.TaskID, NetworkZone: zone, ViaAssetID: viaAssetID, ViaFootholdID: viaFootholdID})
 		default:
 			errs = append(errs, errEntry{Index: i, Error: "unknown type: " + a.Type})
 			continue

@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -61,16 +62,19 @@ type WebSearchOpts struct {
 
 // TaskRuntimeServices carries server-managed runtime subsystems for one task run.
 type TaskRuntimeServices struct {
-	Pivots             *pivot.Manager
-	Credentials        CredentialService
-	Footholds          FootholdStore
-	Egress             *egress.Guard
-	AuthLimiter        *egress.AuthLimiter
-	RawTraffic         RawTrafficRecorder
-	Listeners          *ListenerManager
-	BudgetProgress     func(context.Context) (spent, total float64)
-	OnHTTPResponse     func(u *url.URL, status int, hdr http.Header, body []byte)
-	OnHTTPExfil        func(feature, targetURL string)
+	Pivots         *pivot.Manager
+	Credentials    CredentialService
+	Footholds      FootholdStore
+	Egress         *egress.Guard
+	AuthLimiter    *egress.AuthLimiter
+	RawTraffic     RawTrafficRecorder
+	Listeners      *ListenerManager
+	BudgetProgress func(context.Context) (spent, total float64)
+	OnHTTPResponse func(u *url.URL, status int, hdr http.Header, body []byte, pivot string)
+	OnHTTPExfil    func(feature, targetURL string)
+	// GuardAttributions exposes the task guard's WAF/429 counters to the worker's
+	// tactical context, matching the planner's graph_overview.
+	GuardAttributions  func() map[string]int
 	AutoPivotScope     bool
 	PivotCloudMetadata bool
 }
@@ -103,6 +107,9 @@ func (t *ToolSet) applyTaskRuntime(ctx context.Context, taskID int64) (TaskRunti
 	svc, ok := TaskRuntimeFrom(ctx, taskID)
 	if !ok {
 		return TaskRuntimeServices{}, false
+	}
+	if svc.GuardAttributions != nil {
+		t.SetGuardAttributions(svc.GuardAttributions)
 	}
 	if svc.Pivots != nil {
 		t.SetPivotManager(svc.Pivots)
@@ -592,7 +599,7 @@ func (t *ToolSet) renderWorkerTacticalContext(intent *db.Node) string {
 	if t.ts == nil || intent == nil {
 		return ""
 	}
-	const contentBytes = 3600
+	const contentBytes = 1800
 	var b strings.Builder
 	b.WriteString("\n\n【本棒战术上下文（只读，帮你避免重复劳动）】：")
 	appendLine := func(line string) bool {
@@ -736,6 +743,7 @@ func (t *ToolSet) renderWorkerTacticalContext(intent *db.Node) string {
 		if gateways, ok := f["gateway_ips"].([]string); ok && len(gateways) > 0 {
 			line += " 网关(已降权)=" + strings.Join(gateways, ",")
 		}
+		line += " 通道=" + footholdChannelLabel(f)
 		if !appendLine(line) {
 			break
 		}
@@ -768,6 +776,20 @@ func (t *ToolSet) renderWorkerTacticalContext(intent *db.Node) string {
 			break
 		}
 	}
+	if t.guardAttributions != nil {
+		if attrs := t.guardAttributions(); len(attrs) > 0 {
+			parts := make([]string, 0, len(attrs))
+			for key, count := range attrs {
+				if count > 0 {
+					parts = append(parts, fmt.Sprintf("%s=%d", key, count))
+				}
+			}
+			if len(parts) > 0 {
+				sort.Strings(parts)
+				appendLine("本任务近期防护/限流归因：" + strings.Join(parts, " "))
+			}
+		}
+	}
 	appendLine("登录面纪律：同一登录面最多 3 组默认口令；连续 2 次 401/403 立即停止并等待熔断结束。")
 	b.WriteString("\n如需检索其他资产或更早的线索，按需调用 node_detail 等只读工具；发现跨资产线索直接写入 record_fact，由规划者统一调度。")
 	return truncateUTF8Bytes(b.String(), 4096)
@@ -775,6 +797,31 @@ func (t *ToolSet) renderWorkerTacticalContext(intent *db.Node) string {
 
 // oneLineRunes flattens whitespace and caps a value so a multi-line blob cannot
 // break the tactical block into a wall of text.
+// footholdChannelLabel renders the real transport/capability tags recorded on a
+// foothold, so the worker does not mistake an unverified or oneshot bridge for a
+// streaming channel.
+func footholdChannelLabel(f map[string]any) string {
+	transport, _ := f["transport_mode"].(string)
+	health, _ := f["health_status"].(string)
+	streaming := "unknown"
+	if value, ok := f["supports_streaming"].(bool); ok {
+		if value {
+			streaming = "stream"
+		} else {
+			streaming = "short"
+		}
+	}
+	parts := []string{}
+	if strings.TrimSpace(transport) != "" {
+		parts = append(parts, transport)
+	}
+	parts = append(parts, streaming)
+	if strings.TrimSpace(health) != "" {
+		parts = append(parts, health)
+	}
+	return strings.Join(parts, "/")
+}
+
 func oneLineRunes(s string, n int) string {
 	s = strings.Join(strings.Fields(s), " ")
 	r := []rune(s)
@@ -860,13 +907,15 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	taskDir := ensureRunDir(w.workDir, taskID, 0)
 	tsx.SetArtifactRoots(runDir, taskDir)
 	tsx.SetHTTPConfig(HTTPRequestConfig{
-		Proxy:       traffic.ProxyURLWithTag(w.proxyAddr, taskID, intent.ID),
-		CACert:      w.proxyCACert,
-		CookieDir:   filepath.Join(taskDir, "cookies"),
-		ArtifactDir: runDir,
-		WorkDir:     w.workDir,
-		OnResponse:  rtSvc.OnHTTPResponse,
-		OnExfil:     rtSvc.OnHTTPExfil,
+		Proxy:              traffic.ProxyURLWithTag(w.proxyAddr, taskID, intent.ID),
+		CACert:             w.proxyCACert,
+		CookieDir:          filepath.Join(taskDir, "cookies"),
+		ArtifactDir:        runDir,
+		WorkDir:            w.workDir,
+		OnResponse:         rtSvc.OnHTTPResponse,
+		OnExfil:            rtSvc.OnHTTPExfil,
+		AutoPivotScope:     rtSvc.AutoPivotScope,
+		PivotCloudMetadata: rtSvc.PivotCloudMetadata,
 	})
 	// The run-wide intent is not the current tool action. Do not forward it or
 	// inherit a parent run's background into the action reviewer. The task's own
@@ -895,7 +944,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 				// 资产覆盖度功能关闭时不再累积测试范围(分母)。
 				if coverageEnabled {
 					for _, a := range assets {
-						_ = as.AddAutoScope(taskID, a.Type, a.Domain, a.URL, a.IP)
+						_ = as.AddAutoScope(taskID, a.Type, a.Domain, a.URL, a.IP, "")
 					}
 				}
 			}

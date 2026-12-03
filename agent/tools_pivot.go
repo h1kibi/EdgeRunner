@@ -30,6 +30,7 @@ type FootholdStore interface {
 	UpsertTaskFoothold(in db.TaskFoothold) (db.TaskFoothold, error)
 	ListTaskFootholds(taskID int64) ([]db.TaskFoothold, error)
 	UpdateTaskFootholdState(taskID int64, pivotName, state, healthNote string) error
+	SupersedeTaskFootholdsForAsset(taskID, assetID int64, exceptPivot, fingerprint string) (int64, error)
 	AppendFootholdProbedCIDR(taskID int64, pivotName, cidrStr string) error
 	ListActiveFootholdCIDRs(taskID int64, pivotName string) ([]*net.IPNet, error)
 }
@@ -217,7 +218,14 @@ func (t *ToolSet) recordPivotFoothold(sess *pivot.Session, assetID int64, privil
 	if strings.TrimSpace(privilege) == "" {
 		privilege = "user"
 	}
-	if _, err := t.footholds.UpsertTaskFoothold(dbTaskFoothold(t.taskID, assetID, sess, privilege, targetHint)); err != nil {
+	in := dbTaskFoothold(t.taskID, assetID, sess, privilege, targetHint)
+	if in.EntryFingerprint != "" {
+		if _, err := t.footholds.SupersedeTaskFootholdsForAsset(t.taskID, assetID, sess.Name, in.EntryFingerprint); err != nil {
+			log.Printf("[egress] 立足点归档失败 task_id=%d asset_id=%d", t.taskID, assetID)
+			return err
+		}
+	}
+	if _, err := t.footholds.UpsertTaskFoothold(in); err != nil {
 		log.Printf("[egress] 台账写入失败 task_id=%d session_id=%d", t.taskID, sess.ID)
 		return err
 	}
@@ -232,9 +240,11 @@ func dbTaskFoothold(taskID, assetID int64, sess *pivot.Session, privilege, note 
 	case pivot.ModePortForward:
 		kind = "rce_shell"
 	}
+	fingerprint := strings.TrimSpace(sess.Mode + "|" + sess.TransportMode + "|" + note)
 	return db.TaskFoothold{
 		TaskID: taskID, AssetID: assetID, Kind: kind, Privilege: privilege,
 		PivotName: sess.Name, State: "active", HealthNote: note,
+		InstanceEpoch: sess.StartedAt.UnixNano(), EntryFingerprint: fingerprint,
 	}
 }
 
@@ -361,12 +371,17 @@ func (t *ToolSet) pivotOpen() actool.CoreTool {
 					return actool.Errorf("台账写入失败，未保留会话"), nil
 				}
 				caps := pivotSessionCapabilities(sess)
+				capabilities := []string{"http", "probe"}
+				if caps.SupportsStreaming != nil && *caps.SupportsStreaming {
+					capabilities = []string{"tcp_stream", "http", "probe"}
+				}
 				return jsonResult(map[string]any{
 					"pivot_id":           sess.ID,
 					"name":               sess.Name,
 					"index":              sess.Index,
 					"healthy":            sess.Healthy,
 					"rtt_ms":             sess.RTT.Milliseconds(),
+					"capabilities":       capabilities,
 					"health_status":      caps.HealthStatus,
 					"transport_mode":     caps.TransportMode,
 					"supports_streaming": caps.SupportsStreaming,
@@ -490,7 +505,7 @@ func (t *ToolSet) pivotList() actool.CoreTool {
 			for _, s := range sessions {
 				out = append(out, sessionSummary(s, footholds))
 			}
-			return jsonResult(map[string]any{"pivots": out, "footholds": footholdSummaries(footholds)})
+			return jsonResult(map[string]any{"pivots": out, "footholds": t.footholdSummariesWithCapabilities(footholds)})
 		})
 }
 
@@ -615,24 +630,26 @@ func (t *ToolSet) footholdReport() actool.CoreTool {
 	return writeTool("foothold_report",
 		"记录立足点只读首检结果：self_ips（本机接口地址，禁止当作外部横向目标）、gateway_ips（默认路由网关，资产标记 network_role=gateway 并降权）、interface_cidrs（接口配置观测）与 probed_cidrs（真实响应观测，单地址按 /32 记）。只写观测，不产生任务授权。",
 		obj(map[string]any{
-			"pivot":           str("立足点名称（pivot_open 的 name）"),
-			"self_ips":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "本机接口 IPv4/IPv6 地址"},
-			"gateway_ips":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "默认路由网关地址"},
-			"interface_cidrs": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "接口配置中的 CIDR（仅描述配置，不代表整段可达）"},
-			"probed_cidrs":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "实际收到响应的地址/网段；单个 IPv4 只记 /32"},
-			"note":            str("可选说明，写入 health_note"),
+			"pivot":             str("立足点名称（pivot_open 的 name）"),
+			"self_ips":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "本机接口 IPv4/IPv6 地址"},
+			"gateway_ips":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "默认路由网关地址"},
+			"interface_cidrs":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "接口配置中的 CIDR（仅描述配置，不代表整段可达）"},
+			"probed_cidrs":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "实际收到响应的地址/网段；单个 IPv4 只记 /32"},
+			"note":              str("可选说明，写入 health_note"),
+			"entry_fingerprint": str("入口实例的稳定特征摘要（可选）；与旧台账不同说明容器已重建，旧立足点将归档为 superseded"),
 		}, "pivot"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			if t.footholds == nil || t.taskID <= 0 {
 				return actool.Errorf("foothold_report 需要任务立足点台账；当前运行未配置"), nil
 			}
 			var a struct {
-				Pivot          string   `json:"pivot"`
-				SelfIPs        []string `json:"self_ips"`
-				GatewayIPs     []string `json:"gateway_ips"`
-				InterfaceCIDRs []string `json:"interface_cidrs"`
-				ProbedCIDRs    []string `json:"probed_cidrs"`
-				Note           string   `json:"note"`
+				Pivot            string   `json:"pivot"`
+				SelfIPs          []string `json:"self_ips"`
+				GatewayIPs       []string `json:"gateway_ips"`
+				InterfaceCIDRs   []string `json:"interface_cidrs"`
+				ProbedCIDRs      []string `json:"probed_cidrs"`
+				EntryFingerprint string   `json:"entry_fingerprint"`
+				Note             string   `json:"note"`
 			}
 			if err := json.Unmarshal(in, &a); err != nil {
 				return actool.Errorf("foothold_report 参数不是合法 JSON：" + err.Error()), nil
@@ -667,11 +684,21 @@ func (t *ToolSet) footholdReport() actool.CoreTool {
 			if state == "" {
 				state = "active"
 			}
+			fingerprint := strings.TrimSpace(a.EntryFingerprint)
+			if fingerprint == "" {
+				fingerprint = existing.EntryFingerprint
+			}
+			if fingerprint != "" && fingerprint != existing.EntryFingerprint {
+				if _, err := t.footholds.SupersedeTaskFootholdsForAsset(t.taskID, existing.AssetID, pivot, fingerprint); err != nil {
+					return actool.Errorf("归档旧立足点失败：" + err.Error()), nil
+				}
+			}
 			updated, err := t.footholds.UpsertTaskFoothold(db.TaskFoothold{
 				TaskID: t.taskID, AssetID: existing.AssetID, Kind: existing.Kind,
 				Privilege: existing.Privilege, PivotName: pivot, State: state,
 				HealthNote: strings.TrimSpace(a.Note), SelfIPs: a.SelfIPs,
 				GatewayIPs: a.GatewayIPs, InternalNICs: nics,
+				InstanceEpoch: existing.InstanceEpoch, EntryFingerprint: fingerprint,
 			})
 			if err != nil {
 				return actool.Errorf("写入立足点首检失败：" + err.Error()), nil

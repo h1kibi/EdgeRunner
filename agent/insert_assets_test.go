@@ -490,3 +490,61 @@ func TestMurmur3KnownVector(t *testing.T) {
 		t.Fatal("favicon hash is empty")
 	}
 }
+
+func TestInsertAssetsViaPivotBindsFoothold(t *testing.T) {
+	d := testDB(t)
+	defer d.Close()
+	task, err := d.CreateTask("insert via pivot", "fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(task.ID)
+	assetID, err := d.Assets().UpsertRootDomain(db.UpsertRootDomainReq{
+		Domain: "insert-via.example", TaskID: task.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.UpsertTaskFoothold(db.TaskFoothold{
+		TaskID: task.ID, AssetID: assetID, Kind: "ssh", PivotName: "fh-insert",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ts := NewToolSet(d.Exploration(task.ExplorationID), "worker")
+	ts.SetAssetStore(d.Assets(), d.Companies())
+	ts.SetTaskID(task.ID)
+	ts.SetFootholdStore(d)
+	res := callInsertAssets(t, ts, map[string]any{
+		"assets": []map[string]any{{
+			"type": "ip", "ip": "10.20.30.40", "via_pivot": "fh-insert",
+		}},
+	})
+	if errors, _ := res["errors"].([]any); len(errors) != 0 {
+		t.Fatalf("insert errors: %v", res)
+	}
+	results, _ := res["results"].([]any)
+	if len(results) != 1 {
+		t.Fatalf("results = %v", res)
+	}
+	first, _ := results[0].(map[string]any)
+	id, _ := first["id"].(float64)
+	if id <= 0 {
+		t.Fatalf("asset id missing: %v", res)
+	}
+	rows, err := d.Assets().GetByIDs([]int64{int64(id)})
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("asset = %+v, %v", rows, err)
+	}
+	if rows[0].ViaFootholdID == nil || !strings.Contains(rows[0].NetworkZone, ":via:fh:") {
+		t.Fatalf("asset not bound to foothold: %+v", rows[0])
+	}
+
+	unknown := callInsertAssets(t, ts, map[string]any{
+		"assets": []map[string]any{{
+			"type": "ip", "ip": "10.20.30.41", "via_pivot": "missing",
+		}},
+	})
+	if errs, _ := unknown["errors"].([]any); len(errs) != 1 {
+		t.Fatalf("unknown pivot was accepted: %v", unknown)
+	}
+}

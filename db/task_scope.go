@@ -114,12 +114,14 @@ func (s *AssetStore) upsertTaskScope(ts TaskScope) error {
 // AddAutoScope records the conservative task scope implied by ONE explicitly-inserted
 // asset item (source='auto'). MUST be called only from insertAssets' top-level loop —
 // never from a db-layer side effect (linkHostAssets), so派生资产不会盲目扩大范围。
+// networkZone binds the scope to the foothold instance that observed the asset, so a
+// reused address behind a different container cannot inherit the previous range.
 // Rule: scope granularity follows the asset's own type. taskID<=0 → no-op.
-func (s *AssetStore) AddAutoScope(taskID int64, assetType, domain, rawURL, ip string) error {
+func (s *AssetStore) AddAutoScope(taskID int64, assetType, domain, rawURL, ip, networkZone string) error {
 	if taskID <= 0 {
 		return nil
 	}
-	zone := ResolveAssetNetworkZone("", taskID, 0, domain, ip, rawURL)
+	zone := ResolveAssetNetworkZone(networkZone, taskID, 0, domain, ip, rawURL)
 	add := func(kind, host, netCIDR string) error {
 		return s.upsertTaskScope(TaskScope{
 			TaskID: taskID, Kind: kind, Domain: host, Net: netCIDR, NetworkZone: zone,

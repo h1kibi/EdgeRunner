@@ -643,6 +643,17 @@ func remapArchiveAssetReferences(tables map[string]json.RawMessage, mapping map[
 						row[key] = []string{}
 					}
 				}
+				for key, value := range map[string]any{
+					"instance_epoch":    0,
+					"entry_fingerprint": "",
+				} {
+					if existing, exists := row[key]; !exists || existing == nil {
+						row[key] = value
+					}
+				}
+				if _, exists := row["last_verified_at"]; !exists {
+					row["last_verified_at"] = nil
+				}
 			}
 		}
 		out[table], _ = json.Marshal(rows)

@@ -169,7 +169,7 @@ func TestAddAutoScopeUsesURLIPLiteral(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = d.DeleteTask(task.ID) })
 
-	if err := av2.AddAutoScope(task.ID, "service", "", "http://10.42.7.9:8443/app", ""); err != nil {
+	if err := av2.AddAutoScope(task.ID, "service", "", "http://10.42.7.9:8443/app", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	rows, err := av2.ListTaskScope(task.ID)

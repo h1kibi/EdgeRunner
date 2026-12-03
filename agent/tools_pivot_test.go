@@ -82,6 +82,10 @@ func (f *fakeFootholdStore) UpdateTaskFootholdState(_ int64, name, state, note s
 	return nil
 }
 
+func (f *fakeFootholdStore) SupersedeTaskFootholdsForAsset(int64, int64, string, string) (int64, error) {
+	return 0, nil
+}
+
 func (f *fakeFootholdStore) AppendFootholdProbedCIDR(int64, string, string) error {
 	return nil
 }

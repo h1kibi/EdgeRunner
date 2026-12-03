@@ -80,10 +80,19 @@ type Request struct {
 	AllowBoundedProbe  bool
 }
 
+// 端口探测状态。denied_by_policy 表示出站策略拒绝，探测并未执行。
+const (
+	StateOpen           = "open"
+	StateClosed         = "closed"
+	StateTimeout        = "timeout"
+	StateDeniedByPolicy = "denied_by_policy"
+)
+
 // Result 是单个目标与端口的结构化探测结果。
 type Result struct {
 	Target      string   `json:"target"`
 	Port        int      `json:"port"`
+	State       string   `json:"state"`
 	Open        bool     `json:"open"`
 	Denied      bool     `json:"denied,omitempty"`
 	ConnectMS   int64    `json:"connect_ms,omitempty"`
@@ -233,6 +242,7 @@ func (p *prober) fingerprintOpen(ctx context.Context, results []Result) []Result
 		}
 		probed := p.probeOne(ctx, r.Target, r.Port)
 		probed.Open = true // the batch proved reachability; keep it even if the second dial raced
+		probed.State = StateOpen
 		out[i] = probed
 	}
 	return out
@@ -270,12 +280,14 @@ func (p *prober) probeBatch(ctx context.Context, hosts []string, ports []int, ba
 			}
 		}
 		for _, port := range ports {
-			result := Result{Target: host, Port: port}
+			result := Result{Target: host, Port: port, State: StateClosed}
 			if _, ok := openSet[port]; ok {
 				result.Open = true
+				result.State = StateOpen
 			}
 			if reason, ok := denied[port]; ok {
 				result.Denied = true
+				result.State = StateDeniedByPolicy
 				result.Error = reason
 			}
 			results = append(results, result)
@@ -285,9 +297,10 @@ func (p *prober) probeBatch(ctx context.Context, hosts []string, ports []int, ba
 }
 
 func (p *prober) probeOne(ctx context.Context, host string, port int) Result {
-	result := Result{Target: host, Port: port}
+	result := Result{Target: host, Port: port, State: StateClosed}
 	if err := p.checkGuard(host, port); err != nil {
 		result.Denied = true
+		result.State = StateDeniedByPolicy
 		result.Error = err.Error()
 		return result
 	}
@@ -296,10 +309,12 @@ func (p *prober) probeOne(ctx context.Context, host string, port int) Result {
 	start := time.Now()
 	conn, err := p.dial(dialCtx, host, port)
 	if err != nil {
+		result.State = classifyDialState(err)
 		result.Error = err.Error()
 		return result
 	}
 	result.Open = true
+	result.State = StateOpen
 	result.ConnectMS = time.Since(start).Milliseconds()
 	result.Banner = readBanner(conn, p.bannerSize, p.timeout)
 	_ = conn.Close()
@@ -357,6 +372,24 @@ func (p *prober) checkGuard(host string, port int) error {
 		return fmt.Errorf("出站检查拒绝：%s", decision.Reason)
 	}
 	return nil
+}
+
+// classifyDialState distinguishes a refused port (closed) from a silent/dropped
+// packet (timeout). Any other dial failure is reported as closed: the port did
+// not accept a connection, and the concrete error stays in Result.Error.
+func classifyDialState(err error) string {
+	if err == nil {
+		return StateOpen
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return StateTimeout
+	}
+	lower := strings.ToLower(err.Error())
+	if strings.Contains(lower, "timeout") || strings.Contains(lower, "deadline exceeded") {
+		return StateTimeout
+	}
+	return StateClosed
 }
 
 func (p *prober) dial(ctx context.Context, host string, port int) (net.Conn, error) {

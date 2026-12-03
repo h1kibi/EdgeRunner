@@ -682,6 +682,7 @@ CREATE TABLE IF NOT EXISTS task_templates (
 -- 补旧库(已发版,加列带 IF NOT EXISTS)。
 ALTER TABLE task_templates ADD COLUMN IF NOT EXISTS category_id BIGINT REFERENCES task_categories(id) ON DELETE SET NULL;
 ALTER TABLE task_templates ADD COLUMN IF NOT EXISTS intercept_rules JSONB NOT NULL DEFAULT '[]';
+ALTER TABLE task_templates ADD COLUMN IF NOT EXISTS authorized_cidrs JSONB NOT NULL DEFAULT '[]';
 CREATE INDEX IF NOT EXISTS idx_task_templates_updated ON task_templates(updated_at DESC, id DESC);
 DROP TRIGGER IF EXISTS trg_task_templates_upd ON task_templates;
 CREATE TRIGGER trg_task_templates_upd BEFORE UPDATE ON task_templates
@@ -1596,7 +1597,7 @@ CREATE TABLE IF NOT EXISTS task_footholds (
     gateway_ips    JSONB NOT NULL DEFAULT '[]',
     pivot_name     TEXT NOT NULL DEFAULT '',
     state          TEXT NOT NULL DEFAULT 'active'
-                   CHECK (state IN ('active','degraded','lost')),
+                   CHECK (state IN ('active','degraded','lost','expired','superseded')),
     health_note    TEXT NOT NULL DEFAULT '',
     source_fact_id BIGINT,
     created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -1605,6 +1606,12 @@ CREATE TABLE IF NOT EXISTS task_footholds (
 );
 ALTER TABLE task_footholds ADD COLUMN IF NOT EXISTS self_ips JSONB NOT NULL DEFAULT '[]';
 ALTER TABLE task_footholds ADD COLUMN IF NOT EXISTS gateway_ips JSONB NOT NULL DEFAULT '[]';
+ALTER TABLE task_footholds ADD COLUMN IF NOT EXISTS instance_epoch BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE task_footholds ADD COLUMN IF NOT EXISTS entry_fingerprint TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_footholds ADD COLUMN IF NOT EXISTS last_verified_at TIMESTAMPTZ;
+ALTER TABLE task_footholds DROP CONSTRAINT IF EXISTS task_footholds_state_check;
+ALTER TABLE task_footholds ADD CONSTRAINT task_footholds_state_check
+    CHECK (state IN ('active','degraded','lost','expired','superseded'));
 CREATE INDEX IF NOT EXISTS idx_footholds_task ON task_footholds(task_id, state);
 CREATE INDEX IF NOT EXISTS idx_footholds_asset ON task_footholds(asset_id);
 DROP TRIGGER IF EXISTS trg_task_footholds_upd ON task_footholds;

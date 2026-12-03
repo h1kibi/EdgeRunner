@@ -346,7 +346,16 @@ type TargetHealth struct {
 	Routes                  int     `json:"routes"`
 	RunsSinceLastProductive int     `json:"runs_since_last_productive"`
 	HumanInvolved           bool    `json:"human_involved"`
+	State                   string  `json:"state"`
+	Reason                  string  `json:"reason,omitempty"`
 }
+
+const (
+	TargetStateActive = "active"
+	TargetStateSoft   = "soft"
+	TargetStateParked = "parked"
+	TargetStateClosed = "closed"
+)
 
 type targetIntent struct {
 	id        int64
@@ -358,8 +367,9 @@ type targetIntent struct {
 }
 
 // TargetHealthAll aggregates per-target worker time, finished runs and the tail
-// since the last productive run. It is observational only: no automatic cooling
-// or authorization change is derived from it.
+// since the last TARGET-LEVEL advance. Ordinary findings and observations do not
+// reset the tail; only an objective milestone, a new lateral foothold, or a
+// privilege change does. The resulting state feeds the add_intent soft gate.
 func (s *ExplorationStore) TargetHealthAll() ([]TargetHealth, error) {
 	if s == nil {
 		return nil, nil
@@ -410,9 +420,9 @@ SELECT DISTINCT e.src_id
   FROM exploration_edges e
   JOIN exploration_nodes n ON n.id = e.dst_id
  WHERE e.exploration_id = $1 AND e.rel = $2
-   AND (n.kind = 'finding'
-        OR (n.kind = 'fact' AND COALESCE(n.payload->>'progress_event','') = ANY($3)))`,
-		s.expID, RelYields, HighValueProgressEvents)
+   AND n.kind = 'fact'
+   AND COALESCE(n.payload->>'progress_event','') IN ('objective_milestone','lateral_progress','privilege_change')`,
+		s.expID, RelYields)
 	if err != nil {
 		return nil, err
 	}
@@ -505,7 +515,23 @@ SELECT DISTINCT w.intent_id FROM watchdog_requests w
 		if totalWorkerMS > 0 {
 			g.health.WorkerShare = float64(g.workerMS) / float64(totalWorkerMS)
 		}
+		g.health.State = TargetStateActive
+		if g.health.RunsSinceLastProductive >= 4 {
+			g.health.State = TargetStateParked
+			g.health.Reason = fmt.Sprintf("连续 %d 棒无目标级推进", g.health.RunsSinceLastProductive)
+		} else if g.health.RunsSinceLastProductive >= 2 {
+			g.health.State = TargetStateSoft
+			g.health.Reason = fmt.Sprintf("连续 %d 棒无目标级推进，新意图需声明未测假设", g.health.RunsSinceLastProductive)
+		}
 		out = append(out, g.health)
+	}
+	if closed, cerr := s.closedTargetsForExploration(); cerr == nil {
+		for i := range out {
+			if reason, ok := closed[out[i].TargetKey]; ok {
+				out[i].State = TargetStateClosed
+				out[i].Reason = reason
+			}
+		}
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].WorkerSeconds == out[j].WorkerSeconds {
@@ -513,5 +539,55 @@ SELECT DISTINCT w.intent_id FROM watchdog_requests w
 		}
 		return out[i].WorkerSeconds > out[j].WorkerSeconds
 	})
+	return out, nil
+}
+
+// closedTargetsForExploration returns this exploration's task target closures.
+func (s *ExplorationStore) closedTargetsForExploration() (map[string]string, error) {
+	if s == nil {
+		return map[string]string{}, nil
+	}
+	rows, err := s.db.Query(`
+SELECT closure.target_key, closure.reason
+  FROM target_closures closure
+  JOIN tasks task ON task.id=closure.task_id
+ WHERE task.exploration_id=$1`, s.expID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var key, reason string
+		if err := rows.Scan(&key, &reason); err != nil {
+			return nil, err
+		}
+		out[key] = reason
+	}
+	return out, rows.Err()
+}
+
+// TargetHealthForHosts returns the aggregated health of the target groups named
+// by hosts. Missing groups are absent; the caller treats "no row" as active.
+func (s *ExplorationStore) TargetHealthForHosts(hosts []string) (map[string]TargetHealth, error) {
+	if s == nil || len(hosts) == 0 {
+		return map[string]TargetHealth{}, nil
+	}
+	all, err := s.TargetHealthAll()
+	if err != nil {
+		return nil, err
+	}
+	wanted := make(map[string]bool, len(hosts))
+	for _, host := range hosts {
+		if key := strings.TrimSpace(host); key != "" {
+			wanted[key] = true
+		}
+	}
+	out := make(map[string]TargetHealth, len(wanted))
+	for _, health := range all {
+		if wanted[health.TargetKey] {
+			out[health.TargetKey] = health
+		}
+	}
 	return out, nil
 }

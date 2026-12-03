@@ -52,9 +52,9 @@ func (t *ToolSet) suspendedRouteMessage(routeID int64, effort string, routeAsset
 				"\n 3) 若这是人工盯盘路线，人工可通过 Worker 消息恢复该意图——人工介入的路线不受此限制。",
 			routeID, health.ConsecutiveDryRuns, strings.TrimSpace(effort)), nil
 	}
-	// parked_stagnant：长尾无新 finding 的路线在仍有未测目标时让位。人工路线已在
+	// parked_stagnant：长尾无目标级推进的路线在仍有未测目标时让位。人工路线已在
 	// 上方无条件放行；这里只剩纯自治路线。
-	if health.RunsSinceLastFinding >= 4 || (health.RunsSinceLastFinding >= 2 && health.WorkerSeconds >= 2400) {
+	if health.RunsSinceObjective >= 4 || (health.RunsSinceObjective >= 2 && health.WorkerSecondsSinceObjective >= 5400) {
 		if t.as == nil || t.taskID <= 0 {
 			return false, "", nil // 无资产视图时无法判断空白目标，放行
 		}
@@ -85,11 +85,12 @@ func (t *ToolSet) suspendedRouteMessage(routeID int64, effort string, routeAsset
 			hint = "\n优先探测的空白目标样本：" + strings.Join(labels, "、") + "。"
 		}
 		return true, fmt.Sprintf(
-			"路线 #%d 已进入 parked_stagnant 冷却让位状态：连续 %d 棒没有产出新的确认 finding（累计 %d 棒），"+
+			"路线 #%d 已进入 parked_stagnant 冷却让位状态：连续 %d 棒没有产出新的目标级推进（累计 %d 棒，距上次 objective_milestone %d 棒、%d 秒），"+
 				"而任务范围内仍有 %d 个未测目标资产。该路线继续投入的边际收益低于覆盖空白目标，确定性阻断本次续派。"+
 				"%s\n请改为对 untested_targets_sample 中的空白目标派新意图；若确需重新打开该路线，在 parent_ids 中引用来自该路线之外的凭据/提权事实，或同目标资产的新外部 fact/finding。"+
 				"人工介入的路线不受此限制。",
-			routeID, health.RunsSinceLastFinding, health.TotalRuns, untestedTotal, hint), nil
+			routeID, health.RunsSinceObjective, health.TotalRuns,
+			health.RunsSinceObjective, health.WorkerSecondsSinceObjective, untestedTotal, hint), nil
 	}
 	return false, "", nil
 }

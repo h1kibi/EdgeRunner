@@ -352,6 +352,7 @@ func (m *Manager) OpenWithAuth(ctx context.Context, spec Spec, auth Auth) (*Sess
 
 	rt := newSessionRuntime(driver, token, m.cfg.OnDegraded)
 	caps := sessionCapabilities(driver, spec)
+	healthy := spec.Mode == ModeSSH || spec.Mode == ModePortForward
 	sess := &Session{
 		ID:        atomic.AddInt64(&m.nextID, 1),
 		Index:     int(atomic.AddInt64(&m.nextIdx, 1)),
@@ -360,7 +361,7 @@ func (m *Manager) OpenWithAuth(ctx context.Context, spec Spec, auth Auth) (*Sess
 		ViaPivot:  spec.ViaPivot,
 		LocalURL:  "socks5://" + addr.String(),
 		StartedAt: m.now(),
-		Healthy:   true,
+		Healthy:   healthy,
 		RTT:       rtt,
 
 		HealthStatus:      caps.HealthStatus,

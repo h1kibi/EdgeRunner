@@ -14,14 +14,18 @@ const (
 
 // CheckRequest 描述一次出站请求的保护检查输入。
 type CheckRequest struct {
-	Mode               string // ModeDirect 表示宿主机直连，ModePivot 表示经跳板拨出
-	TaskID             int64
-	Host               string
-	Port               int
-	RawURL             string
-	BlockRules         []db.AssetInterceptRule
-	AllowRules         []db.AssetInterceptRule
-	RuleErr            error
+	Mode       string // ModeDirect 表示宿主机直连，ModePivot 表示经跳板拨出
+	TaskID     int64
+	Host       string
+	Port       int
+	RawURL     string
+	BlockRules []db.AssetInterceptRule
+	AllowRules []db.AssetInterceptRule
+	RuleErr    error
+	// RulesLoaded tells Check that the caller already resolved this task's rules
+	// (direct CONNECT paths do so deliberately). Without it, a task guard with a
+	// rule loader fetches the current rules at request time.
+	RulesLoaded        bool
 	AutoPivotScope     bool
 	PivotCloudMetadata bool
 	FootholdCIDRs      []*net.IPNet
@@ -93,7 +97,7 @@ func NewTaskGuard(loadRules func(int64) ([]db.AssetInterceptRule, []db.AssetInte
 	return g
 }
 
-// SetAuthorizedCIDRsLoader 注入任务预授权内网范围读取器；仅跳板模式使用。
+// SetAuthorizedCIDRsLoader 注入任务预授权内网范围读取器；直连与跳板共用。
 func (g *Guard) SetAuthorizedCIDRsLoader(fn func(taskID int64) ([]*net.IPNet, error)) {
 	g.loadAuthorizedCIDRs = fn
 }
@@ -131,17 +135,16 @@ func (g *Guard) isControlPort(port int) bool {
 
 // Check 按直连或跳板模式执行出站保护检查。
 func (g *Guard) Check(req CheckRequest) Decision {
-	if req.Mode == ModePivot && req.RuleErr == nil && g.loadTaskRules != nil {
-		if req.TaskID <= 0 {
-			return Decision{ReasonCode: ReasonCodeTaskRequired, Reason: "缺少有效任务，已拒绝转发请求"}
-		}
+	if req.Mode == ModePivot && req.TaskID <= 0 && g.loadTaskRules != nil {
+		return Decision{ReasonCode: ReasonCodeTaskRequired, Reason: "缺少有效任务，已拒绝转发请求"}
+	}
+	if !req.RulesLoaded && req.RuleErr == nil && g.loadTaskRules != nil && req.TaskID > 0 {
 		req.BlockRules, req.AllowRules, req.RuleErr = g.loadTaskRules(req.TaskID)
 	}
 	if req.RuleErr != nil {
 		return Decision{ReasonCode: ReasonCodeRuleReadFailed, Reason: "任务拦截规则读取失败，已拒绝出站请求"}
 	}
-	if req.Mode == ModePivot && len(req.AuthorizedCIDRs) == 0 &&
-		req.TaskID > 0 && g.loadAuthorizedCIDRs != nil {
+	if len(req.AuthorizedCIDRs) == 0 && req.TaskID > 0 && g.loadAuthorizedCIDRs != nil {
 		if cidrs, err := g.loadAuthorizedCIDRs(req.TaskID); err == nil {
 			req.AuthorizedCIDRs = cidrs
 		}
@@ -206,6 +209,22 @@ func (g *Guard) checkDirect(req CheckRequest, port int, ip net.IP, ipOK bool, do
 	}
 	if rule, _, ok := db.MatchAssetInterceptRules(req.BlockRules, domains, ips, urls); ok {
 		return Decision{ReasonCode: ReasonCodeBlockRule, Reason: rule.Reason(), RuleID: rule.ID}
+	}
+	// Direct and pivot share one authorization contract: an internal target without
+	// an enabled allow rule must fall inside the task's pre-authorized envelope.
+	// This closes the "direct wide, pivot strict" asymmetry that pushed workers
+	// into hand-rolled port forwards.
+	internalTarget := (ipOK && IsPrivateOrSharedIP(ip)) || isInternalHostname(strings.TrimSpace(req.Host))
+	if internalTarget && req.TaskID > 0 && !db.HasEnabledAssetRule(req.AllowRules) {
+		if len(req.AuthorizedCIDRs) == 0 {
+			return Decision{ReasonCode: ReasonCodeEnvelopeNotConfigured, Reason: "任务未配置预授权内网范围，已拒绝访问内部地址"}
+		}
+		if !ipOK {
+			return Decision{ReasonCode: ReasonCodeEnvelopeNotMatched, Reason: "目标主机名无法与预授权内网 CIDR 匹配；请改用 IP 或配置 allow 规则"}
+		}
+		if !containsCIDR(req.AuthorizedCIDRs, ip) {
+			return Decision{ReasonCode: ReasonCodeEnvelopeNotMatched, Reason: "目标地址不在任务预授权内网范围内，已拒绝访问"}
+		}
 	}
 	if gate := db.EvaluateAssetGate(nil, req.AllowRules, domains, ips, urls); !gate.Allowed {
 		return Decision{ReasonCode: ReasonCodeAllowNotMatched, Reason: gate.Reason}

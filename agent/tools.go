@@ -393,11 +393,11 @@ func (t *ToolSet) httpRequest() actool.CoreTool {
 		}
 		if t.as != nil && t.taskID > 0 {
 			prev := cfg.OnResponse
-			cfg.OnResponse = func(u *url.URL, status int, hdr http.Header, body []byte) {
+			cfg.OnResponse = func(u *url.URL, status int, hdr http.Header, body []byte, pivot string) {
 				if prev != nil {
-					prev(u, status, hdr, body)
+					prev(u, status, hdr, body, pivot)
 				}
-				t.recordDiscoveredHTTPService(u, status, hdr, body)
+				t.recordDiscoveredHTTPService(u, status, hdr, body, pivot)
 			}
 		}
 		cfg.TaskID = t.taskID
@@ -405,6 +405,8 @@ func (t *ToolSet) httpRequest() actool.CoreTool {
 		cfg.Egress = t.guardRef()
 		cfg.AuthLimiter = t.authLimit
 		cfg.RawRecorder = t.rawTraffic
+		cfg.AutoPivotScope = t.autoPivotScope
+		cfg.PivotCloudMetadata = t.pivotCloudMetadata
 		if ri := RunInfoFrom(ctx); ri.IntentID > 0 {
 			cfg.IntentID = ri.IntentID
 		}
@@ -1287,6 +1289,26 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 		payload["auto_forked_from"] = autoForkedFrom
 		payload["parent_ids"] = []int64{autoForkedFrom}
 	}
+	// 目标级软预警：同一目标组连续多次无目标级推进时，非人工意图必须声明新的
+	// 未测假设并降权。硬让位（parked/closed）已由路线守卫与收口检查在前拦截；
+	// 这里只做可解释的降权，不阻断新的验证方向。
+	if t.worker != "human" && t.ts != nil && t.taskID > 0 && len(anchors) > 0 && continuation == nil {
+		if hosts := t.targetHostsForAssets(anchors); len(hosts) > 0 {
+			if healthByHost, herr := t.ts.TargetHealthForHosts(hosts); herr == nil {
+				for _, health := range healthByHost {
+					switch health.State {
+					case db.TargetStateParked:
+						return 0, fmt.Errorf("目标 %s 已因长期无目标级推进进入 parked 状态；请先补充新凭据/新通道或由人工确认后再派", health.TargetKey)
+					case db.TargetStateSoft:
+						if len(parents) == 0 {
+							return 0, fmt.Errorf("目标 %s 已连续 %d 棒无目标级推进；新意图需用 parent_ids 引用本目标的新事实/发现，或换一个未覆盖目标", health.TargetKey, health.RunsSinceLastProductive)
+						}
+						priority = max(priority-2, 1)
+					}
+				}
+			}
+		}
+	}
 	// Build all lineage edges up front; AddIntentWithEdges commits them with the
 	// node, so a failed link can no longer leave an intent without its parents.
 	edges := make([]db.NewEdge, 0, len(parents)+1)
@@ -1306,6 +1328,28 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 		return 0, err
 	}
 	return id, nil
+}
+
+func (t *ToolSet) targetHostsForAssets(ids []int64) []string {
+	if t == nil || t.as == nil || len(ids) == 0 {
+		return nil
+	}
+	rows, err := t.as.GetByIDs(ids)
+	if err != nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	out := make([]string, 0, len(rows))
+	for _, row := range rows {
+		for _, host := range assetClosureHosts(row) {
+			if host == "" || seen[host] {
+				continue
+			}
+			seen[host] = true
+			out = append(out, host)
+		}
+	}
+	return out
 }
 
 // openIntentCapError returns a planner-facing capacity error, or "" when a new

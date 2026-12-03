@@ -32,13 +32,20 @@ type TaskFoothold struct {
 	PivotName    string        `json:"pivot_name"`
 	State        string        `json:"state"`
 	HealthNote   string        `json:"health_note"`
-	SourceFactID *int64        `json:"source_fact_id,omitempty"`
-	CreatedAt    time.Time     `json:"created_at,omitempty"`
-	UpdatedAt    time.Time     `json:"updated_at,omitempty"`
+	// InstanceEpoch and EntryFingerprint detect a reused entry address behind a
+	// rebuilt container. A new epoch/fingerprint supersedes the old row instead of
+	// letting it authorize a different instance.
+	InstanceEpoch    int64      `json:"instance_epoch,omitempty"`
+	EntryFingerprint string     `json:"entry_fingerprint,omitempty"`
+	LastVerifiedAt   *time.Time `json:"last_verified_at,omitempty"`
+	SourceFactID     *int64     `json:"source_fact_id,omitempty"`
+	CreatedAt        time.Time  `json:"created_at,omitempty"`
+	UpdatedAt        time.Time  `json:"updated_at,omitempty"`
 }
 
 const taskFootholdCols = `id, task_id, asset_id, kind, privilege, internal_nics,
- self_ips, gateway_ips, pivot_name, state, health_note, source_fact_id, created_at, updated_at`
+ self_ips, gateway_ips, pivot_name, state, health_note, instance_epoch, entry_fingerprint,
+ last_verified_at, source_fact_id, created_at, updated_at`
 
 func normalizeIPList(ips []string) ([]string, error) {
 	out := make([]string, 0, len(ips))
@@ -160,9 +167,14 @@ func scanTaskFoothold(sc interface{ Scan(...any) error }) (TaskFoothold, error) 
 	var f TaskFoothold
 	var nics, selfIPs, gatewayIPs []byte
 	var fact sql.NullInt64
+	var verified sql.NullTime
 	if err := sc.Scan(&f.ID, &f.TaskID, &f.AssetID, &f.Kind, &f.Privilege, &nics,
-		&selfIPs, &gatewayIPs, &f.PivotName, &f.State, &f.HealthNote, &fact, &f.CreatedAt, &f.UpdatedAt); err != nil {
+		&selfIPs, &gatewayIPs, &f.PivotName, &f.State, &f.HealthNote,
+		&f.InstanceEpoch, &f.EntryFingerprint, &verified, &fact, &f.CreatedAt, &f.UpdatedAt); err != nil {
 		return TaskFoothold{}, err
+	}
+	if verified.Valid {
+		f.LastVerifiedAt = &verified.Time
 	}
 	if len(nics) > 0 {
 		if err := json.Unmarshal(nics, &f.InternalNICs); err != nil {
@@ -230,12 +242,13 @@ WHERE task_id=$1 AND asset_id=$2 AND kind=$3 AND pivot_name=$4 FOR UPDATE`,
 	case errors.Is(err, sql.ErrNoRows):
 		out, err := scanTaskFoothold(tx.QueryRow(`INSERT INTO task_footholds(
  task_id, asset_id, kind, privilege, internal_nics, self_ips, gateway_ips,
- pivot_name, state, health_note, source_fact_id)
-VALUES($1,$2,$3,COALESCE(NULLIF($4,''),'user'),$5,$6,$7,$8,COALESCE(NULLIF($9,''),'active'),$10,$11)
+ pivot_name, state, health_note, instance_epoch, entry_fingerprint, last_verified_at, source_fact_id)
+VALUES($1,$2,$3,COALESCE(NULLIF($4,''),'user'),$5,$6,$7,$8,COALESCE(NULLIF($9,''),'active'),$10,
+       $11,$12,CASE WHEN COALESCE(NULLIF($9,''),'active') IN ('active','degraded') THEN now() END,$13)
 RETURNING `+taskFootholdCols,
 			in.TaskID, in.AssetID, in.Kind, in.Privilege, string(encoded),
 			string(selfEncoded), string(gatewayEncoded), in.PivotName,
-			in.State, in.HealthNote, in.SourceFactID))
+			in.State, in.HealthNote, in.InstanceEpoch, in.EntryFingerprint, in.SourceFactID))
 		if err != nil {
 			return TaskFoothold{}, err
 		}
@@ -275,9 +288,13 @@ RETURNING `+taskFootholdCols,
 	}
 	out, err := scanTaskFoothold(tx.QueryRow(`UPDATE task_footholds SET
  internal_nics=$2, self_ips=$3, gateway_ips=$4, privilege=COALESCE(NULLIF($5,''),privilege),
- source_fact_id=COALESCE($6,source_fact_id), updated_at=now()
+ instance_epoch=CASE WHEN $6 > 0 THEN $6 ELSE instance_epoch END,
+ entry_fingerprint=CASE WHEN NULLIF($7,'') IS NOT NULL THEN $7 ELSE entry_fingerprint END,
+ last_verified_at=CASE WHEN state IN ('active','degraded') THEN now() ELSE last_verified_at END,
+ source_fact_id=COALESCE($8,source_fact_id), updated_at=now()
 WHERE id=$1 RETURNING `+taskFootholdCols,
-		id, string(merged), string(mergedSelf), string(mergedGateway), in.Privilege, in.SourceFactID))
+		id, string(merged), string(mergedSelf), string(mergedGateway), in.Privilege,
+		in.InstanceEpoch, in.EntryFingerprint, in.SourceFactID))
 	if err != nil {
 		return TaskFoothold{}, err
 	}
@@ -308,8 +325,11 @@ func (d *DB) ListTaskFootholds(taskID int64) ([]TaskFoothold, error) {
 	return out, rows.Err()
 }
 
-// ListActiveFootholdCIDRs returns verified host observations for active footholds.
-// An empty pivotName includes every active foothold of the task.
+// ListActiveFootholdCIDRs returns interface and verified host observations for
+// active footholds. An empty pivotName includes every active foothold of the
+// task. Degraded sessions contribute nothing: a channel that just failed must not
+// keep authorizing new lateral targets. Interface CIDRs describe configured
+// reachability; probed CIDRs prove a live response.
 func (d *DB) ListActiveFootholdCIDRs(taskID int64, pivotName string) ([]*net.IPNet, error) {
 	if taskID <= 0 {
 		return nil, nil
@@ -338,7 +358,7 @@ func (d *DB) ListActiveFootholdCIDRs(taskID int64, pivotName string) ([]*net.IPN
 			}
 		}
 		for _, nic := range nics {
-			if nic.Source != "probed" {
+			if nic.Source != "probed" && nic.Source != "interface" && nic.Source != "direct" {
 				continue
 			}
 			_, network, err := net.ParseCIDR(nic.CIDR)
@@ -356,11 +376,13 @@ func (d *DB) ListActiveFootholdCIDRs(taskID int64, pivotName string) ([]*net.IPN
 // UpdateTaskFootholdState records the lifecycle state and its health note.
 func (d *DB) UpdateTaskFootholdState(taskID int64, pivotName, state, healthNote string) error {
 	switch state {
-	case "active", "degraded", "lost":
+	case "active", "degraded", "lost", "expired", "superseded":
 	default:
-		return fmt.Errorf("foothold state %q must be active, degraded or lost", state)
+		return fmt.Errorf("foothold state %q must be active, degraded, lost, expired or superseded", state)
 	}
-	res, err := d.Exec(`UPDATE task_footholds SET state=$3, health_note=$4, updated_at=now()
+	res, err := d.Exec(`UPDATE task_footholds SET state=$3, health_note=$4,
+last_verified_at=CASE WHEN $3 IN ('active','degraded') THEN now() ELSE last_verified_at END,
+updated_at=now()
 WHERE task_id=$1 AND pivot_name=$2`, taskID, pivotName, state, healthNote)
 	if err != nil {
 		return err
@@ -373,6 +395,30 @@ WHERE task_id=$1 AND pivot_name=$2`, taskID, pivotName, state, healthNote)
 		return fmt.Errorf("foothold %q for task %d not found", pivotName, taskID)
 	}
 	return nil
+}
+
+// SupersedeTaskFootholdsForAsset marks older active footholds for one entry asset
+// superseded when a rebuilt instance is observed. The current pivot name is
+// exempt; a non-empty fingerprint only supersedes rows whose fingerprint differs
+// or was never recorded, so restarting the same instance is idempotent.
+func (d *DB) SupersedeTaskFootholdsForAsset(taskID, assetID int64, exceptPivot, fingerprint string) (int64, error) {
+	if d == nil || taskID <= 0 || assetID <= 0 {
+		return 0, nil
+	}
+	fingerprint = strings.TrimSpace(fingerprint)
+	query := `UPDATE task_footholds
+SET state='superseded', health_note='入口实例已更新，旧立足点归档', updated_at=now()
+WHERE task_id=$1 AND asset_id=$2 AND state IN ('active','degraded') AND pivot_name <> $3`
+	args := []any{taskID, assetID, strings.TrimSpace(exceptPivot)}
+	if fingerprint != "" {
+		query += ` AND (entry_fingerprint = '' OR entry_fingerprint <> $4)`
+		args = append(args, fingerprint)
+	}
+	res, err := d.Exec(query, args...)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
 // AppendFootholdProbedCIDR records a single observed address for the given

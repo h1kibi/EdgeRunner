@@ -47,12 +47,15 @@ VALUES ('ip', ARRAY[$1]::bigint[], '10.0.0.9', $2) RETURNING id`,
 	if err != nil {
 		t.Fatal(err)
 	}
-	finding, err := s.AddNode("finding", map[string]any{"summary": "x"}, 0, "confirmed", "agent", nil)
+	milestone, err := s.AddNode(KindFact, map[string]any{
+		"fact_type": FactTypeClaim, "summary": "objective reached",
+		"progress_event": "objective_milestone",
+	}, 0, "confirmed", "agent", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := d.Exec(`INSERT INTO exploration_edges(exploration_id, src_id, dst_id, rel)
-VALUES ($1,$2,$3,$4)`, expID, intentA2, finding, RelYields); err != nil {
+VALUES ($1,$2,$3,$4)`, expID, intentA2, milestone, RelYields); err != nil {
 		t.Fatal(err)
 	}
 	for id, work := range map[int64]string{
@@ -92,6 +95,9 @@ VALUES ($1,$2,$3,$4)`, expID, intentA2, finding, RelYields); err != nil {
 	via := byKey["10.0.0.9"]
 	if via.WorkerSeconds != 120 || via.FinishedIntents != 1 || via.RunsSinceLastProductive != 1 {
 		t.Fatalf("via group = %+v", via)
+	}
+	if a.State != TargetStateActive || via.State != TargetStateActive {
+		t.Fatalf("single finished run per group stays active, got domain:%q via:%q", a.State, via.State)
 	}
 	if _, ok := byKey["unowned"]; !ok {
 		t.Fatalf("unowned group missing: %+v", health)

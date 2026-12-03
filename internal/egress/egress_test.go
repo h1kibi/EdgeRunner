@@ -89,8 +89,10 @@ func TestGuardDirect(t *testing.T) {
 		{"八进制回环拒绝", CheckRequest{Mode: ModeDirect, Host: "0177.0.0.1", Port: 80}, false},
 		{"云元数据拒绝", CheckRequest{Mode: ModeDirect, Host: "169.254.169.254", Port: 80}, false},
 		{"宿主机网卡地址拒绝", CheckRequest{Mode: ModeDirect, Host: "192.168.1.10", Port: 9999}, false},
-		{"未配置 allow 时 VPN 私网放行", CheckRequest{Mode: ModeDirect, Host: "10.8.0.5", Port: 22}, true},
-		{"未配置 allow 时公网放行", CheckRequest{Mode: ModeDirect, Host: "8.8.8.8", Port: 443}, true},
+		{"直连私网无预授权拒绝", CheckRequest{Mode: ModeDirect, TaskID: 1, Host: "10.8.0.5", Port: 22}, false},
+		{"直连公网无预授权放行", CheckRequest{Mode: ModeDirect, Host: "8.8.8.8", Port: 443}, true},
+		{"直连私网命中预授权", CheckRequest{Mode: ModeDirect, TaskID: 1, Host: "10.8.0.5", Port: 22, AuthorizedCIDRs: mustCIDRs("10.0.0.0/8")}, true},
+		{"直连私网越出预授权拒绝", CheckRequest{Mode: ModeDirect, TaskID: 1, Host: "10.8.0.5", Port: 22, AuthorizedCIDRs: mustCIDRs("192.168.0.0/16")}, false},
 		{
 			"allow CIDR 命中",
 			CheckRequest{Mode: ModeDirect, Host: "10.8.3.4", Port: 22, AllowRules: []db.AssetInterceptRule{rule("cidr", "10.8.0.0/16", "allow")}},

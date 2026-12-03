@@ -114,6 +114,8 @@ func (t *ToolSet) targetHealthOverview(limit int) []map[string]any {
 			"routes":                     target.Routes,
 			"runs_since_last_productive": target.RunsSinceLastProductive,
 			"human_involved":             target.HumanInvolved,
+			"state":                      target.State,
+			"reason":                     target.Reason,
 		})
 		if len(out) >= limit {
 			break

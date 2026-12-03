@@ -323,7 +323,7 @@ func (m *Manager) rawTrafficRecorder() agent.RawTrafficRecorder {
 	return m.traffic
 }
 
-func (m *Manager) httpResponseRecorder(_ int64) func(u *url.URL, status int, hdr http.Header, body []byte) {
+func (m *Manager) httpResponseRecorder(_ int64) func(u *url.URL, status int, hdr http.Header, body []byte, pivot string) {
 	return nil
 }
 
@@ -443,6 +443,9 @@ func (m *Manager) taskRuntimeFor(_ context.Context, taskID int64) agent.TaskRunt
 		RawTraffic:  m.rawTrafficRecorder(),
 		Listeners:   m.listeners,
 		OnHTTPExfil: m.httpExfilRecorder(taskID),
+	}
+	if t, ok := m.Task(strconv.FormatInt(taskID, 10)); ok && t != nil && t.Guard != nil {
+		svc.GuardAttributions = t.Guard.Attributions
 	}
 	if taskID <= 0 {
 		return svc

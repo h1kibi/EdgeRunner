@@ -112,6 +112,9 @@ func (s stubFootholds) UpsertTaskFoothold(in db.TaskFoothold) (db.TaskFoothold, 
 }
 func (s stubFootholds) ListTaskFootholds(int64) ([]db.TaskFoothold, error)          { return s.rows, nil }
 func (s stubFootholds) UpdateTaskFootholdState(int64, string, string, string) error { return nil }
+func (s stubFootholds) SupersedeTaskFootholdsForAsset(int64, int64, string, string) (int64, error) {
+	return 0, nil
+}
 func (s stubFootholds) AppendFootholdProbedCIDR(int64, string, string) error        { return nil }
 func (s stubFootholds) ListActiveFootholdCIDRs(int64, string) ([]*net.IPNet, error) {
 	return nil, nil

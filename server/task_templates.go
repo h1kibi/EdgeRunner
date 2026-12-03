@@ -19,11 +19,12 @@ const maxTaskTemplateRequestBytes = 512 << 10
 // category_id / intercept_rules presence is detected via the raw key set (see
 // decodeTaskTemplateRequest) so a PATCH can clear category to null.
 type taskTemplateRequest struct {
-	Name           *string                `json:"name"`
-	Description    *string                `json:"description"`
-	Goal           *string                `json:"goal"`
-	CategoryID     *int64                 `json:"category_id"`
-	InterceptRules []taskInterceptRuleReq `json:"intercept_rules"`
+	Name            *string                `json:"name"`
+	Description     *string                `json:"description"`
+	Goal            *string                `json:"goal"`
+	CategoryID      *int64                 `json:"category_id"`
+	InterceptRules  []taskInterceptRuleReq `json:"intercept_rules"`
+	AuthorizedCIDRs []string               `json:"authorized_cidrs"`
 }
 
 // decodeTaskTemplateRequest decodes the body into req and returns the set of
@@ -126,11 +127,12 @@ func (s *Server) pgCreateTaskTemplate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	template, err := pg.CreateTaskTemplate(db.TaskTemplateInput{
-		Name:           stringValue(req.Name),
-		Description:    stringValue(req.Description),
-		Goal:           stringValue(req.Goal),
-		CategoryID:     req.CategoryID,
-		InterceptRules: rules,
+		Name:            stringValue(req.Name),
+		Description:     stringValue(req.Description),
+		Goal:            stringValue(req.Goal),
+		CategoryID:      req.CategoryID,
+		InterceptRules:  rules,
+		AuthorizedCIDRs: req.AuthorizedCIDRs,
 	})
 	if err != nil {
 		writeTaskTemplateErr(w, err)
@@ -160,8 +162,9 @@ func (s *Server) pgUpdateTaskTemplate(w http.ResponseWriter, r *http.Request) {
 	}
 	_, catPresent := present["category_id"]
 	_, rulesPresent := present["intercept_rules"]
-	if req.Name == nil && req.Description == nil && req.Goal == nil && !catPresent && !rulesPresent {
-		writeErr(w, http.StatusBadRequest, "至少需要提供 name、description、goal、category_id 或 intercept_rules")
+	_, cidrsPresent := present["authorized_cidrs"]
+	if req.Name == nil && req.Description == nil && req.Goal == nil && !catPresent && !rulesPresent && !cidrsPresent {
+		writeErr(w, http.StatusBadRequest, "至少需要提供 name、description、goal、category_id、intercept_rules 或 authorized_cidrs")
 		return
 	}
 	patch := db.TaskTemplatePatch{Name: req.Name, Description: req.Description, Goal: req.Goal}
@@ -177,6 +180,10 @@ func (s *Server) pgUpdateTaskTemplate(w http.ResponseWriter, r *http.Request) {
 		}
 		patch.SetInterceptRules = true
 		patch.InterceptRules = rules
+	}
+	if cidrsPresent {
+		patch.SetAuthorizedCIDRs = true
+		patch.AuthorizedCIDRs = req.AuthorizedCIDRs
 	}
 	template, err := pg.PatchTaskTemplate(id, patch)
 	if err != nil {

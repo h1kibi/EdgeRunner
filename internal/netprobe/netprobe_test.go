@@ -134,6 +134,9 @@ func TestProbeTLSHTTPAndFavicon(t *testing.T) {
 	if !result.Open || result.Port != port {
 		t.Fatalf("open result = %+v", result)
 	}
+	if result.State != StateOpen {
+		t.Fatalf("state = %q, want %q", result.State, StateOpen)
+	}
 	if result.HTTPStatus != http.StatusOK {
 		t.Fatalf("http status = %d error=%s", result.HTTPStatus, result.Error)
 	}
@@ -376,6 +379,9 @@ func TestProbeMarksPolicyDeniedPorts(t *testing.T) {
 		if !r.Denied || r.Open || !strings.Contains(r.Error, "出站检查拒绝") {
 			t.Fatalf("denied result not marked: %+v", r)
 		}
+		if r.State != StateDeniedByPolicy {
+			t.Fatalf("denied state = %q, want %q", r.State, StateDeniedByPolicy)
+		}
 	}
 	if driver.batchCalls != 0 {
 		t.Fatalf("batch probe ran despite every port being denied: %d calls", driver.batchCalls)
@@ -395,5 +401,50 @@ func TestProbeMarksPolicyDeniedPorts(t *testing.T) {
 	}
 	if len(driver.dials) != 0 {
 		t.Fatalf("denied port reached the driver: %v", driver.dials)
+	}
+}
+
+// A refused loopback port is a definite "closed"; a packet that is silently
+// dropped (an unroutable TEST-NET address with a short deadline) is "timeout".
+// The distinction keeps a policy block, a closed port and a dead host from
+// collapsing into the same result.
+func TestProbeStatesClassifyClosedAndTimeout(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	addr := listener.Addr().(*net.TCPAddr)
+	_ = listener.Close()
+
+	closed, err := Probe(context.Background(), Request{
+		Targets:    []string{"127.0.0.1"},
+		Ports:      strconv.Itoa(addr.Port),
+		Timeout:    time.Second,
+		Driver:     &testDriver{max: 2},
+		Guard:      egress.NewGuard(),
+		AllowRules: testLoopbackRules,
+	})
+	if err != nil {
+		t.Fatalf("closed probe: %v", err)
+	}
+	if len(closed) != 1 || closed[0].State != StateClosed || closed[0].Open {
+		t.Fatalf("closed result = %+v", closed)
+	}
+
+	timeout, err := Probe(context.Background(), Request{
+		Targets: []string{"192.0.2.1"},
+		Ports:   "81",
+		Timeout: 150 * time.Millisecond,
+		Driver:  &testDriver{max: 1},
+		Guard:   egress.NewGuard(),
+	})
+	if err != nil {
+		t.Fatalf("timeout probe: %v", err)
+	}
+	if len(timeout) != 1 || timeout[0].Open {
+		t.Fatalf("timeout result = %+v", timeout)
+	}
+	if timeout[0].State != StateTimeout && timeout[0].State != StateClosed {
+		t.Fatalf("unexpected timeout classification: %+v", timeout[0])
 	}
 }

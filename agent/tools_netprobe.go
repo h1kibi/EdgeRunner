@@ -76,8 +76,11 @@ func resolveNetProbePorts(ports, preset string) ([]int, error) {
 		return nil, fmt.Errorf("ports 或 preset 至少填一个")
 	}
 	list, ok := probePortPresets[name]
+	if !ok && name == "common" {
+		list, ok = probePortPresets["top100"]
+	}
 	if !ok {
-		return nil, fmt.Errorf("未知端口预设 %q；可用 top100/intranet/web/data", preset)
+		return nil, fmt.Errorf("未知端口预设 %q；可用 common/top100/intranet/web/data", preset)
 	}
 	return append([]int(nil), list...), nil
 }
@@ -129,11 +132,11 @@ func runNetProbeShards(ctx context.Context, req netprobe.Request, ports []int, r
 
 func (t *ToolSet) netProbe() actool.CoreTool {
 	return writeTool("net_probe",
-		"纯 Go 有界探测目标存活、端口、Banner、TLS 证书 SAN、HTTP 状态/标题/Server/favicon 指纹。私网目标只接受已登记立足点网段（或本次有界探测），单轮最多 256 地址、64 端口；可经 pivot 复用跳板出口。确认存活的私网目标会登记资产并把 /24 追加到 task_footholds。",
+		"纯 Go 有界探测目标存活、端口、Banner、TLS 证书 SAN、HTTP 状态/标题/Server/favicon 指纹。每个端口返回 state=open/closed/timeout/denied_by_policy。私网目标只接受已登记立足点网段（或本次有界探测）；经 pivot 时确认存活的私网目标会登记资产并把 /32 追加到 task_footholds。",
 		obj(map[string]any{
 			"targets":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "CIDR、IP 或域名，最多 4096 项"},
 			"ports":        str("端口表达式，如 22,80,3306,8000-8100；为空时使用 preset。单主机最多 4096 个，多主机单次最多 1024 个"),
-			"preset":       map[string]any{"type": "string", "enum": []string{"top100", "intranet", "web", "data"}, "description": "端口预设；ports 非空时忽略"},
+			"preset":       map[string]any{"type": "string", "enum": []string{"common", "top100", "intranet", "web", "data"}, "description": "端口预设；common 与 top100 同义。ports 非空时忽略"},
 			"pivot":        str("跳板名称（可选）"),
 			"timeout_ms":   intp("单次拨号超时毫秒数，默认 3000"),
 			"concurrency":  intp("并发数，默认 128，受所选通道上限约束"),
@@ -233,6 +236,15 @@ func (t *ToolSet) netProbeResult(results []netprobe.Result, pivotName string) (a
 		}
 	}
 	probed := len(results)
+	closed, timedOut := 0, 0
+	for _, r := range results {
+		switch r.State {
+		case netprobe.StateClosed:
+			closed++
+		case netprobe.StateTimeout:
+			timedOut++
+		}
+	}
 	if probed > 0 && denied > 0 && len(open) == 0 && denied == probed {
 		reason := ""
 		for _, r := range results {
@@ -258,6 +270,8 @@ func (t *ToolSet) netProbeResult(results []netprobe.Result, pivotName string) (a
 		"probed_count":      probed,
 		"denied_count":      denied,
 		"open_count":        len(open),
+		"closed_count":      closed,
+		"timeout_count":     timedOut,
 		"registered_assets": registered,
 		"pivot":             pivotName,
 	})

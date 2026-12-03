@@ -55,10 +55,11 @@ var scriptTechnology = []struct {
 // http_request response into the asset graph. Scope is enforced fail-closed: if the
 // intercept rules cannot be read, nothing is written. Deduplication is per run;
 // cross-run idempotency comes from UpsertHTTPService's ON CONFLICT (url).
-func (t *ToolSet) recordDiscoveredHTTPService(u *url.URL, statusCode int, headers http.Header, body []byte) {
+func (t *ToolSet) recordDiscoveredHTTPService(u *url.URL, statusCode int, headers http.Header, body []byte, pivot string) {
 	if t == nil || t.as == nil || t.taskID <= 0 || u == nil {
 		return
 	}
+	zone, viaAssetID, viaFootholdID := t.footholdZone(strings.TrimSpace(pivot))
 	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
 	if scheme != "http" && scheme != "https" {
 		return
@@ -117,7 +118,7 @@ func (t *ToolSet) recordDiscoveredHTTPService(u *url.URL, statusCode int, header
 		ContentLength: &bodyLen,
 		PageTitle:     title,
 		Technologies:  technologies,
-		TaskID:        t.taskID,
+		TaskID:        t.taskID, NetworkZone: zone, ViaAssetID: viaAssetID, ViaFootholdID: viaFootholdID,
 	})
 	if err != nil || id <= 0 {
 		return
@@ -147,7 +148,7 @@ func (t *ToolSet) recordDiscoveredHTTPService(u *url.URL, statusCode int, header
 		ip = host
 		domain = ""
 	}
-	_ = t.as.AddAutoScope(t.taskID, "service", domain, originURL, ip)
+	_ = t.as.AddAutoScope(t.taskID, "service", domain, originURL, ip, zone)
 	if domain != "" && !isPrivateOrInternalHost(domain) && t.enrich != nil {
 		t.enrich.ResolveDomain(id, domain)
 	}
@@ -440,6 +441,9 @@ type assetInputItem struct {
 	// ---- endpoint ----
 	Method string           `json:"method"`
 	Params []map[string]any `json:"params"`
+
+	// ---- task foothold binding ----
+	ViaPivot string `json:"via_pivot"` // 该资产经哪个跳板/立足点发现（pivot_open 返回的 name）
 }
 
 // insertAssets is the unified insert_assets agent tool.
@@ -521,6 +525,8 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 						"description": "请求参数列表，每条含 location(query/body/header/path)/name/value/type（可选，追加不覆盖）",
 						"items":       map[string]any{"type": "object"},
 					},
+					// ---- foothold binding ----
+					"via_pivot": str("该资产经哪个跳板/立足点发现（pivot_open 返回的 name，可选）；填写后私网资产按该立足点实例分域"),
 				}, "type"),
 			},
 		}, "assets"),
@@ -583,13 +589,19 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 				typ := strings.TrimSpace(item.Type)
 				var id int64
 				var err error
+				viaPivot := strings.TrimSpace(item.ViaPivot)
+				zone, viaAssetID, viaFootholdID := t.footholdZone(viaPivot)
+				if viaPivot != "" && viaFootholdID == 0 {
+					errs = append(errs, errEntry{Index: i, Error: "跳板 " + viaPivot + " 不存在或不属于当前任务"})
+					continue
+				}
 
 				switch typ {
 				case "root_domain":
 					id, err = t.as.UpsertRootDomain(db.UpsertRootDomainReq{
 						Domain: item.Domain,
 						ICP:    item.ICP,
-						TaskID: taskID,
+						TaskID: taskID, NetworkZone: zone, ViaAssetID: viaAssetID, ViaFootholdID: viaFootholdID,
 					})
 
 				case "ip":
@@ -597,7 +609,7 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 						IP:           item.IP,
 						BoundDomains: item.BoundDomains,
 						OpenPorts:    item.OpenPorts,
-						TaskID:       taskID,
+						TaskID:       taskID, NetworkZone: zone, ViaAssetID: viaAssetID, ViaFootholdID: viaFootholdID,
 					})
 
 				case "subdomain":
@@ -606,7 +618,7 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 						RecordType:  item.RecordType,
 						RecordValue: item.RecordValue,
 						ICP:         item.ICP,
-						TaskID:      taskID,
+						TaskID:      taskID, NetworkZone: zone, ViaAssetID: viaAssetID, ViaFootholdID: viaFootholdID,
 					})
 
 				case "app":
@@ -637,7 +649,7 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 							FaviconMMH3:   item.FaviconMMH3,
 							Auth:          item.Auth,
 							IP:            svcIP,
-							TaskID:        taskID,
+							TaskID:        taskID, NetworkZone: zone, ViaAssetID: viaAssetID, ViaFootholdID: viaFootholdID,
 						})
 					} else {
 						id, err = t.as.UpsertOtherService(db.UpsertOtherServiceReq{
@@ -646,7 +658,7 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 							Port:        item.Port,
 							ServiceName: item.ServiceName,
 							Auth:        item.Auth,
-							TaskID:      taskID,
+							TaskID:      taskID, NetworkZone: zone, ViaAssetID: viaAssetID, ViaFootholdID: viaFootholdID,
 						})
 					}
 
@@ -656,7 +668,7 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 						Method: item.Method,
 						Params: item.Params,
 						IP:     item.ServiceIP,
-						TaskID: taskID,
+						TaskID: taskID, NetworkZone: zone, ViaAssetID: viaAssetID, ViaFootholdID: viaFootholdID,
 					})
 
 				default:
@@ -692,7 +704,7 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 					if svcIP == "" {
 						svcIP = item.IP
 					}
-					_ = t.as.AddAutoScope(taskID, typ, item.Domain, item.URL, svcIP)
+					_ = t.as.AddAutoScope(taskID, typ, item.Domain, item.URL, svcIP, zone)
 				}
 			}
 

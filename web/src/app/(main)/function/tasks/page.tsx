@@ -3087,6 +3087,7 @@ function CreateTaskSheet({
   const [heartbeatMin, setHeartbeatMin] = React.useState("10"); // planner 心跳(分钟);默认10,下限10(与后端一致)
   const [seedFirstIntent, setSeedFirstIntent] = React.useState(false); // 创建时下发种子意图,worker 免等首轮 planner 直接开跑;默认关闭,走标准先规划再执行
   const [coverageEnabled, setCoverageEnabled] = React.useState(true); // 资产覆盖度功能;默认开。关闭=不计算/展示覆盖度、不累积范围、隐藏范围类工具(company 关联不受影响)
+  const [authorizedCidrs, setAuthorizedCidrs] = React.useState(""); // 内网预授权范围:每行一个 CIDR,创建任务时写入任务级包络
   const [interceptRules, setInterceptRules] = React.useState<AssetInterceptRuleInput[]>([]); // 任务级资产拦截规则(仅本任务生效,不进全局表)
   // 方式1 文件上传:建任务前把文件暂存到 drafts/<draftId>/uploads/,拿回绝对路径追加进描述。
   const [uploading, setUploading] = React.useState(false);
@@ -3154,6 +3155,10 @@ function CreateTaskSheet({
         seedFirstIntent,
         planHeartbeatSeconds: heartbeatSec,
         coverageEnabled,
+        authorizedCidrs: authorizedCidrs
+          .split(/\r?\n/)
+          .map((value) => value.trim())
+          .filter(Boolean),
         interceptRules: interceptRules
           .map((r) => ({ ...r, pattern: r.pattern.trim() }))
           .filter((r) => r.pattern !== ""),
@@ -3171,6 +3176,7 @@ function CreateTaskSheet({
       setHeartbeatMin("10");
       setSeedFirstIntent(false);
       setCoverageEnabled(true);
+      setAuthorizedCidrs("");
       setInterceptRules([]);
       setUploadCount(0);
       draftIdRef.current = "";
@@ -3209,6 +3215,7 @@ function CreateTaskSheet({
               goal={goal}
               categoryID={categoryID}
               interceptRules={interceptRules}
+              authorizedCidrs={authorizedCidrs}
               selectedTemplateID={selectedTemplateID}
               onSelectedTemplateIDChange={setSelectedTemplateID}
               onApply={(template) => {
@@ -3216,6 +3223,7 @@ function CreateTaskSheet({
                 setGoal(template.goal);
                 setCategoryID(template.category_id ?? undefined);
                 setInterceptRules(template.intercept_rules ?? []);
+                setAuthorizedCidrs((template.authorized_cidrs ?? []).join("\n"));
                 setUploadCount(0);
               }}
               portalContainer={sheetContentRef}
@@ -3381,6 +3389,19 @@ function CreateTaskSheet({
                   <p className="text-muted-foreground text-xs">
                     开启后创建即把「描述+目标」作为一条意图下发，worker 免等首轮规划直接开跑，跑完再由 planner
                     接手判定/补充。CTF 等常一个 work 直接解决的场景推荐开启；关闭则走标准的先规划再执行。
+                  </p>
+                </div>
+                <div className="grid gap-2">
+                  <Label htmlFor="authorized-cidrs">预授权内网范围（可选）</Label>
+                  <Textarea
+                    id="authorized-cidrs"
+                    className="min-h-24 font-mono text-sm"
+                    placeholder={"10.0.0.0/8\n172.16.0.0/12"}
+                    value={authorizedCidrs}
+                    onChange={(e) => setAuthorizedCidrs(e.target.value)}
+                  />
+                  <p className="text-muted-foreground text-xs">
+                    每行一个 CIDR。跳板访问内网且未配置 allow 规则时，目标必须落在该范围内；开启自动范围时还需命中当前立足点观测。
                   </p>
                 </div>
                 <div className="grid gap-2">

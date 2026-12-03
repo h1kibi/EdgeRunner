@@ -490,6 +490,9 @@ func (*failingFootholdStore) ListTaskFootholds(int64) ([]db.TaskFoothold, error)
 func (*failingFootholdStore) UpdateTaskFootholdState(int64, string, string, string) error {
 	return nil
 }
+func (*failingFootholdStore) SupersedeTaskFootholdsForAsset(int64, int64, string, string) (int64, error) {
+	return 0, nil
+}
 func (*failingFootholdStore) AppendFootholdProbedCIDR(int64, string, string) error { return nil }
 func (*failingFootholdStore) ListActiveFootholdCIDRs(int64, string) ([]*net.IPNet, error) {
 	return nil, nil

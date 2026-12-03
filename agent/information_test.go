@@ -1375,3 +1375,44 @@ func TestProofEvidenceRejectsEnvironmentTermination(t *testing.T) {
 		t.Fatalf("ordinary observation rejected by revalidation: %v", err)
 	}
 }
+
+// Local route/interface diagnostics describe the operator host, not the target;
+// they must not carry a goal conclusion even when the command succeeded.
+func TestValidateProofAnchorRejectsLocalDiagnostics(t *testing.T) {
+	d := testDB(t)
+	defer d.Close()
+	task, err := d.CreateTask("proof local diagnostics", "fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(task.ID)
+	store := d.Exploration(task.ExplorationID)
+	ts := NewToolSet(store, "worker")
+
+	localID, err := store.AppendActivity(db.Activity{
+		Kind: "tool_result", Tool: "net_context",
+		Summary: "ip route: default via 172.20.0.1 dev eth0",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fact := &db.Node{ID: 9101, Kind: db.KindFact, State: "confirmed",
+		Payload: []byte(fmt.Sprintf(`{"fact_type":"claim","summary":"目标已达成","source_activity_ids":[%d]}`, localID))}
+	if err := ts.validateProofAnchor(fact); err == nil {
+		t.Fatal("local route diagnostic proved a goal")
+	} else if !strings.Contains(err.Error(), "来源活动") {
+		t.Fatalf("error does not name the source activity problem: %v", err)
+	}
+
+	targetID, err := store.AppendActivity(db.Activity{
+		Kind: "tool_result", Tool: "http_request",
+		Summary: "HTTP 200，管理后台返回 admin dashboard",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fact.Payload = []byte(fmt.Sprintf(`{"fact_type":"claim","summary":"后台可访问","source_activity_ids":[%d]}`, targetID))
+	if err := ts.validateProofAnchor(fact); err != nil {
+		t.Fatalf("target evidence rejected: %v", err)
+	}
+}

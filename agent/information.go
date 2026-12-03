@@ -528,6 +528,21 @@ func activitySupportsProof(a db.Activity) bool {
 	if strings.Contains(lowered, "already finished") && strings.Contains(lowered, "invalid_state") {
 		return false
 	}
+	// Local-only diagnostics describe the operator host or its route table, not the
+	// target. They cannot prove a target goal (the #17245 false-positive pattern).
+	switch strings.ToLower(strings.TrimSpace(a.Tool)) {
+	case "net_context", "get_worker_output", "graph_overview", "list_assets",
+		"list_findings", "read", "read_output":
+		return false
+	}
+	for _, marker := range []string{
+		"ip route", "route print", "ifconfig", "ipconfig", "netstat -rn",
+		"get-netroute", "get-netipaddress",
+	} {
+		if strings.Contains(lowered, marker) {
+			return false
+		}
+	}
 	return true
 }
 

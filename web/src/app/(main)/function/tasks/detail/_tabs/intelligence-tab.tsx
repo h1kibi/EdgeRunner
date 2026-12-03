@@ -267,6 +267,12 @@ function RouteDetail({ route }: { route: TaskRoute }) {
         <div className="mt-4 grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
           <RouteStat label="运行档位" value={route.effort || "standard"} />
           <RouteStat label="已结束棒数" value={`${route.total_runs ?? 0} 棒`} />
+          <RouteStat
+            label="距目标推进"
+            value={`${route.runs_since_objective ?? route.total_runs ?? 0} 棒${
+              route.worker_seconds_since_objective ? ` · ${fmtWorkSeconds(route.worker_seconds_since_objective)}` : ""
+            }`}
+          />
           <RouteStat label="连续无产出" value={`${route.consecutive_dry_runs ?? 0} 棒`} />
           <RouteStat
             label="距上次漏洞"

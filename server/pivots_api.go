@@ -42,6 +42,14 @@ func (f *managerFootholdStore) UpdateTaskFootholdState(taskID int64, pivotName, 
 	return err
 }
 
+func (f *managerFootholdStore) SupersedeTaskFootholdsForAsset(taskID, assetID int64, exceptPivot, fingerprint string) (int64, error) {
+	n, err := f.m.pg.SupersedeTaskFootholdsForAsset(taskID, assetID, exceptPivot, fingerprint)
+	if err == nil && n > 0 {
+		f.m.refreshTaskPivotPolicy(taskID)
+	}
+	return n, err
+}
+
 func (f *managerFootholdStore) AppendFootholdProbedCIDR(taskID int64, pivotName, cidrStr string) error {
 	err := f.m.pg.AppendFootholdProbedCIDR(taskID, pivotName, cidrStr)
 	if err == nil {

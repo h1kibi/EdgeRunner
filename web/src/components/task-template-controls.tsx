@@ -42,10 +42,11 @@ interface TemplateDraft {
   goal: string;
   categoryID: number | null;
   interceptRules: AssetInterceptRuleInput[];
+  authorizedCidrs: string;
 }
 
 // TemplateSeed 是「另存为模板」时从创建表单带入的初值。
-type TemplateSeed = Pick<TemplateDraft, "description" | "goal" | "categoryID" | "interceptRules">;
+type TemplateSeed = Pick<TemplateDraft, "description" | "goal" | "categoryID" | "interceptRules" | "authorizedCidrs">;
 
 interface TaskTemplateManagerProps {
   open: boolean;
@@ -63,6 +64,7 @@ const emptyDraft = (): TemplateDraft => ({
   goal: "",
   categoryID: null,
   interceptRules: [],
+  authorizedCidrs: "",
 });
 
 function templateDraft(template: TaskTemplate): TemplateDraft {
@@ -72,6 +74,7 @@ function templateDraft(template: TaskTemplate): TemplateDraft {
     goal: template.goal,
     categoryID: template.category_id ?? null,
     interceptRules: template.intercept_rules ?? [],
+    authorizedCidrs: (template.authorized_cidrs ?? []).join("\n"),
   };
 }
 
@@ -110,6 +113,7 @@ function TaskTemplateManager({
           goal: seed.goal,
           categoryID: seed.categoryID,
           interceptRules: seed.interceptRules,
+          authorizedCidrs: seed.authorizedCidrs,
         });
       } else if (templates[0]) {
         setSelectedID(templates[0].id);
@@ -149,6 +153,10 @@ function TaskTemplateManager({
       intercept_rules: draft.interceptRules
         .map((r) => ({ ...r, pattern: r.pattern.trim() }))
         .filter((r) => r.pattern !== ""),
+      authorized_cidrs: draft.authorizedCidrs
+        .split(/\r?\n/)
+        .map((value) => value.trim())
+        .filter(Boolean),
     };
     if (!input.name || !input.description || !input.goal) {
       toast.error("请填写模板名称、描述和目标");
@@ -289,6 +297,17 @@ function TaskTemplateManager({
                   <FieldDescription>应用模板时预填此分类（可再改）。</FieldDescription>
                 </Field>
                 <Field>
+                  <FieldLabel htmlFor="task-template-authorized-cidrs">预授权内网范围</FieldLabel>
+                  <Textarea
+                    id="task-template-authorized-cidrs"
+                    className="min-h-24 font-mono text-sm"
+                    value={draft.authorizedCidrs}
+                    placeholder={"10.0.0.0/8\n172.16.0.0/12"}
+                    onChange={(event) => patchDraft({ authorizedCidrs: event.target.value })}
+                  />
+                  <FieldDescription>每行一个 CIDR；应用模板时预填任务的内网预授权范围。</FieldDescription>
+                </Field>
+                <Field>
                   <FieldLabel>任务级拦截 / 允许规则</FieldLabel>
                   <AssetInterceptRulesEditor
                     value={draft.interceptRules}
@@ -349,6 +368,7 @@ interface TaskTemplateControlsProps {
   goal: string;
   categoryID?: number;
   interceptRules?: AssetInterceptRuleInput[];
+  authorizedCidrs?: string;
   selectedTemplateID: number | null;
   onSelectedTemplateIDChange: (id: number | null) => void;
   onApply: (template: TaskTemplate) => void;
@@ -360,6 +380,7 @@ export function TaskTemplateControls({
   goal,
   categoryID,
   interceptRules,
+  authorizedCidrs,
   selectedTemplateID,
   onSelectedTemplateIDChange,
   onApply,
@@ -457,6 +478,7 @@ export function TaskTemplateControls({
                   goal,
                   categoryID: categoryID ?? null,
                   interceptRules: interceptRules ?? [],
+                  authorizedCidrs: authorizedCidrs ?? "",
                 })
               }
             >

@@ -118,6 +118,8 @@ const foothold: Record<string, StatusMeta> = {
   active: { label: "正常", tone: "green" },
   degraded: { label: "降级", tone: "amber" },
   lost: { label: "断开", tone: "red" },
+  expired: { label: "已过期", tone: "neutral" },
+  superseded: { label: "已归档", tone: "slate" },
 };
 
 const credentialHealth: Record<string, StatusMeta> = {

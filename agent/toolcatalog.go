@@ -54,7 +54,7 @@ func builtinToolsByAgent() map[string][]actool.CoreTool {
 		"auto": {ts.addFinding(), ts.insertAssets(), ts.addCompanyScope(), ts.listAssets(), ts.listCompanies()},
 		// pentest（独立渗透 agent）默认绑：查资产 / 插资产 / 报漏洞 / 查漏洞 / 查企业。
 		// 新库由此 seed 写入；老库由 seedPentestDefaultBindings 迁移。
-		"pentest": {ts.listAssets(), ts.insertAssets(), ts.addFinding(), ts.listFindings(), ts.listCompanies(), ts.httpRequest(), ts.pythonExec(), ts.readOutput(), ts.pivotOpen(), ts.pivotList(), ts.pivotClose(), ts.pivotEnv(), ts.netContext(), ts.netProbe(), ts.sshExec(), ts.dbInspect(), ts.tcpSend(), ts.listenerStart(), ts.listenerSessions(), ts.listenerStop(), ts.credentialList(), ts.credentialAdd(), ts.sessionLogin(), ts.webRecon()},
+		"pentest": {ts.listAssets(), ts.insertAssets(), ts.addFinding(), ts.listFindings(), ts.listCompanies(), ts.httpRequest(), ts.pythonExec(), ts.readOutput(), ts.pivotOpen(), ts.pivotList(), ts.pivotClose(), ts.pivotEnv(), ts.netContext(), ts.netProbe(), ts.sshExec(), ts.dbInspect(), ts.tcpSend(), ts.listenerStart(), ts.listenerSessions(), ts.listenerStop(), ts.credentialList(), ts.credentialAdd(), ts.sessionLogin()},
 	}
 }
 

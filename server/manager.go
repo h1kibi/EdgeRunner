@@ -83,8 +83,8 @@ type Task struct {
 
 	// bgMu is a leaf lock guarding bgTasks. Holding it must never acquire m.mu,
 	// lifecycleMu or steerMu, because task cleanup runs outside those locks.
-	bgMu    sync.Mutex      `json:"-"`
-	bgTasks *actool.Manager `json:"-"`
+	bgMu        sync.Mutex           `json:"-"`
+	bgTasks     *actool.Manager      `json:"-"`
 	pivotMu     sync.Mutex           `json:"-"`
 	pivots      *pivot.Manager       `json:"-"`
 	pivotCfgFn  func() pivot.Config  `json:"-"`
@@ -105,21 +105,21 @@ type Task struct {
 // updateLifecycle instead of reading or writing the corresponding Task fields
 // directly after the task has been published by Manager.
 type taskLifecycleState struct {
-	Name          string
-	PinnedAt      int64
-	Status        string
-	Paused        bool
-	Queued        bool
-	QueuedAt      int64
-	QueueMode     string
-	CompletedAt   int64
-	FinishReason  string
-	FirstRunAt    int64
-	DeadlineAt    int64
-	SourceTaskIDs []int64
-	CompanyIDs    []int64
-	CategoryID    *int64
-	CategoryName  string
+	Name               string
+	PinnedAt           int64
+	Status             string
+	Paused             bool
+	Queued             bool
+	QueuedAt           int64
+	QueueMode          string
+	CompletedAt        int64
+	FinishReason       string
+	FirstRunAt         int64
+	DeadlineAt         int64
+	SourceTaskIDs      []int64
+	CompanyIDs         []int64
+	CategoryID         *int64
+	CategoryName       string
 	AutoPivotScope     bool
 	PivotCloudMetadata bool
 }
@@ -135,21 +135,21 @@ func (t *Task) lifecycleSnapshot() taskLifecycleState {
 
 func (t *Task) lifecycleSnapshotLocked() taskLifecycleState {
 	return taskLifecycleState{
-		Name:          t.Name,
-		PinnedAt:      t.PinnedAt,
-		Status:        t.Status,
-		Paused:        t.Paused,
-		Queued:        t.Queued,
-		QueuedAt:      t.QueuedAt,
-		QueueMode:     t.QueueMode,
-		CompletedAt:   t.CompletedAt,
-		FinishReason:  t.FinishReason,
-		FirstRunAt:    t.FirstRunAt,
-		DeadlineAt:    t.DeadlineAt,
-		SourceTaskIDs: append([]int64(nil), t.SourceTaskIDs...),
-		CompanyIDs:    append([]int64(nil), t.CompanyIDs...),
-		CategoryID:    cloneInt64Ptr(t.CategoryID),
-		CategoryName:  t.CategoryName,
+		Name:               t.Name,
+		PinnedAt:           t.PinnedAt,
+		Status:             t.Status,
+		Paused:             t.Paused,
+		Queued:             t.Queued,
+		QueuedAt:           t.QueuedAt,
+		QueueMode:          t.QueueMode,
+		CompletedAt:        t.CompletedAt,
+		FinishReason:       t.FinishReason,
+		FirstRunAt:         t.FirstRunAt,
+		DeadlineAt:         t.DeadlineAt,
+		SourceTaskIDs:      append([]int64(nil), t.SourceTaskIDs...),
+		CompanyIDs:         append([]int64(nil), t.CompanyIDs...),
+		CategoryID:         cloneInt64Ptr(t.CategoryID),
+		CategoryName:       t.CategoryName,
 		AutoPivotScope:     t.AutoPivotScope,
 		PivotCloudMetadata: t.PivotCloudMetadata,
 	}
@@ -514,7 +514,7 @@ type Manager struct {
 	globalProxy string
 	// oast is the built-in out-of-band callback listener (nil = disabled). Its two
 	// agent tools are host tools, so every agent that is bound to them sees them.
-	oast *oast.Server
+	oast            *oast.Server
 	vault           *vault.Vault
 	egressGuard     *egress.Guard
 	authLimiter     *egress.AuthLimiter
@@ -524,7 +524,7 @@ type Manager struct {
 	onPivotDegraded func(taskID int64, sess pivot.Session)
 	closed          atomic.Bool
 
-	secretMu      sync.RWMutex
+	secretMu           sync.RWMutex
 	knownSecrets       map[int64]map[int64]string
 	secretsLoaded      map[int64]bool
 	descriptionSecrets map[int64][]string
@@ -674,15 +674,15 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	pgPort := parsePGPort(dsn)
 	proxyPort := parseListenPort(proxyAddr)
 	m := &Manager{
-		dir:           dir,
-		pg:            pg,
-		assets:        pg.Assets(),
-		tasks:         map[string]*Task{},
-		interceptor:   intercept.New(pg),
-		vault:         v,
-		authLimiter:   egress.NewAuthLimiter(60*time.Second, 40),
-		listeners:     agent.NewListenerManager(),
-		pivotHostKeys: pivot.NewHostKeyStore(filepath.Join(dir, "_system", "pivot_known_hosts")),
+		dir:                dir,
+		pg:                 pg,
+		assets:             pg.Assets(),
+		tasks:              map[string]*Task{},
+		interceptor:        intercept.New(pg),
+		vault:              v,
+		authLimiter:        egress.NewAuthLimiter(60*time.Second, 40),
+		listeners:          agent.NewListenerManager(),
+		pivotHostKeys:      pivot.NewHostKeyStore(filepath.Join(dir, "_system", "pivot_known_hosts")),
 		knownSecrets:       make(map[int64]map[int64]string),
 		secretsLoaded:      make(map[int64]bool),
 		descriptionSecrets: make(map[int64][]string),
@@ -1237,9 +1237,9 @@ func (m *Manager) HostTools() []actool.CoreTool {
 // server wires its evidence-prefix validation against it.
 func (m *Manager) OAST() *oast.Server { return m.oast }
 
-func (m *Manager) Assets() *pgdb.AssetStore  { return m.assets }
-func (m *Manager) PG() *pgdb.DB              { return m.pg }
-func (m *Manager) Traffic() *traffic.Traffic { return m.traffic }
+func (m *Manager) Assets() *pgdb.AssetStore          { return m.assets }
+func (m *Manager) PG() *pgdb.DB                      { return m.pg }
+func (m *Manager) Traffic() *traffic.Traffic         { return m.traffic }
 func (m *Manager) Vault() *vault.Vault               { return m.vault }
 func (m *Manager) EgressGuard() *egress.Guard        { return m.egressGuard }
 func (m *Manager) AuthLimiter() *egress.AuthLimiter  { return m.authLimiter }
@@ -1479,9 +1479,11 @@ func (m *Manager) checkEgressAllowed(taskID int64, host string, req *http.Reques
 			}
 			if m.pg != nil {
 				footholdCIDRs, _ = m.pg.ListActiveFootholdCIDRs(taskID, pivotName)
-				authorizedCIDRs, _ = m.pg.ListTaskAuthorizedCIDRs(taskID)
 			}
 		}
+	}
+	if m.pg != nil && taskID > 0 {
+		authorizedCIDRs, _ = m.pg.ListTaskAuthorizedCIDRs(taskID)
 	}
 
 	var block, effectiveAllow []pgdb.AssetInterceptRule
@@ -1506,6 +1508,7 @@ func (m *Manager) checkEgressAllowed(taskID int64, host string, req *http.Reques
 		BlockRules:         block,
 		AllowRules:         effectiveAllow,
 		RuleErr:            ruleErr,
+		RulesLoaded:        mode == egress.ModeDirect,
 		AutoPivotScope:     autoPivotScope,
 		PivotCloudMetadata: pivotCloudMeta,
 		FootholdCIDRs:      footholdCIDRs,

@@ -161,6 +161,9 @@ type TaskCreateOptions struct {
 	CoverageEnabled *bool
 	// InterceptRules 是任务级资产拦截规则,创建时随任务在同一事务内写入 task_intercept_rules。
 	InterceptRules []TaskInterceptRuleInput
+	// AuthorizedCIDRs 是任务的内网预授权包络；创建时与任务同事务写入
+	// task_authorized_cidrs，避免创建成功但授权范围缺失。
+	AuthorizedCIDRs []string
 }
 
 // CreateTaskWithOptions creates an exploration, task, direct source relations,
@@ -247,6 +250,15 @@ RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, descripti
 	}
 	if err := insertTaskInterceptRules(tx, t.ID, opts.InterceptRules); err != nil {
 		return nil, err
+	}
+	authorizedCIDRs, err := NormalizeAuthorizedCIDRs(opts.AuthorizedCIDRs)
+	if err != nil {
+		return nil, err
+	}
+	for _, cidr := range authorizedCIDRs {
+		if _, err := tx.Exec(`INSERT INTO task_authorized_cidrs(task_id, cidr) VALUES($1,$2::cidr)`, t.ID, cidr); err != nil {
+			return nil, err
+		}
 	}
 	if len(opts.LLMProfileIDs) == 0 {
 		t.LLMFailoverState = "default"

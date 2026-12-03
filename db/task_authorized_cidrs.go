@@ -37,23 +37,9 @@ func (s *DB) SetTaskAuthorizedCIDRs(taskID int64, cidrs []string) error {
 	if s == nil {
 		return fmt.Errorf("task authorized CIDR store unavailable")
 	}
-	normalized := make([]string, 0, len(cidrs))
-	seen := map[string]bool{}
-	for _, raw := range cidrs {
-		value := strings.TrimSpace(raw)
-		if value == "" {
-			continue
-		}
-		_, network, err := net.ParseCIDR(value)
-		if err != nil {
-			return fmt.Errorf("无效 CIDR %q：%w", value, err)
-		}
-		key := network.String()
-		if seen[key] {
-			continue
-		}
-		seen[key] = true
-		normalized = append(normalized, key)
+	normalized, err := NormalizeAuthorizedCIDRs(cidrs)
+	if err != nil {
+		return err
 	}
 	sort.Strings(normalized)
 

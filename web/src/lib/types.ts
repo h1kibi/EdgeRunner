@@ -69,6 +69,7 @@ export interface TaskTemplate {
   goal: string;
   category_id?: number | null; // 预设分类；null/缺省=无
   intercept_rules?: AssetInterceptRuleInput[]; // 预设的任务级拦截/允许规则
+  authorized_cidrs?: string[]; // 预设的任务级内网预授权范围
   created_at: string;
   updated_at: string;
 }
@@ -422,8 +423,12 @@ export interface TaskRoute {
   human_involved: boolean;
   /** 距上一次产出漏洞已结束的棒数。 */
   runs_since_finding?: number;
+  /** 距上一次 objective_milestone 已结束的棒数（决定 parked_stagnant）。 */
+  runs_since_objective?: number;
   /** 该路线累计的 worker 执行秒数。 */
   worker_seconds?: number;
+  /** 距上一次 objective_milestone 的 worker 执行秒数。 */
+  worker_seconds_since_objective?: number;
   /** 自治调度状态：正常轮转 / 连续空跑挂起 / 冷却让位。 */
   autonomy_status?: "active" | "suspended_dry" | "parked_stagnant" | string;
   intent_count: number;
@@ -504,8 +509,11 @@ export interface TaskFoothold {
   privilege: "user" | "root" | "system" | "container" | "unknown" | string;
   internal_nics: InternalNIC[];
   pivot_name: string;
-  state: "active" | "degraded" | "lost" | string;
+  state: "active" | "degraded" | "lost" | "expired" | "superseded" | string;
   health_note: string;
+  instance_epoch?: number;
+  entry_fingerprint?: string;
+  last_verified_at?: string;
   source_fact_id?: number;
   created_at?: string;
   updated_at?: string;

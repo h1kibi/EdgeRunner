@@ -69,22 +69,24 @@ type RouteDTO struct {
 	Status           string   `json:"status"`
 	// Budget/BudgetUsed are historical statistics; effort + the autonomy fields
 	// below are what actually govern the run.
-	Budget             db.RouteBudget       `json:"budget,omitempty"`
-	BudgetUsed         db.RouteBudgetUsed   `json:"budget_used"`
-	Effort             string               `json:"effort,omitempty"`
-	TotalRuns          int                  `json:"total_runs"`
-	ConsecutiveDryRuns int                  `json:"consecutive_dry_runs"`
-	RunsSinceFinding   int                  `json:"runs_since_finding"`
-	WorkerSeconds      int64                `json:"worker_seconds"`
-	AutonomyStatus     string               `json:"autonomy_status,omitempty"`
-	HumanInvolved      bool                 `json:"human_involved"`
-	IntentCount        int                  `json:"intent_count"`
-	ActiveIntents      int                  `json:"active_intents"`
-	AssetIDs           []int64              `json:"asset_ids,omitempty"`
-	Intents            []RouteIntentDTO     `json:"intents"`
-	Checkpoints        []RouteCheckpointDTO `json:"checkpoints"`
-	Findings           []RouteFindingDTO    `json:"findings"`
-	CreatedAt          string               `json:"created_at"`
+	Budget                      db.RouteBudget       `json:"budget,omitempty"`
+	BudgetUsed                  db.RouteBudgetUsed   `json:"budget_used"`
+	Effort                      string               `json:"effort,omitempty"`
+	TotalRuns                   int                  `json:"total_runs"`
+	ConsecutiveDryRuns          int                  `json:"consecutive_dry_runs"`
+	RunsSinceFinding            int                  `json:"runs_since_finding"`
+	RunsSinceObjective          int                  `json:"runs_since_objective"`
+	WorkerSeconds               int64                `json:"worker_seconds"`
+	WorkerSecondsSinceObjective int64                `json:"worker_seconds_since_objective"`
+	AutonomyStatus              string               `json:"autonomy_status,omitempty"`
+	HumanInvolved               bool                 `json:"human_involved"`
+	IntentCount                 int                  `json:"intent_count"`
+	ActiveIntents               int                  `json:"active_intents"`
+	AssetIDs                    []int64              `json:"asset_ids,omitempty"`
+	Intents                     []RouteIntentDTO     `json:"intents"`
+	Checkpoints                 []RouteCheckpointDTO `json:"checkpoints"`
+	Findings                    []RouteFindingDTO    `json:"findings"`
+	CreatedAt                   string               `json:"created_at"`
 }
 
 type InformationNodeDTO struct {
@@ -326,7 +328,9 @@ func (s *Server) taskRoutes(w http.ResponseWriter, r *http.Request) {
 			rd.TotalRuns = h.TotalRuns
 			rd.ConsecutiveDryRuns = h.ConsecutiveDryRuns
 			rd.RunsSinceFinding = h.RunsSinceLastFinding
+			rd.RunsSinceObjective = h.RunsSinceObjective
 			rd.WorkerSeconds = h.WorkerSeconds
+			rd.WorkerSecondsSinceObjective = h.WorkerSecondsSinceObjective
 			rd.AutonomyStatus = h.AutonomyStatus
 			rd.HumanInvolved = h.HumanInvolved
 		}

@@ -57,6 +57,7 @@ func VerifyTunnel(ctx context.Context, sess *Session, target string, timeout tim
 	if marker, ok := driver.(CapabilityMarker); ok && sess.Mode == ModeHTTPBridge {
 		streaming := sess.TransportMode != BridgeModeOneshot
 		marker.MarkVerified(streaming)
+		sess.Healthy = true
 		sess.HealthStatus = HealthAlive
 		sess.SupportsStreaming = new(streaming)
 		sess.HealthDetail = "隧道已通过端到端验证"

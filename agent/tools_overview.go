@@ -1502,6 +1502,28 @@ func footholdSummaries(fs []db.TaskFoothold) []map[string]any {
 	return out
 }
 
+// footholdSummariesWithCapabilities adds the live channel's real transport and
+// health tags to the ledger projection. A stopped session simply omits them.
+func (t *ToolSet) footholdSummariesWithCapabilities(fs []db.TaskFoothold) []map[string]any {
+	items := footholdSummaries(fs)
+	for _, item := range items {
+		name, _ := item["pivot_name"].(string)
+		if t.pivots == nil || strings.TrimSpace(name) == "" {
+			continue
+		}
+		sess, ok := t.pivots.Get(strings.TrimSpace(name))
+		if !ok || sess == nil {
+			continue
+		}
+		item["transport_mode"] = sess.TransportMode
+		item["health_status"] = sess.HealthStatus
+		if sess.SupportsStreaming != nil {
+			item["supports_streaming"] = *sess.SupportsStreaming
+		}
+	}
+	return items
+}
+
 func (t *ToolSet) footholdOverview(limit int) []map[string]any {
 	if t.footholds == nil || t.taskID <= 0 {
 		return []map[string]any{}
@@ -1510,7 +1532,7 @@ func (t *ToolSet) footholdOverview(limit int) []map[string]any {
 	if err != nil {
 		return []map[string]any{}
 	}
-	items := footholdSummaries(fs)
+	items := t.footholdSummariesWithCapabilities(fs)
 	if limit > 0 && len(items) > limit {
 		items = items[:limit]
 	}

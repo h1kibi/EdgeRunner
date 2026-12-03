@@ -129,3 +129,39 @@ func TestTaskTemplateDisjointPatchesCompose(t *testing.T) {
 		t.Fatalf("disjoint patches lost an update: %+v", got)
 	}
 }
+
+func TestTaskTemplateAuthorizedCIDRsRoundTripAndValidation(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer d.Close()
+
+	name := fmt.Sprintf("CIDR Template %d", time.Now().UnixNano())
+	created, err := d.CreateTaskTemplate(TaskTemplateInput{
+		Name: name, Description: "scope", Goal: "scope",
+		AuthorizedCIDRs: []string{"10.0.0.0/8", "10.0.0.0/8", " 172.16.0.0/12 "},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = d.DeleteTaskTemplate(created.ID) })
+	if fmt.Sprint(created.AuthorizedCIDRs) != fmt.Sprint([]string{"10.0.0.0/8", "172.16.0.0/12"}) {
+		t.Fatalf("created cidrs = %v", created.AuthorizedCIDRs)
+	}
+	got, err := d.GetTaskTemplate(created.ID)
+	if err != nil || got == nil || fmt.Sprint(got.AuthorizedCIDRs) != fmt.Sprint(created.AuthorizedCIDRs) {
+		t.Fatalf("round trip = %+v, %v", got, err)
+	}
+	updated, err := d.PatchTaskTemplate(created.ID, TaskTemplatePatch{
+		SetAuthorizedCIDRs: true, AuthorizedCIDRs: []string{"192.168.0.0/16"},
+	})
+	if err != nil || updated == nil || fmt.Sprint(updated.AuthorizedCIDRs) != "[192.168.0.0/16]" {
+		t.Fatalf("patch = %+v, %v", updated, err)
+	}
+	if _, err := d.PatchTaskTemplate(created.ID, TaskTemplatePatch{
+		SetAuthorizedCIDRs: true, AuthorizedCIDRs: []string{"not-a-cidr"},
+	}); !errors.Is(err, ErrTaskTemplateInvalid) {
+		t.Fatalf("invalid CIDR error = %v, want ErrTaskTemplateInvalid", err)
+	}
+}

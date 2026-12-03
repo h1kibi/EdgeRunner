@@ -49,10 +49,10 @@ func TestAssetNetworkZoneIsolatesPrivateTaskAssets(t *testing.T) {
 		t.Fatalf("private assets merged across tasks: ip %d/%d service %d/%d", ipA, ipB, svcA, svcB)
 	}
 	for _, taskID := range []int64{taskA, taskB} {
-		if err := assets.AddAutoScope(taskID, "ip", "", "", "172.18.0.2"); err != nil {
+		if err := assets.AddAutoScope(taskID, "ip", "", "", "172.18.0.2", ""); err != nil {
 			t.Fatal(err)
 		}
-		if err := assets.AddAutoScope(taskID, "service", "", "http://172.18.0.2:8080", "172.18.0.2"); err != nil {
+		if err := assets.AddAutoScope(taskID, "service", "", "http://172.18.0.2:8080", "172.18.0.2", ""); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -215,7 +215,7 @@ func TestLegacyArchiveRestoreFillsNetworkZone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := assets.AddAutoScope(task, "root_domain", domain, "", ""); err != nil {
+	if err := assets.AddAutoScope(task, "root_domain", domain, "", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {

@@ -52,7 +52,7 @@ type HTTPRequestConfig struct {
 	OnExfil func(feature, targetURL string)
 	// OnResponse, when non-nil, is invoked after receiving a real HTTP service
 	// response so task-scoped callers can register newly discovered origins.
-	OnResponse func(finalURL *url.URL, statusCode int, headers http.Header, body []byte)
+	OnResponse func(finalURL *url.URL, statusCode int, headers http.Header, body []byte, pivot string)
 	// Intranet wiring for pivot routing and raw request-target mode. nil keeps
 	// ordinary direct HTTP; raw_path refuses without a guard and recorder.
 	TaskID        int64
@@ -62,6 +62,11 @@ type HTTPRequestConfig struct {
 	AuthLimiter   *egress.AuthLimiter
 	RawRecorder   RawTrafficRecorder
 	FootholdCIDRs []*net.IPNet
+	// AutoPivotScope / PivotCloudMetadata are the task's outbound policy. Callers
+	// that construct this config directly must pass the task values; zero is the
+	// safe default (no observation shortcut, no cloud metadata).
+	AutoPivotScope     bool
+	PivotCloudMetadata bool
 }
 
 // HTTPConfigFor, when set by the host, supplies the runtime HTTP config for
@@ -276,7 +281,7 @@ func runHTTPRequest(ctx context.Context, raw json.RawMessage, cfg HTTPRequestCon
 		resp.Header.Get("Server") == "" && resp.Header.Get("Date") == ""
 	if cfg.OnResponse != nil && !syntheticBody && !proxyGatewayError &&
 		resp.StatusCode >= 100 && resp.StatusCode < 600 {
-		cfg.OnResponse(finalURL, resp.StatusCode, resp.Header, body)
+		cfg.OnResponse(finalURL, resp.StatusCode, resp.Header, body, strings.TrimSpace(in.Pivot))
 	}
 
 	var saveErr error
@@ -933,14 +938,15 @@ func runRawHTTPRequest(ctx context.Context, cfg HTTPRequestConfig, in httpReques
 	notifyHostIdentityExfil(cfg, target, path, body)
 	pivotName := strings.TrimSpace(in.Pivot)
 	decision := cfg.Egress.Check(egress.CheckRequest{
-		Mode:              map[bool]string{true: egress.ModePivot, false: egress.ModeDirect}[pivotName != ""],
-		TaskID:            cfg.TaskID,
-		Host:              host,
-		Port:              portNum,
-		RawURL:            target.String(),
-		AutoPivotScope:    pivotName != "",
-		FootholdCIDRs:     cfg.FootholdCIDRs,
-		AllowBoundedProbe: false,
+		Mode:               map[bool]string{true: egress.ModePivot, false: egress.ModeDirect}[pivotName != ""],
+		TaskID:             cfg.TaskID,
+		Host:               host,
+		Port:               portNum,
+		RawURL:             target.String(),
+		AutoPivotScope:     cfg.AutoPivotScope,
+		PivotCloudMetadata: cfg.PivotCloudMetadata,
+		FootholdCIDRs:      cfg.FootholdCIDRs,
+		AllowBoundedProbe:  false,
 	})
 	if !decision.Allowed {
 		return actool.Errorf("原始请求被出站检查拒绝：" + decision.Reason), nil

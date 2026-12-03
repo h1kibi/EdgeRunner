@@ -182,3 +182,58 @@ func TestTargetClosureMatchesAssetDomainKey(t *testing.T) {
 		t.Fatalf("domain closure did not block the multi-asset intent: %v", err)
 	}
 }
+
+func TestAddIntentTargetHealthSoftGate(t *testing.T) {
+	d := testDB(t)
+	defer d.Close()
+	task, err := d.CreateTask("target soft gate", "fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(task.ID)
+	tsx, as, assetID := closureTestToolSet(t, d, task.ID, task.ExplorationID)
+	store := tsx.ts
+
+	// Two finished runs with no objective-level progress put the target into the
+	// soft state (2 <= runs < 4). A new intent without a parent must be refused.
+	for range 2 {
+		id, err := store.AddIntent(map[string]any{"summary": "dry run", "route_id": "9"}, 5, []int64{assetID}, "agent")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.SetNodeState(id, "done"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	health, err := store.TargetHealthAll()
+	if err != nil || len(health) != 1 || health[0].State != db.TargetStateSoft {
+		t.Fatalf("target health = %+v, %v", health, err)
+	}
+	if _, err := tsx.addOneIntent(intentItem{Summary: "retry without progress", AssetIDs: rawIDs(assetID)}); err == nil ||
+		!strings.Contains(err.Error(), "目标级推进") {
+		t.Fatalf("soft target accepted an unanchored retry: %v", err)
+	}
+
+	// A parent fact on the same asset is a new hypothesis and lowers priority
+	// instead of blocking the intent.
+	parent, err := store.AddNodeLinked(db.KindFact, map[string]any{
+		"fact_type": db.FactTypeClaim, "summary": "new surface observed",
+	}, 5, "confirmed", "worker", []int64{assetID}, 0, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = parent
+	id, err := tsx.addOneIntent(intentItem{
+		Summary: "validate new surface", AssetIDs: rawIDs(assetID),
+		ParentIDs: []json.RawMessage{json.RawMessage(itoa64(parent))},
+		Priority:  5,
+	})
+	if err != nil {
+		t.Fatalf("anchored intent on a soft target was rejected: %v", err)
+	}
+	node, err := store.GetNode(id)
+	if err != nil || node == nil || node.Priority >= 5 {
+		t.Fatalf("soft target did not lower priority: %+v, %v", node, err)
+	}
+	_ = as
+}

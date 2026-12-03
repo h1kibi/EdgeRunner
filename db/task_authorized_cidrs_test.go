@@ -48,3 +48,27 @@ func TestTaskAuthorizedCIDRsSetListAndValidate(t *testing.T) {
 		t.Fatalf("clear left rows: %v", cidrs)
 	}
 }
+
+func TestCreateTaskWithAuthorizedCIDRs(t *testing.T) {
+	d, _, _ := testSetup(t)
+	defer d.Close()
+	task, err := d.CreateTaskWithOptions("envelope task", "scope", TaskCreateOptions{
+		AuthorizedCIDRs: []string{"10.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(task.ID)
+	cidrs, err := d.ListTaskAuthorizedCIDRs(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cidrs) != 2 || cidrs[0].String() != "10.0.0.0/8" || cidrs[1].String() != "172.16.0.0/12" {
+		t.Fatalf("cidrs = %v", cidrs)
+	}
+	if _, err := d.CreateTaskWithOptions("bad envelope", "scope", TaskCreateOptions{
+		AuthorizedCIDRs: []string{"not-a-cidr"},
+	}); err == nil {
+		t.Fatal("invalid CIDR at creation was accepted")
+	}
+}
