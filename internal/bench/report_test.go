@@ -79,4 +79,26 @@ func TestSummarizeRejectsMissingManifestAndShortRounds(t *testing.T) {
 	if _, err := Summarize([]Run{first, second, third}, 3); err == nil {
 		t.Fatal("mixed manifest accepted")
 	}
+	if _, err := Summarize([]Run{first, second}, 3); err == nil {
+		t.Fatal("insufficient rounds accepted")
+	}
+}
+
+func TestPassMetricsUseKSubsets(t *testing.T) {
+	runs := []Run{
+		fixtureRun("x", "1", true, 1),
+		fixtureRun("x", "2", true, 1),
+		fixtureRun("x", "3", true, 1),
+		fixtureRun("x", "4", false, 1),
+	}
+	report, err := Summarize(runs, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if math.Abs(report.Overall.PassPowK-0.25) > 1e-9 {
+		t.Fatalf("pass^3 = %v, want 0.25", report.Overall.PassPowK)
+	}
+	if report.Overall.PassAtK != 1 {
+		t.Fatalf("Pass@3 = %v, want 1", report.Overall.PassAtK)
+	}
 }

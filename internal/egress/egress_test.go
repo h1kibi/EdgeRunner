@@ -159,6 +159,8 @@ func TestGuardPivot(t *testing.T) {
 		{"自动范围缺少观测", CheckRequest{Host: "10.1.2.3", Port: 80, AutoPivotScope: true, AllowRules: allowPrivate}, "observation_not_matched"},
 		{"自动范围与白名单相交", CheckRequest{Host: "10.1.2.3", Port: 80, AutoPivotScope: true, FootholdCIDRs: observed, AllowRules: allowPrivate}, ""},
 		{"固定白名单不依赖观测", CheckRequest{Host: "10.1.2.3", Port: 80, AllowRules: allowPrivate}, ""},
+		{"白名单不能越过空包络", CheckRequest{Host: "10.1.2.3", Port: 80, TaskID: 1, AllowRules: allowPrivate}, "envelope_not_configured"},
+		{"白名单不能越过窄包络", CheckRequest{Host: "10.1.2.3", Port: 80, TaskID: 1, AuthorizedCIDRs: mustCIDRs("192.168.0.0/16"), AllowRules: allowPrivate}, "envelope_not_matched"},
 		{"拒绝规则优先", CheckRequest{Host: "10.1.2.3", Port: 80, AllowRules: allowPrivate, BlockRules: []db.AssetInterceptRule{rule("exact_ip", "10.1.2.3", "block")}}, "block_rule"},
 		{"共享地址缺少授权", CheckRequest{Host: "100.64.1.2", Port: 80}, "envelope_not_configured"},
 		{"内网短域名缺少授权", CheckRequest{Host: "intranet", Port: 80}, "envelope_not_configured"},

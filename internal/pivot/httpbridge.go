@@ -405,7 +405,7 @@ func (d *httpBridgeDriver) Healthy(ctx context.Context) error {
 	// The ping only proves the endpoint answered. A 200 here does not show that the
 	// streaming handshake survives a buffering proxy, so that mode stays unverified
 	// until a real tunnel is established.
-	_ = body
+	fingerprint := hashFingerprint(d.url, d.token, string(body))
 	d.mu.Lock()
 	if d.mode == BridgeModeOneshot {
 		d.caps = DriverCapabilities{
@@ -413,6 +413,7 @@ func (d *httpBridgeDriver) Healthy(ctx context.Context) error {
 			TransportMode:     BridgeModeOneshot,
 			SupportsStreaming: new(false),
 			HealthDetail:      "短连接单往返模式，仅支持 HTTP 与短探测",
+			EntryFingerprint:  fingerprint,
 		}
 	} else {
 		d.caps = DriverCapabilities{
@@ -420,6 +421,7 @@ func (d *httpBridgeDriver) Healthy(ctx context.Context) error {
 			TransportMode:     d.mode,
 			SupportsStreaming: nil,
 			HealthDetail:      "健康接口有响应，流式能力尚未端到端验证",
+			EntryFingerprint:  fingerprint,
 		}
 	}
 	d.mu.Unlock()

@@ -288,13 +288,14 @@ RETURNING `+taskFootholdCols,
 	}
 	out, err := scanTaskFoothold(tx.QueryRow(`UPDATE task_footholds SET
  internal_nics=$2, self_ips=$3, gateway_ips=$4, privilege=COALESCE(NULLIF($5,''),privilege),
+ state=COALESCE(NULLIF($9,''),state),
  instance_epoch=CASE WHEN $6 > 0 THEN $6 ELSE instance_epoch END,
  entry_fingerprint=CASE WHEN NULLIF($7,'') IS NOT NULL THEN $7 ELSE entry_fingerprint END,
- last_verified_at=CASE WHEN state IN ('active','degraded') THEN now() ELSE last_verified_at END,
+ last_verified_at=CASE WHEN COALESCE(NULLIF($9,''),state) IN ('active','degraded') THEN now() ELSE last_verified_at END,
  source_fact_id=COALESCE($8,source_fact_id), updated_at=now()
 WHERE id=$1 RETURNING `+taskFootholdCols,
 		id, string(merged), string(mergedSelf), string(mergedGateway), in.Privilege,
-		in.InstanceEpoch, in.EntryFingerprint, in.SourceFactID))
+		in.InstanceEpoch, in.EntryFingerprint, in.SourceFactID, in.State))
 	if err != nil {
 		return TaskFoothold{}, err
 	}

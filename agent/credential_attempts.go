@@ -44,7 +44,10 @@ func (t *ToolSet) recordCredentialOutcome(credID int64, host string, port int, p
 func classifySSHFailure(err error) (status, detail string) {
 	lower := strings.ToLower(err.Error())
 	switch {
-	case strings.Contains(lower, "no supported methods remain"):
+	// x/crypto/ssh emits "no supported methods remain" for ANY failed auth
+	// attempt, including a wrong password. Only a server that rejected the
+	// attempt without accepting any configured method is a real method issue.
+	case strings.Contains(lower, "no supported methods remain") && strings.Contains(lower, "attempted methods [none]"):
 		return db.AttemptMethodUnsupported, "SSH 服务未提供可用认证方式"
 	case strings.Contains(lower, "unable to authenticate"), strings.Contains(lower, "permission denied"):
 		return db.AttemptFail, "SSH 认证失败"

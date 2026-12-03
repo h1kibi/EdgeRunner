@@ -52,4 +52,26 @@ func TestArchiveRedactionCoversTablesAndLLMStream(t *testing.T) {
 			t.Fatalf("redaction broke JSONL line: %q", line)
 		}
 	}
+
+	dir := t.TempDir()
+	textFile := filepath.Join(dir, "workspace.txt")
+	if err := os.WriteFile(textFile, []byte("env token="+canary+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	binaryFile := filepath.Join(dir, "artifact.bin")
+	if err := os.WriteFile(binaryFile, []byte("HEAD\x00"+canary+"\x00TAIL"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.redactArchiveFiles(dir); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{textFile, binaryFile} {
+		got, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(got), canary) {
+			t.Fatalf("%s kept the canary", filepath.Base(path))
+		}
+	}
 }

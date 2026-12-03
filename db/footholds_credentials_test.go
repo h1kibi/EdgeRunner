@@ -77,6 +77,34 @@ func TestMarkTaskFootholdsLostExcept(t *testing.T) {
 	}
 }
 
+func TestUpsertTaskFootholdReactivatesSameName(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	task, assetID := newFootholdCredentialTestTask(t, d, "foothold-reactivate")
+	defer d.DeleteTask(task.ID)
+	in := TaskFoothold{
+		TaskID: task.ID, AssetID: assetID, Kind: "ssh", Privilege: "user", PivotName: "same",
+		InternalNICs: []InternalNIC{{CIDR: "10.1.0.7/32", Source: "probed"}},
+	}
+	if _, err := d.UpsertTaskFoothold(in); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.UpdateTaskFootholdState(task.ID, "same", "lost", "test"); err != nil {
+		t.Fatal(err)
+	}
+	in.State = "active"
+	got, err := d.UpsertTaskFoothold(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != "active" {
+		t.Fatalf("state = %q, want active", got.State)
+	}
+}
+
 func TestTaskFootholdLifecycle(t *testing.T) {
 	d, err := Open(testDSN(t))
 	if err != nil {

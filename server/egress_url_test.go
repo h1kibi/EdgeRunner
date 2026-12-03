@@ -102,6 +102,9 @@ func TestForwardedEgressUsesCurrentTaskRules(t *testing.T) {
 	t.Cleanup(func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) })
 
 	const authorizedHost = "10.197.83.44"
+	if err := m.pg.SetTaskAuthorizedCIDRs(taskID, []string{authorizedHost + "/32"}); err != nil {
+		t.Fatal(err)
+	}
 	allow, err := m.assets.CreateTaskInterceptRule(taskID, "allow", "exact_ip", authorizedHost, "", true)
 	if err != nil {
 		t.Fatal(err)
@@ -114,8 +117,9 @@ func TestForwardedEgressUsesCurrentTaskRules(t *testing.T) {
 	if err := m.assets.ToggleTaskInterceptRule(taskID, allow.ID, false); err != nil {
 		t.Fatal(err)
 	}
-	req.AllowRules = []db.AssetInterceptRule{allow} // A stale caller copy cannot authorize a new request.
-	if decision := guard.Check(req); decision.Allowed || decision.ReasonCode != "envelope_not_configured" {
+	req.AllowRules = []db.AssetInterceptRule{allow} // A stale caller copy cannot widen the envelope.
+	req.Host = "10.197.83.45"
+	if decision := guard.Check(req); decision.Allowed || decision.ReasonCode != "envelope_not_matched" {
 		t.Fatalf("revoked rule still effective: %+v", decision)
 	}
 	if _, err := m.DeleteTask(task.ID, DeleteTaskOptions{}); err != nil {

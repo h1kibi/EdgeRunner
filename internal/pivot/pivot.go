@@ -48,6 +48,7 @@ type DriverCapabilities struct {
 	TransportMode     string
 	SupportsStreaming *bool
 	HealthDetail      string
+	EntryFingerprint  string
 }
 
 // CapabilityReporter 由能够报告能力状态的驱动实现。
@@ -280,13 +281,25 @@ func (m *Manager) Open(ctx context.Context, spec Spec) (*Session, error) {
 }
 
 // OpenWithAuth 使用显式认证信息建立会话。
+func hashFingerprint(parts ...string) string {
+	sum := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
+	return hex.EncodeToString(sum[:])
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			return value
+		}
+	}
+	return ""
+}
+
 func entryFingerprint(spec Spec) string {
-	material := strings.Join([]string{
+	return hashFingerprint(
 		spec.Mode, spec.ViaPivot, spec.Host, strconv.Itoa(spec.Port), spec.User,
 		spec.BridgeURL, spec.BridgeToken, spec.BridgeLang, spec.TargetHint,
-	}, "\x00")
-	sum := sha256.Sum256([]byte(material))
-	return hex.EncodeToString(sum[:])
+	)
 }
 
 func (m *Manager) OpenWithAuth(ctx context.Context, spec Spec, auth Auth) (*Session, error) {
@@ -384,7 +397,7 @@ func (m *Manager) OpenWithAuth(ctx context.Context, spec Spec, auth Auth) (*Sess
 		TransportMode:     caps.TransportMode,
 		SupportsStreaming: caps.SupportsStreaming,
 		HealthDetail:      caps.HealthDetail,
-		EntryFingerprint:  entryFingerprint(spec),
+		EntryFingerprint:  firstNonEmpty(caps.EntryFingerprint, entryFingerprint(spec)),
 
 		port:  addr.Port,
 		token: token,

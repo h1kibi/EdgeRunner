@@ -215,7 +215,9 @@ func (g *Guard) checkDirect(req CheckRequest, port int, ip net.IP, ipOK bool, do
 	// This closes the "direct wide, pivot strict" asymmetry that pushed workers
 	// into hand-rolled port forwards.
 	internalTarget := (ipOK && IsPrivateOrSharedIP(ip)) || isInternalHostname(strings.TrimSpace(req.Host))
-	if internalTarget && req.TaskID > 0 && !db.HasEnabledAssetRule(req.AllowRules) {
+	// The task envelope is an upper bound, not a fallback for an empty allow
+	// table. An explicit allow rule may narrow this range, but can never widen it.
+	if internalTarget && (req.TaskID > 0 || len(req.AuthorizedCIDRs) > 0) {
 		if len(req.AuthorizedCIDRs) == 0 {
 			return Decision{ReasonCode: ReasonCodeEnvelopeNotConfigured, Reason: "任务未配置预授权内网范围，已拒绝访问内部地址"}
 		}
@@ -247,7 +249,9 @@ func (g *Guard) checkPivot(req CheckRequest, host string, port int, ip net.IP, i
 	protectedAddress := ipOK && IsLoopbackOrLinkLocal(ip)
 	internalTarget := (ipOK && IsPrivateOrSharedIP(ip)) || isInternalHostname(host)
 	allowConfigured := db.HasEnabledAssetRule(req.AllowRules)
-	if internalTarget && !allowConfigured {
+	// Pivot requests use the same hard envelope. Reachability and allow rules
+	// may narrow it, never bypass it.
+	if internalTarget && (req.TaskID > 0 || len(req.AuthorizedCIDRs) > 0) {
 		if len(req.AuthorizedCIDRs) == 0 {
 			return Decision{ReasonCode: ReasonCodeEnvelopeNotConfigured, Reason: "任务未配置预授权内网范围，已拒绝访问内部地址"}
 		}
@@ -257,7 +261,17 @@ func (g *Guard) checkPivot(req CheckRequest, host string, port int, ip net.IP, i
 		if !containsCIDR(req.AuthorizedCIDRs, ip) {
 			return Decision{ReasonCode: ReasonCodeEnvelopeNotMatched, Reason: "目标地址不在任务预授权内网范围内，已拒绝访问"}
 		}
-	} else if (internalTarget || protectedAddress || metadata) && !allowConfigured {
+	} else if internalTarget && !allowConfigured {
+		if len(req.AuthorizedCIDRs) == 0 {
+			return Decision{ReasonCode: ReasonCodeEnvelopeNotConfigured, Reason: "任务未配置预授权内网范围，已拒绝访问内部地址"}
+		}
+		if !ipOK {
+			return Decision{ReasonCode: ReasonCodeEnvelopeNotMatched, Reason: "目标主机名无法与预授权内网 CIDR 匹配；请改用 IP 或配置 allow 规则"}
+		}
+		if !containsCIDR(req.AuthorizedCIDRs, ip) {
+			return Decision{ReasonCode: ReasonCodeEnvelopeNotMatched, Reason: "目标地址不在任务预授权内网范围内，已拒绝访问"}
+		}
+	} else if (protectedAddress || metadata || internalTarget) && !allowConfigured {
 		return Decision{ReasonCode: ReasonCodeAllowNotConfigured, Reason: "任务未配置启用的 allow 规则，已拒绝访问内部地址"}
 	}
 	if gate := db.EvaluateAssetGate(nil, req.AllowRules, domains, ips, urls); !gate.Allowed {

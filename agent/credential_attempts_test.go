@@ -30,7 +30,7 @@ func TestClassifySSHFailure(t *testing.T) {
 		message string
 		status  string
 	}{
-		{"ssh: handshake failed: no supported methods remain", db.AttemptMethodUnsupported},
+		{"ssh: unable to authenticate, attempted methods [none password], no supported methods remain", db.AttemptFail},
 		{"ssh: unable to authenticate, attempted methods [none password]", db.AttemptFail},
 		{"Permission denied (publickey,password)", db.AttemptFail},
 		{"i/o timeout", db.AttemptNetErr},

@@ -201,6 +201,9 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 	if err = s.evidenceStore().CopySnapshots(s.ctx, evidenceSnapshots, filepath.Join(fileStage.payload, "evidence")); err != nil {
 		return err
 	}
+	if err := s.m.redactArchiveFiles(fileStage.payload); err != nil {
+		return err
+	}
 	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "compress", 50)
 	originalSize, compressedSize, checksum, err := writeTaskArchivePackage(archivePath, fileStage.payload, snapshot)
 	if err != nil {
@@ -843,6 +846,48 @@ func (m *Manager) redactArchiveLLMRecords(path string) error {
 		return err
 	}
 	return os.Rename(tmpName, path)
+}
+
+// redactArchiveFiles covers the task workspace and transcript files that are
+// moved into the archive outside the database snapshot. Binary files are left
+// byte-for-byte untouched; text files are scrubbed in place.
+func (m *Manager) redactArchiveFiles(root string) error {
+	return filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() || info.Size() == 0 {
+			return nil
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		probe := data
+		if len(probe) > 8192 {
+			probe = probe[:8192]
+		}
+		text := string(data)
+		var redacted []byte
+		if bytes.IndexByte(probe, 0) >= 0 {
+			// Do not run regex scrubbers over binary artifacts; known task secrets
+			// still have to be removed byte-for-byte.
+			redacted = []byte(m.redactKnownSecrets(text))
+		} else {
+			redacted = []byte(m.archiveRedactedText(text))
+		}
+		if bytes.Equal(data, redacted) {
+			return nil
+		}
+		return os.WriteFile(path, redacted, info.Mode().Perm())
+	})
 }
 
 func writeArchiveError(w http.ResponseWriter, err error) {

@@ -1298,6 +1298,14 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 				for _, health := range healthByHost {
 					switch health.State {
 					case db.TargetStateParked:
+						// Hard parking is only justified while the task still has an
+						// uncovered target to spend the remaining budget on.
+						if t.as != nil {
+							if _, remaining, lerr := t.as.ListUntestedAssetsWithSources(t.taskID, "", 1, 0); lerr == nil && remaining == 0 {
+								priority = max(priority-2, 1)
+								continue
+							}
+						}
 						return 0, fmt.Errorf("目标 %s 已因长期无目标级推进进入 parked 状态；请先补充新凭据/新通道或由人工确认后再派", health.TargetKey)
 					case db.TargetStateSoft:
 						if len(parents) == 0 {

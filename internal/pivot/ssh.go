@@ -115,8 +115,9 @@ func bytesEqual(a, b []byte) bool {
 }
 
 type sshDriver struct {
-	client    *ssh.Client
-	closeOnce sync.Once
+	client           *ssh.Client
+	closeOnce        sync.Once
+	entryFingerprint string
 }
 
 func newSSHDriver(ctx context.Context, spec Spec, auth Auth, parent *Session, cfg Config) (*sshDriver, error) {
@@ -166,7 +167,11 @@ func newSSHDriver(ctx context.Context, spec Spec, auth Auth, parent *Session, cf
 		_ = conn.Close()
 		return nil, fmt.Errorf("SSH 握手失败：%w", err)
 	}
-	return &sshDriver{client: ssh.NewClient(sshConn, chans, reqs)}, nil
+	fingerprint := ""
+	if pinned := cfg.HostKeys.Pinned(hostPort); pinned != "" {
+		fingerprint = hashFingerprint(hostPort, pinned)
+	}
+	return &sshDriver{client: ssh.NewClient(sshConn, chans, reqs), entryFingerprint: fingerprint}, nil
 }
 
 func (d *sshDriver) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -198,6 +203,16 @@ func (d *sshDriver) Healthy(ctx context.Context) error {
 }
 
 func (d *sshDriver) MaxConcurrency() int { return 64 }
+
+func (d *sshDriver) Capabilities() DriverCapabilities {
+	return DriverCapabilities{
+		HealthStatus:      HealthAlive,
+		TransportMode:     ModeSSH,
+		SupportsStreaming: new(true),
+		HealthDetail:      "SSH 动态转发",
+		EntryFingerprint:  d.entryFingerprint,
+	}
+}
 
 func (d *sshDriver) Close() error {
 	var err error

@@ -18,6 +18,10 @@ func pivotPolicyToolSet(target string) *ToolSet {
 	guard := egress.NewTaskGuard(func(int64) ([]db.AssetInterceptRule, []db.AssetInterceptRule, error) {
 		return nil, allow, nil
 	})
+	_, network, _ := net.ParseCIDR(target + "/32")
+	guard.SetAuthorizedCIDRsLoader(func(int64) ([]*net.IPNet, error) {
+		return []*net.IPNet{network}, nil
+	})
 	ts := NewToolSet(nil, "")
 	ts.SetTaskID(1)
 	ts.SetEgressGuard(guard)
@@ -190,9 +194,14 @@ func (d *negotiationDriver) Close() error                  { return nil }
 
 func allowBridgeHost(ts *ToolSet) {
 	allow := []db.AssetInterceptRule{{Action: "allow", Enabled: true, Kind: "exact_ip", Pattern: "10.0.0.5"}}
-	ts.SetEgressGuard(egress.NewTaskGuard(func(int64) ([]db.AssetInterceptRule, []db.AssetInterceptRule, error) {
+	guard := egress.NewTaskGuard(func(int64) ([]db.AssetInterceptRule, []db.AssetInterceptRule, error) {
 		return nil, allow, nil
-	}))
+	})
+	_, network, _ := net.ParseCIDR("10.0.0.5/32")
+	guard.SetAuthorizedCIDRsLoader(func(int64) ([]*net.IPNet, error) {
+		return []*net.IPNet{network}, nil
+	})
+	ts.SetEgressGuard(guard)
 }
 
 func TestPivotOpenAutoFallsBackToOneshot(t *testing.T) {

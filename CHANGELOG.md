@@ -33,6 +33,10 @@
   Nginx+PHP-FPM（`pm.max_children=5`、请求/响应缓冲开启）、限流 SSHD、MySQL 与独立业务容器的真实 Docker 靶场，
   `go test -tags l2lab ./agent -run TestL2DockerLab` 验证自动模式协商、`net_probe`、MySQL 与 SSH 穿透；修复真实
   FastCGI 缓冲下 `half_down` 响应头等待导致的死锁，并允许 `half_up` 在连接注册前短暂重试 404。
+- **复审修复：包络硬上限、归档文件脱敏与认证/基准口径**：任务预授权 CIDR 现在是硬上限，显式 `allow` 只能收窄不能越过；
+  归档任务工作区/会话转录/二进制产物也会按已知密钥做二次脱敏；SSH 普通认证失败不再误标为“不支持认证方式”；
+  HTTP 桥与 SSH 入口指纹分别纳入实际 ping 响应/主机公钥，同址重建可归档旧实例；硬让位仅在任务仍有未覆盖资产时阻断；
+  `pass^k`/`Pass@k` 改为按 k 子集计算并拒绝不足 `N` 轮的组；L3 向导默认写入 `.env.l3`。
 - **L3 基准报告（`internal/bench`、`cmd/artex-bench`）**：新增 `pass^k`/`Pass@k`、flags 中位数与极差、每有效交付 Token/Worker 秒、
   工程错误率聚合，强制每次运行携带二进制 SHA256、Git Commit、配置摘要、模型档位与预算模式；工程错误率 ≥3% 产出告警。
 - **目标级有效推进闸门与路由健康口径统一（`target_closures`、`route_health`、`llm_usage`）**：路线让位改用

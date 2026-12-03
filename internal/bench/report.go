@@ -99,7 +99,7 @@ func Summarize(runs []Run, rounds int) (Report, error) {
 	report := Report{Rounds: rounds}
 	for taskID, taskRuns := range byTask {
 		if len(taskRuns) < rounds {
-			report.Warnings = append(report.Warnings, fmt.Sprintf("task %s has %d runs, want %d", taskID, len(taskRuns), rounds))
+			return Report{}, fmt.Errorf("task %s has %d runs, want at least %d", taskID, len(taskRuns), rounds)
 		}
 		group := aggregate(taskID, taskRuns)
 		for _, run := range taskRuns {
@@ -109,13 +109,7 @@ func Summarize(runs []Run, rounds int) (Report, error) {
 				return Report{}, fmt.Errorf("task %s mixes binary/commit/config/model/budget manifests", taskID)
 			}
 		}
-		passes := countTrue(taskRuns, func(r Run) bool { return r.Pass })
-		if passes == len(taskRuns) {
-			group.PassPowK = 1
-		}
-		if passes > 0 {
-			group.PassAtK = 1
-		}
+		group.PassPowK, group.PassAtK = passMetrics(taskRuns, rounds)
 		if group.ToolCalls > 0 && group.EngineeringErrorRate >= 0.03 {
 			report.Warnings = append(report.Warnings, fmt.Sprintf("task %s engineering error rate %.1f%% >= 3%%", taskID, group.EngineeringErrorRate*100))
 		}
@@ -138,12 +132,8 @@ func Summarize(runs []Run, rounds int) (Report, error) {
 		overall.EffectiveDeliveries += group.EffectiveDeliveries
 		overall.ToolCalls += group.ToolCalls
 		overall.ToolErrors += group.ToolErrors
-		if group.PassPowK == 1 {
-			overall.PassPowK++
-		}
-		if group.PassAtK == 1 {
-			overall.PassAtK++
-		}
+		overall.PassPowK += group.PassPowK
+		overall.PassAtK += group.PassAtK
 	}
 	if n := float64(len(report.Groups)); n > 0 {
 		overall.PassPowK /= n
@@ -158,6 +148,36 @@ func Summarize(runs []Run, rounds int) (Report, error) {
 	}
 	report.Overall = overall
 	return report, nil
+}
+
+// passMetrics computes the empirical probability that a k-subset of the
+// attempts is all-pass (pass^k) or contains at least one pass (Pass@k). This
+// keeps 4+ attempts from silently turning into an "all runs pass" rule.
+func passMetrics(runs []Run, k int) (passPow, passAt float64) {
+	if k <= 0 || len(runs) < k {
+		return 0, 0
+	}
+	total := choose(len(runs), k)
+	if total == 0 {
+		return 0, 0
+	}
+	passes := countTrue(runs, func(run Run) bool { return run.Pass })
+	return float64(choose(passes, k)) / float64(total),
+		float64(total-choose(len(runs)-passes, k)) / float64(total)
+}
+
+func choose(n, k int) int {
+	if k < 0 || k > n {
+		return 0
+	}
+	if k > n-k {
+		k = n - k
+	}
+	result := 1
+	for i := 1; i <= k; i++ {
+		result = result * (n - k + i) / i
+	}
+	return result
 }
 
 func aggregate(taskID string, runs []Run) Group {
