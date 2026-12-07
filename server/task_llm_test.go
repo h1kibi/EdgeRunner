@@ -9,10 +9,12 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
 )
@@ -41,11 +43,19 @@ func (p *scriptedLLMProvider) Complete(ctx context.Context, req llm.CompletionRe
 	return accumulateStreamForTest(ctx, p.Stream, req)
 }
 
-type blockingStreamProvider struct{ calls int }
+type blockingStreamProvider struct {
+	calls  int
+	events []llm.StreamEvent
+}
 
 func (p *blockingStreamProvider) Stream(ctx context.Context, _ llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
 	p.calls++
 	return func(yield func(llm.StreamEvent, error) bool) {
+		for _, event := range p.events {
+			if !yield(event, nil) {
+				return
+			}
+		}
 		<-ctx.Done()
 		yield(llm.StreamEvent{}, ctx.Err())
 	}
@@ -200,6 +210,48 @@ func TestApplyTaskArchiveBlocker(t *testing.T) {
 	}
 }
 
+func TestTaskDTOIncludesVerifiedDeliveries(t *testing.T) {
+	t.Parallel()
+	dto := taskDTOWithGoals(&Task{ID: "7"}, "created", 2, 1, 2)
+	raw, err := json.Marshal(dto)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := payload["verified_deliveries"].(float64); !ok || got != 2 {
+		t.Fatalf("verified_deliveries=%v, payload=%s", payload["verified_deliveries"], raw)
+	}
+	empty, err := json.Marshal(taskDTOWithGoals(&Task{ID: "8"}, "created", 0, 0, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(empty), `"verified_deliveries":0`) {
+		t.Fatalf("zero delivery count missing from payload: %s", empty)
+	}
+}
+
+// An open-ended goal never reaches met; verified deliveries are its progress,
+// so a task with no met goal but verified evidence reports partial. A normal
+// goal still reports met.
+func TestTaskGoalStatusUsesDeliveriesForOpenEndedGoals(t *testing.T) {
+	t.Parallel()
+	openEnded := taskDTOWithGoals(&Task{ID: "7"}, "done", 1, 0, 1)
+	if openEnded.GoalStatus != "partial" {
+		t.Fatalf("open-ended goal_status=%q, want partial", openEnded.GoalStatus)
+	}
+	normal := taskDTOWithGoals(&Task{ID: "8"}, "done", 1, 1, 1)
+	if normal.GoalStatus != "met" {
+		t.Fatalf("proved normal goal_status=%q, want met", normal.GoalStatus)
+	}
+	unproven := taskDTOWithGoals(&Task{ID: "9"}, "done", 1, 0, 0)
+	if unproven.GoalStatus != "unmet" {
+		t.Fatalf("unproven goal_status=%q, want unmet", unproven.GoalStatus)
+	}
+}
+
 func TestTaskLLMStateSnapshotIsConcurrentAndDetached(t *testing.T) {
 	t.Parallel()
 	task := &Task{ID: "7"}
@@ -253,23 +305,44 @@ func TestTaskLLMStateRejectsOlderRevision(t *testing.T) {
 }
 
 func TestTaskLLMStreamIdleAbortsWithoutReplay(t *testing.T) {
-	prevTimeout, prevBackoff := streamIdleTimeout, sameProviderRetryBackoff
-	streamIdleTimeout = 20 * time.Millisecond
-	sameProviderRetryBackoff = func(int) time.Duration { return 0 }
-	defer func() { streamIdleTimeout, sameProviderRetryBackoff = prevTimeout, prevBackoff }()
-	provider := &blockingStreamProvider{}
-	hooks := taskLLMStreamHooks{
-		current: func() (taskLLMSelection, error) {
-			return taskLLMSelection{profileID: 11, provider: provider, retry: agent.RetryConfig{StreamAttempts: -1}}, nil
-		},
-	}
-	_, err := collectTaskLLMStream(streamTaskLLM(context.Background(), "7", llm.CompletionRequest{}, hooks))
-	if err == nil || !strings.Contains(err.Error(), "stream idle") {
-		t.Fatalf("err=%v, want stream idle", err)
-	}
-	if provider.calls != 1 {
-		t.Fatalf("calls=%d, want no duplicate replay", provider.calls)
-	}
+	defer withZeroRetryBackoff()()
+	const idle = 20 * time.Millisecond
+	prev := streamIdleTimeout
+	streamIdleTimeout = idle
+	defer func() { streamIdleTimeout = prev }()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*idle)
+		defer cancel()
+		provider := &blockingStreamProvider{events: []llm.StreamEvent{{Type: llm.SETextDelta, Text: "partial"}}}
+		hooks := taskLLMStreamHooks{
+			current: func() (taskLLMSelection, error) {
+				return taskLLMSelection{profileID: 11, provider: provider, retry: agent.RetryConfig{StreamAttempts: 2}}, nil
+			},
+		}
+		start := time.Now()
+		var delivered bool
+		var streamErr error
+		for event, err := range streamTaskLLM(ctx, "7", llm.CompletionRequest{}, hooks) {
+			if err != nil {
+				streamErr = err
+				break
+			}
+			if delivered || event.Text != "partial" {
+				t.Fatalf("unexpected event: %+v", event)
+			}
+			delivered = true
+			time.Sleep(2 * idle) // Downstream handling must not start the idle timer.
+		}
+		if !delivered || !errors.Is(streamErr, llmrec.ErrStreamIdle) {
+			t.Fatalf("delivered=%t err=%v, want a partial event then stream idle", delivered, streamErr)
+		}
+		if elapsed := time.Since(start); elapsed != 3*idle {
+			t.Fatalf("canceled after %v, want %v (consumer delay plus upstream idle)", elapsed, 3*idle)
+		}
+		if retryableWorkerModelError(harness.ReasonModelError, streamErr) || provider.calls != 1 {
+			t.Fatalf("committed idle abort can replay: calls=%d err=%v", provider.calls, streamErr)
+		}
+	})
 }
 
 func TestTaskLLMStreamRetriesPreStreamQuotaOnNextProfile(t *testing.T) {

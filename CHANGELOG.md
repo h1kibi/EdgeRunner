@@ -4,7 +4,39 @@
 
 ## [Unreleased]
 
+#### 修复
+
+- **前端工程基线与 L2 可重复性**：`web/` 全仓按 Biome 规则规范化格式与行尾，补齐控件与标签关联、键盘操作、空捕获和 Promise 处理；`npm run check` 目前为 0 error、exit 0，仍有非阻断 warning。四容器 L2 测试固定将 localhost/lvh.me 排除在开发者环境代理之外，避免 `HTTP_PROXY` 把桥接健康检查送到外部代理造成 502；L1 与 L2 当前均通过。
+- **证据引用、续跳与授权边界补齐**：报告引用只要有一条 `unmatched`，同一事务把已确认漏洞降为待复核并同步节点 payload，`prove_goal` 不再接受该漏洞；自动续跳在任务级锁内完成 open 上限检查与意图创建，意图完成时把排队中的续跳记录置为 `done`；未填写预授权内网范围时不再拦截内网；填写后仅允许范围内的内部地址。记录代理新增防御观察钩子，Bash/curl 等未经 `http_request` 的请求同样执行 WAF 预检、串行限速与响应归因，`http_request` 与预检请求通过内部标记避免重复观察，标记不会到达目标。
+- **目标假完成与启动授权**：环境已停止、平台 409 或 already finished 不再能证明目标；开放式目标只累计已验证交付并保持未完成；复合目标必须逐条证明全部验收条目。`goal_met` 默认拒绝未完成目标并列出清单，只有显式人工强制结束才允许收尾，且不会伪造目标证明。
+- **内网范围默认放行与显式收紧**：未填写预授权内网范围时，不再因内网目标或自动跳板开关本身拒绝任务；回环、宿主网卡、控制端口、云元数据与显式阻断规则仍优先拒绝。填写预授权 CIDR 后，直连与跳板访问的内部地址必须落在范围内；开启自动跳板时，非空范围还需命中当前立足点观测。`allow` 规则只能进一步收窄，不能扩大范围。
+- **质检 Critical/Required 修复**：`session_login`/`credential_verify` 的 HTTP 登录统一在 `performSessionLogin` 内执行单目标尝试上限与出站检查，
+  并支持经 `pivot` 路由，杜绝绕过 egress 与 cap；被动捕获与事实候选写入 `source_asset_id`，恢复同族目标推断；
+  认证成功写入目标级 `auth_ok` 事实并计入 `target_health` 推进；HTTP 桥批量探测拒绝缺失端口的对象响应，`net_probe` 对不完整批量结果回退逐端口探测；
+  `credential_verify` 支持显式/URL 路径数据库名并传给 `db_inspect`；历史步骤脱敏队列拥塞或 DB 失败时持续退避重试，不再静默丢弃。
+- **规划与 Worker 内网态势快照**：`graph_overview` 新增不超过 2KB 的 `intranet_snapshot`，包含活跃通道及真实传输能力、已核验地址、目标健康、待核验凭据组合和最近阻塞；Worker 战术上下文补充立足点已核验地址。
+
 #### 新增的功能
+
+- **任务描述凭据入库与按凭据注入请求头**：创建任务时在落库/入图前解析描述/目标中的显式凭据字段、HTTP 风格自定义请求头与 `凭据<uuid>`，加密写入 `task_credentials`，描述与根事实改写为 `credential:<id>`；明文不进入 tasks、explorations、根事实、planner/worker prompt。凭据新增可选 `header_name`，`credential_list`、规划者/Worker 态势只投影 id、角色、类型、目标、健康等元数据。`http_request` 新增 `credential_id` 与 `credential_header`，由服务端解密后按登记的头名注入，结果不回显明文；带凭据请求禁止跟随重定向，避免跨域泄露。
+- **资产维度维护与空间搜索用量**：新增任务级 `task_asset_dimensions` 与 `PUT /api/tasks/{id}/assets/{assetID}/dimensions`，可按资产维护适用测试维度，覆盖缺失时回退资产类型启发式；归档导出/恢复包含该表。空间搜索新增 `task_cyberspace_queries`，记录每次实际供应商调用的状态、结果数、耗时、失败与限流，任务状态接口和搜索回执返回累计用量，任务详情“空间搜索”页展示累计查询、失败、超时、限流与最近单次结果数；候选仍不产生资产或执行权限。
+- **被动空间搜索候选（`cyberspace`、`task_cyberspace_candidates`）**：新增 FOFA 与 Shodan 两个被动搜索来源，密钥只在 `config.json` 的 `cyberspace.*.key` 中配置，空密钥不发起请求。任务详情新增“空间搜索”页，按任务范围或人工输入的根域/查询拉取候选，只保存来源、目标、服务/端口、归属证据、DNS 证据与供应商更新时间；同根域且地址位于任务范围、或范围内的直连地址可标为自动接受，CDN/WAF 地址记为 `related_ip`，跨根域、CNAME 终点与弱归属证据保持待确认。批准/拒绝只修改候选状态并记录操作者与原因，不创建资产、意图或执行权限；候选表进入归档导出与恢复，旧归档缺表按空集恢复。
+- **WAF 预检与按意图降噪（`waf_check`、`task_service_defenses`）**：新增任务级目标防护画像，记录 `waf_state`、`block_state`、`confidence`、证据引用与计数明细。Worker 新增 `waf_check`，优先使用本机 `wafw00f`（固定参数与超时），缺失时用纯 Go 响应头、状态码与挑战页特征判断，最多发送两次普通 GET，不跟随跳转、不修改 Host/SNI、不发送攻击 payload。`http_request` 与 `response_diff` 首次访问目标前按任务缓存做一次预检，失败只记 `unknown` 并照常请求；已识别 WAF 的目标串行请求且最小间隔 1 秒（`defenses.request_interval_seconds` 可配，默认 1 秒；`defenses.preflight_ttl_seconds` 默认 3600 秒）。普通 403 只计数不暂停；连续挑战页、429 或同指纹封禁达到阈值时才暂停当前 intent，其他 intent 继续。平台自身拦截不计入目标 WAF。Worker 战术上下文与规划者 `graph_overview` 增加 `service_defenses` 摘要，固定提示加入“先确认目标防护再降速”。归档导出与恢复包含新表，旧归档缺表按空集恢复。
+- **适用维度覆盖矩阵（`dimension`、`graph_overview.dimension_coverage`）**：意图与 `report_finding` 新增可选 `dimension`（recon、authz、injection、upload、ssrf、rce、credential_reuse、data_export、payment、privesc、lateral、other），由规划者按实际手法选择，未填写或未知值归 `other`，不按摘要关键字猜测，也不回填历史意图。`graph_overview` 与规划者态势新增只读 `dimension_coverage`：按任务资产的类型与地址字段确定适用维度，不适用维度不计入缺口；每个适用维度按现有意图与漏洞取 `finding > running > open > done/zero_yield > untested` 的最高状态，`done` 仅在有漏洞或高价值 ProgressEvent 时成立。未知维度的意图单独计入 `unknown_intents`，`other` 不进入 11 个维度的缺口；矩阵输出不超过 4 KiB，不覆盖现有 `coverage` 块，也不执行探测、不派单、不产生执行权限。
+- **长链运行状态与交接提示（`checkpoint`、`graph_overview`）**：检查点新增连续无产出次数、最近有效产出时间、本次是否有高价值产出、本次通道故障次数与最近故障、路线自动续跳次数和交接提示；旧检查点缺字段按零值读取。finding 或高价值 ProgressEvent 使计数归零，通道、网络、策略与模型故障单独记录且不计入无产出，同一运行重试或重复结算不重复计数。路线视图新增 `run_health` 摘要，Worker 前序检查点显示最近有效产出、连续无产出、通道故障与自动续跳；规划者固定提示明确连续无产出时优先换机制或引用新证据。第一阶段只记录与提示，不新增自动终止规则，人工路线不自动停止。
+- **条件式自动续跳（`finding_followups`、`report_finding`）**：confirmed 且 high/critical 的漏洞写入后，按类别生成一条续跳意图并复用 `addOneIntent` 的父节点、资产、路线与血缘规则；意图 payload 带 `chain_parent_finding_id`、`chain_kind`、`chain_expected_impact`，摘要写明漏洞编号、类别与验收目标。`(finding_id, kind)` 唯一约束保证同一 finding 同类别只续跳一次；open intent 上限或同路线连续 3 次自动续跑时状态记 `deferred`，创建失败记 `failed` 并保留原因，不影响漏洞入库。`report_finding` 回执新增 `followup`，漏洞详情接口附带续跳列表；归档导出与恢复包含新表，旧归档缺表按空集恢复。
+- **结构化复现与确定性报告**：`report_finding` 新增可选 `reproduction`（入口、前置条件、最多 30 步请求/响应/预期/证明与证据引用），保存时校验长度与引用语法并写入探索节点 payload 与 `findings.reproduction`；流量编号仅在当前任务或直接来源任务可解析时标记 `verified`，否则保留原引用并标记 `unverified`。高/严重漏洞缺少步骤仍可入库，payload 与 DTO 标记 `incomplete`；最终报告只按结构化数据渲染复现步骤，详情页新增复现步骤卡片。
+- **漏洞报告证据引用核验**：`update_finding_report` 新增可选 `evidence_quotes`，保存报告时在同一个事务里记录每条引用的原文匹配结果，并替换该漏洞上一版引用记录。支持 `activity`、`traffic`、`artifact`、`node`、`finding`、`oast`、`listener`、`db` 来源；原文精确命中优先，仅允许 BOM 去除、换行统一、JSON 字符串反转义和二进制 SHA256 比对，并记录实际使用的匹配方式与未命中原因。跨任务、已删除、路径逃逸、符号链接逃逸和读取失败不会命中；字符串形式的引用因缺少原文标记为 `not_assessed`。任务报告新增“证据引用核验”一节，漏洞详情接口附带当前引用核验列表，命中只说明引用原文存在，不代表漏洞已确认。归档导出与恢复包含引用记录，旧归档缺少该表时按空集恢复。
+- **响应结构差分（`response_diff`）**：Worker 可对比两个文件、URL 或 `traffic:<id>` 响应的状态码、关键响应头与正文结构。JSON 按关键字递归比较，数组默认保序、可切换无序比较；时间戳、UUID、长十六进制、长 base64 与明显随机串只在双方对应位置都符合规则时忽略；凭据字段只报告差异、不回显秘密。差异最多 200 条，超长正文写入任务产物并返回 `artifact_ref`，`enumeration_candidate` 仅作测试线索。URL 请求沿用现有出站检查、录制代理与 Cookie 会话，流量读取校验任务归属，文件读取限制在任务目录内。
+- **影响阶梯与上报前自检（`evidence_check`、`report_finding`）**：新增 L0–L4 影响层级判断，按摘要、证据、双身份、记录数量、自建对象写入与回读给出 `impact_level`、`score`、`missing`、`src_ready` 和补齐建议；自检只提示缺口，不阻断漏洞入库、不改变等级与状态。`report_finding` 成功回执追加 `impact_level`、`src_ready`、`missing`，Worker 提示词加入“先证明影响、再上报”的固定口径。
+- **目标验收条目与开放式目标（`set_goals`、`prove_goal`）**：目标可声明 bounded/open_ended、多个验收条目（缺 id 时自动生成 c1、c2）及逐条证据绑定；开放式目标显示已验证交付次数并保持 partial，复合目标在全部条目有独立证据前不会标记 met。
+- **认证矩阵回写与单一受控核验（`credential_verify`、`credentials.*`）**：修复 `serverCredentialService` 缺少
+  `RecordCredentialOutcome` 导致 `credential_attempts` 永远停留在 `untested` 的问题；新增 `credential_verify` 统一入口，
+  自动识别 HTTP/SSH、复用 `session_login`/SSH 握手，并在调用前检查凭据熔断与单凭据×单目标尝试上限。熔断阈值、冷却时长与
+  尝试上限分别由 `credentials.lockout_threshold`、`credentials.cooldown_seconds`、`credentials.max_attempts_per_target` 配置。
+- **历史步骤脱敏回填与跳板空闲期配置**：注册凭据或任务描述令牌后，按任务异步清洗既有 `activity.summary/detail` 中的明文
+  （新写入仍走原脱敏链路）；`pivot.idle_timeout_seconds` 可配置跳板空闲回收时间（默认 30 分钟）。凭据被动捕获在最近 20 步
+  未命中时回退到本任务最近 200 条工具结果，再查本意图产物。
 
 - **任务级跳板通道与立足点台账（`internal/pivot`、`task_footholds`）**：新增任务级 `PivotManager`，支持 `ssh` 动态转发（可经
   `via_pivot` 多级串联）、带随机化请求头或 Cookie HMAC 与到期校验的 `http_bridge`（PHP、JSP、ASPX、Node.js、Python 模板）及
@@ -16,7 +48,7 @@
   `pivot_cloud_metadata`（远端云元数据受控放行）开关；`assets` 与 `task_scope` 新增 `network_zone` 与 `via_asset_id`，隔离不同任务的私网同址资产。
 - **跳板内网预授权范围与凭据脱敏（`task_authorized_cidrs`、`internal/egress`、`agent`）**：新增任务级预授权 CIDR 台账与
   `/api/tasks/{id}/authorized-cidrs` 接口，任务创建、任务模板与任务详情均可维护内网范围；直连与跳板共用同一包络判定，无 `allow` 规则时
-  目标必须落在预授权范围内，开启自动范围时跳板还需命中当前立足点观测；回环、控制面端口、云元数据与显式阻断规则仍优先拒绝。
+  填写预授权范围后，目标必须落在范围内；开启自动范围且范围非空时，跳板还需命中当前立足点观测。未填写范围时内网默认放行，但回环、控制面端口、云元数据与显式阻断规则仍优先拒绝。
   任务描述中的显式令牌与已加载凭据密钥在活动记录、工具入参与工具结果落盘前统一脱敏，避免明文密钥在审计与回放中扩散。
 - **立足点实例生命周期与网络命名空间（`task_footholds`、`assets.via_foothold_id`）**：新增 `instance_epoch`、`entry_fingerprint`、
   `last_verified_at` 与 `expired`/`superseded` 状态；跳板会话关闭、连续故障与入口指纹变化同步归档旧实例，`net_probe`、`http_request(pivot)`、
@@ -38,7 +70,9 @@
   HTTP 桥与 SSH 入口指纹分别纳入实际 ping 响应/主机公钥，同址重建可归档旧实例；`TargetHealth` 按
   `task:<id>:via:fh:<id>` 分开同址异实例的工时；SSH 通过 `ClientAuthCallback.AllowedMethods` 区分“口令被拒”和
   “服务端不接受口令”；目标软/硬让位同时要求连续无推进棒数与累计工时（2 棒/1800 秒软，4 棒/5400 秒硬），
-  且仅在任务仍有未覆盖资产时硬阻断；`llm_usage.queue_ms` 记录首事件排队、`ttft_ms` 记录首内容；
+  且仅在任务仍有未覆盖资产时硬阻断；`llm_usage` 分别记录客户端收到首个流事件（`first_event_ms`）和首个内容事件
+  （`first_content_ms`）的耗时。实测 0 毫秒保留为 0，未观测到的事件记为 `NULL`。历史 `queue_ms` 和 `ttft_ms`
+  在数据库升级及归档恢复时转换；无法确认的旧值记为 `NULL`，总耗时仍由 `latency_ms` 保存。
   流式调用增加 2 分钟无事件看门狗：提交前可安全重试，提交后只报 `stream idle` 不重放；
   `pass^k`/`Pass@k` 改为按 k 子集计算并拒绝不足 `N` 轮的组；L3 向导默认写入 `.env.l3`。
 - **L3 基准报告（`internal/bench`、`cmd/artex-bench`）**：新增 `pass^k`/`Pass@k`、flags 中位数与极差、每有效交付 Token/Worker 秒、
@@ -251,6 +285,36 @@
   初始横幅；`db_inspect` 错误结果新增稳定 `error_kind`（`net_err`/`auth_fail`/`query_err`）。
 
 #### 修复的问题
+
+- **模型请求脱敏**：发送前遮盖提示、历史工具参数和工具结果中的已登记秘密，不受诊断录制开关影响。完整 JSON 文本解码后脱敏，保留数字精度。签名内容、工具标识或参数名称含秘密时拒绝发送。共享替换器优先匹配同一位置的较长秘密。
+- **资产来源引用**：PostgreSQL 检查 `via_foothold_id` 是否对应已有台账。清理孤立引用时保留资产和网络域；恢复归档只重新关联快照内属于当前任务的台账。
+- **资产实例登记**：`net_probe`、`http_request`、`insert_assets` 与 `db_inspect` 经跳板发现资产时，按当前会话世代绑定 `task:<id>:via:fh:<row>`。同名旧台账即使仍为 `active` 也不能认领新资产；`db_inspect` 成功后会登记 IP 或服务资产。
+- **LLM 诊断记录脱敏**：`llm_records` 的请求正文、响应正文与原始 wire 文本在写入、读取和历史清洗时统一遮盖已登记秘密。新凭据登记后按任务回填既有记录，重复清洗幂等。
+- **任务结果统计**：任务列表和详情新增 `verified_deliveries`，按 `proves` 边统计已验证证据交付数。任务超时收尾时，最近一条真实工具结果若显示环境关停，`finish_reason` 记为 `env_expired`；本地台账写入不会掩盖该判定。
+- **批量探测四态**：HTTP 桥接批量探测按端口返回 `open/closed/timeout`，兼容旧版只返回开放端口的数组响应；策略拒绝仍覆盖为 `denied_by_policy`。
+- **立足点派发前复核**：自身接口判定同时校验会话世代与入口指纹，身份不一致的旧台账自动归档为 `superseded`；规划概览与 Worker 战术上下文新增 `last_blocker`（策略未开、通道故障、认证限流、攻击面穷尽）。
+- **凭据核验闭环**：无 endpoint 的凭据可从同族资产推断唯一目标并预置待测格；`credential_verify` 新增 mysql/postgres/redis/mssql，统一委托 `db_inspect` 做解密、出站检查与矩阵回写。
+- **推理耗时拆分**：`llm_usage` 新增 `gateway_queue_ms`（请求到响应头）与既有 `first_content_ms`（首内容）拆分；旧行保持 `NULL`，不复用已迁移的旧列名。
+- **开放式目标**：包含“尽可能多/尽量多/越多越好/as many as possible/maximize”的目标只记录已验证交付并保持 `open`，payload 标为 `partial`；任务在无 met 目标但有交付时返回 `goal_status=partial`。
+- **L2 合并门禁**：四容器靶场测试加入拉取请求与合并队列工作流；L3 仍依赖外部基准环境与 `N≥3` 实跑。
+- **活动与审批记录脱敏**：保存模型最终文本、异常信息和审批输入前遮盖已登记的秘密。工具参数按 JSON 值脱敏，保留大整数；审批与工具执行仍使用实际收到的参数进行匹配。
+- **出站观测校验当前会话**：授权判定仅使用当前健康会话同世代的核验记录。旧台账即使仍为 `active`，也不能为已替换的会话提供授权。
+
+- **预授权范围更新校验**：只有显式提交 `{"cidrs":[]}` 才能清空范围。缺失字段、空值、重复字段、超限或多余正文均拒绝，保留已保存的范围。
+- **转发会话撤销与台账同步**：关闭和降级通知只更新对应会话世代；暂停和正常停机先关闭会话再写入失效状态，空闲回收记为 `expired`。重复撤销不改写历史，状态写入失败会报告。
+
+- **预授权范围编辑**：读取成功后才允许编辑和保存，读取失败可重试，保存失败保留草稿。应用模板时，替换已填写的范围需确认；演示模式保留任务和模板的范围设置。
+- **归档脱敏校验**：发布前重新核验任务凭据，读取或解密失败时保留原件并拒绝发布。流式 LLM 记录逐行解析后再脱敏，保留 JSON 字段名与整数精度；归档清单检查数据值与嵌套字段，不把外层固定字段名误判为秘密。
+- **归档列表与搜索脱敏**：单条和批量归档入队时，对任务名称、描述、目标与分类名称脱敏后再保存。无法读取或解密凭据时拒绝入队。历史未脱敏标签不展示、不参与搜索，仍可按任务 ID 查询。
+
+- **出站授权使用当前任务与会话**：每次请求读取当前预授权 CIDR，读取失败即拒绝。开启自动范围时，常规转发只接受当前活跃会话经运行时核验的地址；接口配置、首检报告及旧会话观测不参与授权。代理按真实目的端口检查，指定转发会话但没有代理时拒绝直连。
+- **目标证明核查来源**：`prove_goal` 在同一事务内核查来源结果和对应调用。纯本机诊断即使只返回路由表，也不能将目标标记为 `met`；其他调用的同名 ID 不参与判定。
+- **探测统计区分拒绝与执行**：`probed_count` 不计入被策略拒绝的项目；全部拒绝时返回工具错误，并给出 `probed_count=0` 与 `open_count=0`。
+
+- **归档失败保留原始文件**：工作区和会话转录仅在写入归档包时脱敏，失败回滚后原文件字节不变。流量或证据含需脱敏内容、证据元数据与哈希不一致时，拒绝发布归档包。
+- **归档路径和会话转录脱敏**：文件名或目录名含已知秘密时拒绝发布。JSONL 会话转录逐行解析并脱敏；格式损坏或字段名含已知秘密时拒绝发布，保留原件。
+- **LLM断流后的重复执行与计量**：流已交付输出时，断流不会触发 Worker 自动重跑整个意图。静默看门狗只计等待上游事件的时间；用量记录保留 `stream_idle` 原因和最后一次等待时长。
+- **L1 防护回归**：拉取请求和合并队列在独立 PostgreSQL 上运行定向回归。未匹配或跳过任何选定测试均使检查失败。
 
 - **阶段一权限收紧、拒绝审计与错误上报（`internal/egress`、`internal/pivot`、`db`、`agent`、`server`）**：转发路径对私网、共享地址、内部域名、回环与云元数据均要求命中任务启用的 `allow` 规则，观测记录、`auto_pivot_scope` 与元数据开关不再单独授予访问权限；服务端按任务实时加载规则并在任务缺失时 fail-closed；`internal/pivot` 在 SOCKS5 返回 `0x02` 时记录脱敏结构化原因码与规则编号；历史无归属 `global` 私网资产仅对归属任务及其直接来源可见；`task_footholds` 探针观测限定为单地址 `/32` 并区分来源，台账写入失败不再静默忽略且关闭未持久化的会话；`db_inspect` 超时与故障按脱敏分类返回工具错误。
 - **产物读取与台账兼容**：`read_output` 优先读取当前意图目录，文件不存在时才回查任务根目录，继续拒绝越界路径和符号链接逃逸。立足点台账新增自身地址和网关地址字段，旧归档缺少这些字段时按空列表恢复。

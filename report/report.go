@@ -25,6 +25,9 @@ type Input struct {
 	// FinishReason is the actual end reason: completed / timeout /
 	// budget_exhausted / user_stopped / manual_finish / failed, empty when unknown.
 	FinishReason string
+	// EvidenceQuotes maps a finding node id to the quote checks saved with its
+	// report. A finding with no entry is rendered as "未提供引用核验".
+	EvidenceQuotes map[int64][]db.FindingEvidenceQuote
 }
 
 var goalStatusLabels = map[string]string{
@@ -44,25 +47,31 @@ var finishReasonLabels = map[string]string{
 }
 
 type findingView struct {
-	VulnClass string
-	Name      string
-	Severity  string
-	Summary   string
-	PoC       string
+	VulnClass    string
+	Name         string
+	Severity     string
+	Summary      string
+	PoC          string
+	Reproduction db.Reproduction
 }
 
 func parseFinding(n *db.Node) findingView {
 	var p struct {
-		VulnClass string `json:"vulnclass"`
-		Name      string `json:"name"`
-		Severity  string `json:"severity"`
-		Summary   string `json:"summary"`
-		Evidence  struct {
+		VulnClass    string           `json:"vulnclass"`
+		Name         string           `json:"name"`
+		Severity     string           `json:"severity"`
+		Summary      string           `json:"summary"`
+		Reproduction *db.Reproduction `json:"reproduction"`
+		Evidence     struct {
 			PoC string `json:"poc"`
 		} `json:"evidence"`
 	}
 	_ = json.Unmarshal(n.Payload, &p)
-	return findingView{p.VulnClass, p.Name, p.Severity, p.Summary, p.Evidence.PoC}
+	view := findingView{VulnClass: p.VulnClass, Name: p.Name, Severity: p.Severity, Summary: p.Summary, PoC: p.Evidence.PoC}
+	if p.Reproduction != nil {
+		view.Reproduction = *p.Reproduction
+	}
+	return view
 }
 
 var sevRank = map[string]int{"critical": 0, "high": 1, "medium": 2, "low": 3, "": 4}
@@ -117,13 +126,49 @@ func Markdown(in Input) string {
 		for i, f := range fs {
 			fmt.Fprintf(&b, "### %d. [%s] %s\n\n", i+1, strings.ToUpper(nz(f.Severity, "info")), nz(f.Name, nz(f.VulnClass, "未分类")))
 			fmt.Fprintf(&b, "%s\n\n", nz(f.Summary, ""))
+			writeReproductionMarkdown(&b, f.Reproduction)
 			if f.PoC != "" {
 				fmt.Fprintf(&b, "**PoC / 证据：**\n\n```\n%s\n```\n\n", f.PoC)
 			}
 		}
 	}
 
+	writeEvidenceVerification(&b, in)
+
 	return b.String()
+}
+
+// writeEvidenceVerification appends the per-finding quote check section. Matching
+// only says the excerpt occurs in the cited evidence; it does not confirm the
+// vulnerability itself.
+func writeEvidenceVerification(b *strings.Builder, in Input) {
+	b.WriteString("## 证据引用核验\n\n")
+	b.WriteString("核验只说明报告引用是否命中证据原文，不代表漏洞已确认。\n\n")
+	if len(in.Findings) == 0 {
+		b.WriteString("_未提供引用核验。_\n\n")
+		return
+	}
+	for i, n := range in.Findings {
+		f := parseFinding(n)
+		fmt.Fprintf(b, "### %d. [%s] %s\n\n", i+1, strings.ToUpper(nz(f.Severity, "info")), nz(f.Name, nz(f.VulnClass, "未分类")))
+		quotes := in.EvidenceQuotes[n.ID]
+		if len(quotes) == 0 {
+			b.WriteString("_未提供引用核验。_\n\n")
+			continue
+		}
+		b.WriteString("| 引用 | 状态 | 模式 | 原因 |\n| --- | --- | --- | --- |\n")
+		for _, q := range quotes {
+			mode := nz(q.MatchMode, "-")
+			reason := nz(q.Reason, "-")
+			fmt.Fprintf(b, "| %s | %s | %s | %s |\n", escapeMarkdownCell(q.Ref), q.MatchStatus, escapeMarkdownCell(mode), escapeMarkdownCell(reason))
+		}
+		b.WriteString("\n")
+	}
+}
+
+func escapeMarkdownCell(value string) string {
+	value = strings.ReplaceAll(value, "|", "\\|")
+	return strings.ReplaceAll(value, "\n", " ")
 }
 
 func nz(s, d string) string {

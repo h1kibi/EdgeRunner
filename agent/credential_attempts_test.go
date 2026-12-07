@@ -80,6 +80,52 @@ func TestRecordCredentialOutcomeKeepsTransportOutOfBreaker(t *testing.T) {
 	}
 }
 
+func TestRecordCredentialOutcomeWritesAuthOKFact(t *testing.T) {
+	d := testDB(t)
+	defer d.Close()
+	task, err := d.CreateTask("auth progress", "fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(task.ID)
+	assetID, err := d.Assets().UpsertIP(db.UpsertIPReq{IP: "10.44.0.7", TaskID: task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := d.Exploration(task.ExplorationID)
+	intent, err := store.AddIntent(map[string]any{"summary": "auth"}, 0, []int64{assetID}, "worker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := NewToolSet(store, "worker")
+	ts.SetTaskID(task.ID)
+	ts.SetAssetStore(d.Assets(), d.Companies())
+	ts.SetCredentialService(newFakeCredentialService())
+	ts.SetOwnerNode(intent)
+	ts.recordCredentialOutcome(1, "10.44.0.7", 5432, "postgres", db.AttemptOK, "")
+	facts, err := store.ListByKind(db.KindFact, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var authFact *db.Node
+	for _, fact := range facts {
+		if db.ParseFactPayload(fact.Payload).ProgressEvent == "auth_ok" {
+			authFact = fact
+			break
+		}
+	}
+	if authFact == nil {
+		t.Fatalf("auth_ok fact missing: %+v", facts)
+	}
+	anchors, err := store.AssetIDsForNodes([]int64{authFact.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !containsAssetID(anchors[authFact.ID], assetID) {
+		t.Fatalf("auth fact anchors = %v, want %d", anchors[authFact.ID], assetID)
+	}
+}
+
 func TestCredentialMatrixPendingFiltersAuthNoise(t *testing.T) {
 	svc := &attemptRecordingService{fakeCredentialService: newFakeCredentialService(), attempts: []db.CredentialAttempt{
 		{ID: 1, CredentialID: 4, TargetHost: "10.0.0.6", TargetPort: 22, Protocol: "ssh", Status: db.AttemptFail, AttemptCount: 2, LastError: "SSH 认证失败"},

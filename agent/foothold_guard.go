@@ -1,25 +1,44 @@
 package agent
 
 import (
+	"log"
 	"net"
 	"strings"
 
 	"github.com/Autumn-27/artex/db"
 )
 
-// footholdAlive reports whether a foothold's pivot session still exists. Without
-// a manager the session cannot be verified, so the ledger row keeps its original
-// behaviour.
-func (t *ToolSet) footholdAlive(name string) bool {
+// footholdCurrent reports whether a ledger row still identifies the same live
+// pivot session. Without a manager the session cannot be verified, so the row
+// keeps its original behaviour. A reused name with a different instance epoch or
+// entry fingerprint is an old row: it is superseded best-effort and never used
+// as the current target.
+func (t *ToolSet) footholdCurrent(row db.TaskFoothold) bool {
 	if t == nil || t.pivots == nil {
 		return true
 	}
-	name = strings.TrimSpace(name)
+	name := strings.TrimSpace(row.PivotName)
 	if name == "" {
 		return false
 	}
-	_, ok := t.pivots.Get(name)
-	return ok
+	session, ok := t.pivots.Get(name)
+	if !ok || session == nil {
+		return false
+	}
+	sessionEpoch := session.StartedAt.UnixNano()
+	epochMismatch := row.InstanceEpoch != 0 && sessionEpoch != 0 && row.InstanceEpoch != sessionEpoch
+	rowFingerprint := strings.TrimSpace(row.EntryFingerprint)
+	sessionFingerprint := strings.TrimSpace(session.EntryFingerprint)
+	fingerprintMismatch := rowFingerprint != "" && sessionFingerprint != "" && rowFingerprint != sessionFingerprint
+	if !epochMismatch && !fingerprintMismatch {
+		return true
+	}
+	if t.footholds != nil && t.taskID > 0 {
+		if _, err := t.footholds.UpdateTaskFootholdState(t.taskID, name, row.InstanceEpoch, "superseded", "入口会话身份不一致"); err != nil {
+			log.Printf("[egress] 立足点旧实例标记失败 task_id=%d pivot=%s epoch=%d: %v", t.taskID, name, row.InstanceEpoch, err)
+		}
+	}
+	return false
 }
 
 // footholdSelfTargets returns the active footholds' own interface addresses and
@@ -36,7 +55,7 @@ func (t *ToolSet) footholdSelfTargets() (map[string]bool, map[int64]bool) {
 		return self, assets
 	}
 	for _, row := range rows {
-		if row.State != "active" || !t.footholdAlive(row.PivotName) {
+		if row.State != "active" || !t.footholdCurrent(row) {
 			continue
 		}
 		if row.AssetID > 0 {
@@ -72,7 +91,7 @@ func footholdFirstCheckBlock(t *ToolSet) string {
 	}
 	active := false
 	for _, row := range rows {
-		if row.State == "active" && t.footholdAlive(row.PivotName) {
+		if row.State == "active" && t.footholdCurrent(row) {
 			active = true
 			break
 		}
@@ -86,6 +105,6 @@ func footholdFirstCheckBlock(t *ToolSet) string {
 		"然后把结果用 `foothold_report` 写回，区分三类：\n" +
 		"- `self_ips`：本机接口地址，禁止当作外部横向目标；\n" +
 		"- `gateway_ips`：默认路由网关，规划中降权，没有独立凭据/证据不要分配 deep；\n" +
-		"- `interface_cidrs`（接口配置）与 `probed_cidrs`（实际收到响应的地址，单地址按 /32）：文本里提到的地址不算观测。\n" +
+		"- `interface_cidrs` 与 `probed_cidrs` 仅用于记录报告，出站授权仍以任务范围和当前会话的运行时核验结果为准。\n" +
 		"发现的有效凭据直接调用 `credential_add`（role/kind 必填，username/endpoint 尽量填，来源可省略，会自动检索最近步骤与产物）。"
 }

@@ -43,6 +43,20 @@ func (t *Traffic) ReadEvidence(ctx context.Context, ids []string, consume func(E
 	return nil
 }
 
+// ExchangeTaskID returns the task that recorded one exchange. Zero means the
+// exchange predates task tagging (legacy records); callers treat it like the
+// existing traffic_get scope check.
+func (t *Traffic) ExchangeTaskID(id string) (int64, error) {
+	if t == nil || t.db == nil {
+		return 0, errors.New("流量录制存储不可用")
+	}
+	var taskID int64
+	if err := t.db.QueryRow(`SELECT COALESCE(task_id, 0) FROM exchanges WHERE id=?`, strings.TrimSpace(id)).Scan(&taskID); err != nil {
+		return 0, err
+	}
+	return taskID, nil
+}
+
 func (t *Traffic) readEvidence(id string, consume func(EvidenceExchange) error) error {
 	e := EvidenceExchange{ID: id}
 	var legacy string

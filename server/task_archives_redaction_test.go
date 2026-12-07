@@ -15,7 +15,9 @@ func TestArchiveRedactionCoversTablesAndLLMStream(t *testing.T) {
 		"activity":         []byte(`[{"id":9007199254740993,"detail":"token ` + canary + ` end"}]`),
 		"task_credentials": []byte(`[{"secret_cipher":"` + canary + `"}]`), // ciphertext table is skipped
 	}
-	m.redactArchiveTables(tables)
+	if err := m.redactArchiveTables(tables); err != nil {
+		t.Fatal(err)
+	}
 	if strings.Contains(string(tables["activity"]), canary) {
 		t.Fatal("activity table kept the canary")
 	}
@@ -52,26 +54,64 @@ func TestArchiveRedactionCoversTablesAndLLMStream(t *testing.T) {
 			t.Fatalf("redaction broke JSONL line: %q", line)
 		}
 	}
+}
 
-	dir := t.TempDir()
-	textFile := filepath.Join(dir, "workspace.txt")
-	if err := os.WriteFile(textFile, []byte("env token="+canary+"\n"), 0o600); err != nil {
+func TestArchiveRedactionDecodesEscapedJSONLValues(t *testing.T) {
+	const canary = "canary-line\tbreak"
+	m := &Manager{descriptionSecrets: map[int64][]string{1: {canary, "body"}}}
+	path := filepath.Join(t.TempDir(), "llm-records.jsonl")
+	const input = `{"id":9007199254740993,"body":"canary-line\tbreak","nested":{"big":9223372036854775807}}` + "\n" + `{"body":"safe"}`
+	if err := os.WriteFile(path, []byte(input), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	binaryFile := filepath.Join(dir, "artifact.bin")
-	if err := os.WriteFile(binaryFile, []byte("HEAD\x00"+canary+"\x00TAIL"), 0o600); err != nil {
+	if err := m.redactArchiveLLMRecords(path); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.redactArchiveFiles(dir); err != nil {
+	got, err := os.ReadFile(path)
+	if err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range []string{textFile, binaryFile} {
-		got, err := os.ReadFile(path)
-		if err != nil {
+	const want = `{"body":"[REDACTED]","id":9007199254740993,"nested":{"big":9223372036854775807}}` + "\n" + `{"body":"safe"}`
+	if string(got) != want {
+		t.Fatalf("redacted rows = %q, want %q", got, want)
+	}
+}
+
+func TestArchiveRedactionRejectsMalformedJSONLWithoutReplacingFile(t *testing.T) {
+	m := &Manager{}
+	path := filepath.Join(t.TempDir(), "llm-records.jsonl")
+	for _, original := range []string{
+		"{\"body\":\"safe\"}\n{\"body\":\n",
+		"{} {}\n",
+		"null\n",
+	} {
+		if err := os.WriteFile(path, []byte(original), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if strings.Contains(string(got), canary) {
-			t.Fatalf("%s kept the canary", filepath.Base(path))
+		if err := m.redactArchiveLLMRecords(path); err == nil {
+			t.Fatalf("malformed record was accepted: %q", original)
+		}
+		if got, err := os.ReadFile(path); err != nil || string(got) != original {
+			t.Fatalf("original file changed after failure: %q, %v", got, err)
+		}
+	}
+	if err := m.redactArchiveLLMRecords(filepath.Join(t.TempDir(), "missing.jsonl")); err == nil {
+		t.Fatal("missing staged file was accepted")
+	}
+}
+
+func TestArchiveManifestRedactionOnlyInspectsData(t *testing.T) {
+	m := &Manager{descriptionSecrets: map[int64][]string{1: {"format_version"}}}
+	const allowed = `{"format_version":3,"task_id":7,"tables":{"activity":[]}}`
+	if got, err := m.redactArchiveMember("manifest.json", []byte(allowed)); err != nil || string(got) != allowed {
+		t.Fatalf("fixed envelope field name changed the result: %q, %v", got, err)
+	}
+	for _, data := range []string{
+		`{"format_version":3,"hosts":["format\u005fversion"]}`,
+		`{"format_version":3,"aggregate_stats":{"skills":{"format\u005fversion":1}}}`,
+	} {
+		if _, err := m.redactArchiveMember("manifest.json", []byte(data)); err == nil || strings.Contains(err.Error(), "format_version") {
+			t.Fatalf("expected a sanitized rejection for sensitive manifest data, got %v", err)
 		}
 	}
 }

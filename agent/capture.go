@@ -2,7 +2,6 @@ package agent
 
 import (
 	"context"
-	"encoding/json"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -83,10 +82,11 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 			flush()
 			if ctx.Err() != nil { // engine/user cancellation, not a provider failure
 				sum, detail := terminalText(ctx, &harness.Terminal{Reason: reason, Err: ctx.Err()}, lastTool)
-				rec(activityWithUsage(db.Activity{Kind: "result", Summary: firstLine(sum, 400), Detail: detail}, lastUsage))
+				rec(resultActivity(sum, detail, false, lastUsage))
 				return finalText, reason, ctx.Err()
 			}
-			rec(activityWithUsage(db.Activity{Kind: "result", IsError: true, Summary: "执行出错: " + err.Error(), Detail: err.Error()}, lastUsage))
+			message := intercept.RedactSecrets(err.Error())
+			rec(activityWithUsage(db.Activity{Kind: "result", IsError: true, Summary: firstLine("执行出错: "+message, 400), Detail: message}, lastUsage))
 			return finalText, reason, err
 		}
 		switch ev.Kind {
@@ -96,10 +96,8 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 			}
 			flush()
 			toolNames[ev.ToolUse.ID] = ev.ToolUse.Name
-			scrubbed := scrubToolInput(ev.ToolUse.Name, ev.ToolUse.Input)
-			in := string(scrubbed)
+			in := string(auditTrace.Start(ev.ToolUse.ID, ev.ToolUse.Name, ev.ToolUse.Input))
 			lastTool.start(ev.ToolUse.ID, ev.ToolUse.Name, in)
-			auditTrace.Start(ev.ToolUse.ID, ev.ToolUse.Name, scrubbed)
 			rec(db.Activity{Kind: "tool_use", Tool: ev.ToolUse.Name, ToolUseID: ev.ToolUse.ID,
 				Summary: ev.ToolUse.Name + " " + firstLine(in, 200), Detail: in})
 		case harness.KindToolResult:
@@ -147,10 +145,7 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 					sum, detail = terminalText(ctx, ev.Terminal, lastTool)
 				}
 				u := ev.Terminal.Usage // cumulative token usage for this session
-				rec(db.Activity{Kind: "result", IsError: ev.Terminal.Err != nil,
-					Summary: firstLine(sum, 400), Detail: detail,
-					InputTokens: &u.InputTokens, OutputTokens: &u.OutputTokens,
-					CacheReadTokens: &u.CacheReadTokens, CacheWriteTokens: &u.CacheWriteTokens})
+				rec(resultActivity(sum, detail, ev.Terminal.Err != nil, &u))
 				if ev.Terminal.Err != nil {
 					rerr = ev.Terminal.Err
 				}
@@ -159,6 +154,23 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 	}
 	flush() // safety: any unflushed text if the stream ended without KindResult
 	return finalText, reason, rerr
+}
+
+// resultActivity redacts the complete terminal text before the preview is
+// truncated. Summary and detail usually share one source string, which is
+// scrubbed once in that case.
+func resultActivity(summary, detail string, isError bool, usage *llm.Usage) db.Activity {
+	same := summary == detail
+	detail = intercept.RedactSecrets(detail)
+	if same {
+		summary = detail
+	} else {
+		summary = intercept.RedactSecrets(summary)
+	}
+	return activityWithUsage(db.Activity{
+		Kind: "result", IsError: isError,
+		Summary: firstLine(summary, 400), Detail: detail,
+	}, usage)
 }
 
 func activityWithUsage(activity db.Activity, usage *llm.Usage) db.Activity {
@@ -211,7 +223,7 @@ func approvalHistory(messages []llm.Message) []db.InterceptContextEntry {
 			case llm.BlockText:
 				entry.Text = block.Text
 			case llm.BlockToolUse:
-				entry.Kind, entry.Tool, entry.ToolUseID, entry.Text = "tool_use", block.Name, block.ID, string(scrubToolInput(block.Name, block.Input))
+				entry.Kind, entry.Tool, entry.ToolUseID, entry.Text = "tool_use", block.Name, block.ID, string(block.Input)
 			case llm.BlockToolResult:
 				entry.Kind, entry.ToolUseID, entry.Text, entry.IsError = "tool_result", block.ToolUseID, blocksText(block.Content), block.IsError
 			default:
@@ -221,53 +233,4 @@ func approvalHistory(messages []llm.Message) []db.InterceptContextEntry {
 		}
 	}
 	return entries
-}
-
-// scrubToolInput redacts plaintext secrets before a tool call reaches the audit
-// trace, activity table or approval judge. The real handler still receives the
-// original bytes, so the controlled write path is unaffected.
-func scrubToolInput(toolName string, raw json.RawMessage) json.RawMessage {
-	if len(raw) == 0 {
-		return raw
-	}
-	var v any
-	if err := json.Unmarshal(raw, &v); err != nil {
-		return raw
-	}
-	scrubSecrets(v, toolName == "credential_add" || toolName == "session_login")
-	out, err := json.Marshal(v)
-	if err != nil {
-		return raw
-	}
-	return json.RawMessage(intercept.RedactSecrets(string(out)))
-}
-
-func scrubSecrets(v any, redactAll bool) {
-	switch node := v.(type) {
-	case map[string]any:
-		for key, value := range node {
-			if redactAll && (key == "secret" || key == "password" || key == "token" || key == "private_key" || key == "passwd") {
-				if s, ok := value.(string); ok && strings.TrimSpace(s) != "" {
-					node[key] = "[REDACTED]"
-					continue
-				}
-			}
-			if key == "credential_candidates" {
-				if list, ok := value.([]any); ok {
-					for _, item := range list {
-						if m, ok := item.(map[string]any); ok {
-							if s, ok := m["secret"].(string); ok && strings.TrimSpace(s) != "" {
-								m["secret"] = "[REDACTED]"
-							}
-						}
-					}
-				}
-			}
-			scrubSecrets(value, redactAll)
-		}
-	case []any:
-		for _, item := range node {
-			scrubSecrets(item, redactAll)
-		}
-	}
 }

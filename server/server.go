@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/llmpool"
@@ -45,6 +46,9 @@ type Server struct {
 
 	skillDir string // root directory for skill subdirectories
 	jwtKey   []byte // HS256 signing key loaded from / generated into dataDir/jwt.key
+	// cyberspace holds the passive search provider credentials resolved at
+	// startup. Keys never leave this struct.
+	cyberspace config.CyberspaceSettings
 
 	// concMu serializes concurrency-cap decisions (admission + reconcile) so a
 	// scheduler tick and an HTTP settings change / task creation can't both count
@@ -154,7 +158,8 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		triggerActive: map[string]int{}, triggerCfg: map[string]triggerBehavior{},
 		profChatAgents: map[int64]*agent.ChatAgent{},
 		provByProfile:  map[int64]*provEntry{}, llmHealth: newLLMHealthRegistry(m.pg),
-		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1)}
+		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1),
+		cyberspace: config.Load().CyberspaceSettings()}
 	s.initSideQuestions()
 	// One-time upgrade from the duplicated watchdog cycle settings; must run
 	// before the runtime reads its configuration. A failed migration must not
@@ -759,6 +764,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/tasks/{id}/asset-refs", s.taskAssetRefs)
 	mux.HandleFunc("POST /api/tasks/{id}/assets", s.attachTaskAssets)
 	mux.HandleFunc("DELETE /api/tasks/{id}/assets/{assetID}", s.detachTaskAsset)
+	mux.HandleFunc("PUT /api/tasks/{id}/assets/{assetID}/dimensions", s.updateTaskAssetDimensions)
 	mux.HandleFunc("GET /api/tasks/{id}/intent-assets", s.taskIntentAssets)
 	mux.HandleFunc("GET /api/tasks/{id}/pivots", s.getTaskPivots)
 	mux.HandleFunc("GET /api/tasks/{id}/credentials", s.getTaskCredentials)
@@ -775,6 +781,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/workspace/upload", s.wsUpload)
 	mux.HandleFunc("GET /api/tasks/{id}/authorized-cidrs", s.taskAuthorizedCIDRs)
 	mux.HandleFunc("PUT /api/tasks/{id}/authorized-cidrs", s.setTaskAuthorizedCIDRs)
+	mux.HandleFunc("GET /api/tasks/{id}/cyberspace/status", s.cyberspaceStatus)
+	mux.HandleFunc("POST /api/tasks/{id}/cyberspace/search", s.cyberspaceSearch)
+	mux.HandleFunc("GET /api/tasks/{id}/cyberspace/candidates", s.cyberspaceListCandidates)
+	mux.HandleFunc("POST /api/tasks/{id}/cyberspace/candidates/{candidate_id}/approve", s.cyberspaceApproveCandidate)
+	mux.HandleFunc("POST /api/tasks/{id}/cyberspace/candidates/{candidate_id}/reject", s.cyberspaceRejectCandidate)
 	mux.HandleFunc("GET /api/tasks/{id}/scope", s.taskScopeList)
 	mux.HandleFunc("POST /api/tasks/{id}/scope", s.taskScopeAdd)
 	mux.HandleFunc("DELETE /api/tasks/{id}/scope/{sid}", s.taskScopeDelete)
@@ -1110,9 +1121,11 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 	archiveBlockers, _ := s.m.PG().TaskArchiveBlockers()
 	dtos := make([]TaskDTO, 0, len(list))
 	for _, t := range list {
-		dto := taskDTO(t, s.resolvedTaskStatus(t))
-		applyTaskArchiveBlocker(&dto, archiveBlockers)
 		metric := metrics[t.ExpID]
+		// Bulk metrics already carry goal and delivery counts: build the DTO
+		// without per-task store reads so the list stays one query.
+		dto := taskDTOWithGoals(t, s.resolvedTaskStatus(t), metric.Goals.Total, metric.Goals.Met, metric.VerifiedDeliveries)
+		applyTaskArchiveBlocker(&dto, archiveBlockers)
 		dto.Tokens = tokenTotalDTO(metric.Tokens)
 		// prefer the live in-memory heartbeat (fresher) and fall back to the
 		// persisted max activity time (survives restarts) for run-duration display.
@@ -1653,6 +1666,7 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		CoverageEnabled: req.CoverageEnabled,
 		InterceptRules:  interceptRules,
 		AuthorizedCIDRs: authorizedCIDRs,
+		AutoPivotScope:  req.AutoPivotScope,
 	})
 	if err != nil {
 		if errors.Is(err, db.ErrTaskCategoryInvalid) || errors.Is(err, db.ErrTaskCategoryNotFound) {
@@ -1666,18 +1680,18 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	if req.AutoPivotScope != nil || req.PivotCloudMetadata != nil {
-		if updated, perr := s.m.UpdateTaskPivotSettings(t.ID, req.AutoPivotScope, req.PivotCloudMetadata); perr != nil {
+	if req.PivotCloudMetadata != nil {
+		if updated, perr := s.m.UpdateTaskPivotSettings(t.ID, nil, req.PivotCloudMetadata); perr != nil {
 			writeErr(w, 500, perr.Error())
 			return
 		} else if updated != nil {
 			t = updated
 		}
 	}
-	log.Printf("[task] 新建任务 #%s «%s» 目标: %s", t.ID, req.Description, req.Goal)
+	log.Printf("[task] 新建任务 #%s «%s» 目标: %s", t.ID, t.Description, t.Goal)
 	// 共享的建后流程(seed + 种子意图 + 后台目标分解 + engine.Run),与 spawn_task 复用同一段。
 	// launchTask 内部异步,不阻塞 UI —— 目标分解在后台可见地进行。
-	s.launchTask(t, req.Description+" "+req.Goal, req.SeedFirstIntent != nil && *req.SeedFirstIntent)
+	s.launchTask(t, t.Description+" "+t.Goal, req.SeedFirstIntent != nil && *req.SeedFirstIntent)
 	writeJSON(w, 201, taskDTO(t, s.resolvedTaskStatus(t)))
 }
 
@@ -1890,6 +1904,7 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 	if metrics, err := s.m.PG().TaskListMetricsAll(); err == nil {
 		if metric, ok := metrics[t.ExpID]; ok {
 			dto.LastActivity = metric.LastActivity
+			dto.VerifiedDeliveries = metric.VerifiedDeliveries
 		}
 	}
 	if live := s.engine.LastActivity(t.ID); live > dto.LastActivity {
@@ -2258,6 +2273,12 @@ func (s *Server) getFinding(w http.ResponseWriter, r *http.Request) {
 	}
 	assets := s.resolveAssetIDs(f.AssetIDs)
 	dto := findingFromDB(f, assets)
+	if quotes, qerr := s.m.pg.FindingEvidenceQuotes(f.ID); qerr == nil {
+		dto.EvidenceQuotes = quotes
+	}
+	if followups, ferr := s.m.pg.FindingFollowups(f.ID); ferr == nil {
+		dto.Followups = followups
+	}
 	if contextTaskID := strings.TrimSpace(r.URL.Query().Get("context_task")); contextTaskID != "" {
 		contextTask := s.m.ResolveTask(contextTaskID)
 		if contextTask == nil {
@@ -4132,6 +4153,10 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	findings, _ := t.Store.ListByKind(db.KindFinding, 1000) // 纯漏洞（事实是独立的 KindFact，不进报告）
+	var evidenceQuotes map[int64][]db.FindingEvidenceQuote
+	if taskID, err := strconv.ParseInt(t.ID, 10, 64); err == nil {
+		evidenceQuotes, _ = s.m.pg.FindingEvidenceQuotesByTask(taskID)
+	}
 	counts := map[string]int{}
 	for _, ty := range []string{"root_domain", "ip", "subdomain", "app", "service", "endpoint"} {
 		ns, _ := s.m.Assets().QueryByType(ty, 100000, 0)
@@ -4144,8 +4169,9 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 	md := report.Markdown(report.Input{
 		Title: t.Description, Goal: t.Goal, GeneratedAt: time.Now(),
 		AssetCounts: counts, Findings: findings,
-		GoalStatus:   goalStatusFromCounts(totalGoals, metGoals),
-		FinishReason: lifecycle.FinishReason,
+		GoalStatus:     goalStatusFromCounts(totalGoals, metGoals, t.verifiedDeliveries()),
+		FinishReason:   lifecycle.FinishReason,
+		EvidenceQuotes: evidenceQuotes,
 	})
 	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
 	w.WriteHeader(200)

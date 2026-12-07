@@ -240,6 +240,9 @@ CGO_ENABLED=0 go build -tags embedui -o artex ./cmd/artex
 **执行环境（Windows）**：未显式配置 `wsl_distro` 或 `ARTEX_WSL_DISTRO` 时默认使用本机 PowerShell（优先 `pwsh.exe`），统一配置无 BOM UTF-8 编码、静默进度条、去 `curl`/`wget` 别名与进程树超时清理；需要 Linux 工具链时可通过 `config.json` 的 `"wsl_distro"` 或 `ARTEX_WSL_DISTRO=<distro>` 显式指定发行版（支持按需 `wsl -d <distro>` 调用）。
 
 **内置 OAST**：服务开机自动启动 HTTP 与 DNS 带外回调监听（`oast_generate` / `oast_poll`），或通过 `config.json` 的 `oast` 字段指向外部 `interactsh` 服务。
+
+**跳板与认证矩阵**：`pivot.idle_timeout_seconds` 控制无活动连接跳板的回收时间（默认 1800 秒）；`credentials.lockout_threshold`、`credentials.cooldown_seconds`、`credentials.max_attempts_per_target` 控制凭据熔断阈值、冷却时长与单凭据×单目标尝试上限（默认 2 次 / 1800 秒 / 5 次）。
+
 ### 反向代理部署（HTTPS / 只开放 443）
 
 前端和 API/SSE 都由同一个后端端口（默认 `:8787`）提供，实时活动流默认走**同源**地址，因此**无需配置 `NEXT_PUBLIC_SSE_BASE`**，公网只开放 443、把 8787 留在内网即可。

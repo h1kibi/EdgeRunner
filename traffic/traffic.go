@@ -182,6 +182,9 @@ type Traffic struct {
 	// transparent-passthrough paths honor it (go-mitmproxy's getUpstreamConn),
 	// so no host escapes it. Hot-swappable at runtime via SetUpstreamProxy.
 	upstream atomic.Pointer[url.URL]
+	// defenseMu guards the optional defense observer installed by the server.
+	defenseMu sync.RWMutex
+	defense   DefenseHook
 	// pivotResolver maps a tagged pivot index to that pivot's local SOCKS5
 	// listener. Set by the host when a task has pivots; nil means a tagged
 	// pivot request cannot be routed and is refused rather than sent direct.
@@ -244,6 +247,46 @@ func (t *Traffic) Recording() bool {
 // response so the caller sees the refusal instead of a hang; reason is shown to the
 // agent. Implementations must be concurrency-safe.
 type EgressGateFunc func(taskID int64, host string, req *http.Request) (allowed bool, reason string)
+
+// DefenseHook observes requests that reach the recording proxy, including Bash
+// curl and other tools that bypass http_request. It is optional: nil keeps the
+// proxy as a pure recorder.
+type DefenseHook interface {
+	// BeforeRequest may pace the request and returns a release callback. A nil
+	// return is treated as a no-op release.
+	BeforeRequest(ctx context.Context, taskID, intentID int64, req *http.Request) func()
+	AfterResponse(ctx context.Context, taskID, intentID int64, req *http.Request, status int, header http.Header, body []byte)
+	RequestFailed(ctx context.Context, taskID, intentID int64, req *http.Request, err error)
+}
+
+const (
+	// DefenseManagedHeader is set by http_request when the agent-side defense
+	// wrapper already paced/observed the request. The traffic sink strips it and
+	// skips its own defense pass to avoid double counting.
+	DefenseManagedHeader = "X-ARTEX-Defense-Managed"
+	// DefenseProbeHeader marks the low-risk WAF preflight requests. They must not
+	// trigger another preflight.
+	DefenseProbeHeader = "X-ARTEX-Defense-Probe"
+)
+
+// SetDefenseHook installs the optional defense observer. nil removes it.
+func (t *Traffic) SetDefenseHook(h DefenseHook) {
+	if t == nil {
+		return
+	}
+	t.defenseMu.Lock()
+	t.defense = h
+	t.defenseMu.Unlock()
+}
+
+func (t *Traffic) currentDefenseHook() DefenseHook {
+	if t == nil {
+		return nil
+	}
+	t.defenseMu.RLock()
+	defer t.defenseMu.RUnlock()
+	return t.defense
+}
 
 // SetEgressGate installs the egress scope gate. nil removes it.
 func (t *Traffic) SetEgressGate(fn EgressGateFunc) {
@@ -711,13 +754,100 @@ func (t *Traffic) DB() *sql.DB { return t.db }
 // sink is the go-mitmproxy addon that records completed exchanges.
 type sink struct {
 	mproxy.BaseAddon
-	t *Traffic
+	t       *Traffic
+	pending sync.Map // *mproxy.Flow -> func() release
+}
+
+func (s *sink) releaseDefense(f *mproxy.Flow) {
+	if v, ok := s.pending.LoadAndDelete(f); ok {
+		if release, ok := v.(func()); ok && release != nil {
+			release()
+		}
+	}
+}
+
+func (s *sink) observeDefense(f *mproxy.Flow) {
+	if f == nil {
+		return
+	}
+	if _, armed := s.pending.Load(f); !armed {
+		return
+	}
+	if f.Request == nil || f.Request.URL == nil {
+		s.releaseDefense(f)
+		return
+	}
+	hook := s.t.currentDefenseHook()
+	if hook == nil {
+		s.releaseDefense(f)
+		return
+	}
+	tag := s.t.tagFor(f)
+	req := egressRequestForRule(gateRequest(f))
+	if req == nil || req.URL == nil || tag.TaskID <= 0 {
+		s.releaseDefense(f)
+		return
+	}
+	if f.Response != nil {
+		hook.AfterResponse(context.Background(), tag.TaskID, tag.IntentID, req, f.Response.StatusCode, f.Response.Header, f.Response.Body)
+	}
+	s.releaseDefense(f)
+}
+
+func (s *sink) armDefense(f *mproxy.Flow) {
+	if f == nil || f.Request == nil || f.Request.URL == nil || f.Request.Method == http.MethodConnect {
+		return
+	}
+	// The agent-side wrapper or a nested WAF probe owns this request.
+	if f.Request.Header.Get(DefenseManagedHeader) != "" || f.Request.Header.Get(DefenseProbeHeader) != "" {
+		f.Request.Header.Del(DefenseManagedHeader)
+		f.Request.Header.Del(DefenseProbeHeader)
+		return
+	}
+	hook := s.t.currentDefenseHook()
+	if hook == nil {
+		return
+	}
+	tag := s.t.tagFor(f)
+	req := egressRequestForRule(gateRequest(f))
+	if req == nil || req.URL == nil || tag.TaskID <= 0 {
+		return
+	}
+	release := hook.BeforeRequest(context.Background(), tag.TaskID, tag.IntentID, req)
+	if release != nil {
+		s.pending.Store(f, release)
+	}
+}
+
+func (s *sink) failDefense(f *mproxy.Flow, cause error) {
+	if f == nil {
+		return
+	}
+	if _, armed := s.pending.Load(f); !armed {
+		return
+	}
+	if f.Request == nil || f.Request.URL == nil {
+		s.releaseDefense(f)
+		return
+	}
+	hook := s.t.currentDefenseHook()
+	if hook == nil {
+		s.releaseDefense(f)
+		return
+	}
+	tag := s.t.tagFor(f)
+	req := egressRequestForRule(gateRequest(f))
+	if req != nil && req.URL != nil && tag.TaskID > 0 {
+		hook.RequestFailed(context.Background(), tag.TaskID, tag.IntentID, req, cause)
+	}
+	s.releaseDefense(f)
 }
 
 func (s *sink) Response(f *mproxy.Flow) {
 	if f.Request == nil || f.Response == nil {
 		return
 	}
+	s.observeDefense(f)
 	if !s.t.Recording() {
 		// Capture is off, but this proxy is still the egress path (and therefore the
 		// scope gate below). Forwarding without recording is the whole point.
@@ -755,6 +885,7 @@ func (s *sink) Requestheaders(f *mproxy.Flow) {
 	if s.t.gateEgress(f) {
 		return
 	}
+	s.armDefense(f)
 	// 客户端可能在同一条代理连接上依次向多个明文 HTTP 目标主机发包，也可能中途
 	// 取消请求。go-mitmproxy 默认把整条连接绑定到首个目标主机的上游套接字，后续
 	// 请求的响应会从该套接字读回，造成不同目标之间的响应串流。启用独立上游连接池
@@ -768,7 +899,10 @@ func (s *sink) Requestheaders(f *mproxy.Flow) {
 // the failure looks proxy/protocol-caused (h2 quirks, HEAD-with-body) — not a
 // plain target-unreachable error — we fall back to transparent passthrough for
 // this host for passTTL so future requests reach the target.
-func (s *sink) RequestError(f *mproxy.Flow, err error) { s.t.maybePassthrough(f, err) }
+func (s *sink) RequestError(f *mproxy.Flow, err error) {
+	s.failDefense(f, err)
+	s.t.maybePassthrough(f, err)
+}
 
 // passTTL bounds how long a host stays on the transparent-passthrough path. It is
 // long enough to let a genuinely incompatible endpoint (an h2-only service, a

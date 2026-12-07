@@ -348,13 +348,19 @@ type RecordFindingInput struct {
 	VulnClass, Name, Severity, Summary, Evidence, Worker string
 	AssetIDs                                             []int64
 	EvidenceRefs                                         []string
-	RouteID                                              int64
-	RunID                                                string
+	// Reproduction is the optional structured reproduction. Nil means omitted;
+	// it is normalized inside RecordFindingTx before any row is written.
+	Reproduction *Reproduction
+	RouteID      int64
+	RunID        string
 	// TriageState is the Auto-Triager verdict for this report: "confirmed" when
 	// re-checkable evidence backs it, "verifying" when only text evidence exists.
 	// Empty means "not triaged" and reads as confirmed (legacy callers/tests), so
 	// goal proof keeps working for every pre-existing row.
 	TriageState string
+	// Dimension is the technique axis the reporter declared. Empty becomes
+	// "other" in the payload; it is never inferred from summary text.
+	Dimension string
 }
 
 type RecordedFinding struct {
@@ -387,7 +393,22 @@ func RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput, pre
 			return nil, errors.New("intent_id 必须是本任务的意图（关联任务意图只读）")
 		}
 	}
+	reproduction, err := NormalizeReproduction(in.Reproduction)
+	if err != nil {
+		return nil, err
+	}
 	payloadMap := map[string]any{"vulnclass": in.VulnClass, "name": in.Name, "severity": in.Severity, "summary": in.Summary, "evidence": map[string]any{"by": in.Worker, "poc": in.Evidence}}
+	dimension := strings.TrimSpace(in.Dimension)
+	if dimension == "" {
+		dimension = "other"
+	}
+	payloadMap["dimension"] = dimension
+	if in.Reproduction != nil {
+		payloadMap["reproduction"] = reproduction
+	}
+	// The status is explicit in the payload even when reproduction is omitted, so
+	// downstream readers never have to infer "no key" versus "no steps".
+	payloadMap["reproduction_status"] = reproduction.Status()
 	if len(in.EvidenceRefs) > 0 {
 		payloadMap["evidence_refs"] = in.EvidenceRefs
 	}
@@ -428,8 +449,12 @@ VALUES($1,'finding',$2,9,'confirmed',$3) RETURNING id`, in.ExplorationID, string
 	if triage == "" {
 		triage = "confirmed"
 	}
-	if err := tx.QueryRow(`INSERT INTO findings(task_id,node_id,vulnclass,name,severity,summary,evidence,worker,asset_ids,triage_state)
-VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id`, in.TaskID, out.NodeID, in.VulnClass, in.Name, in.Severity, in.Summary, in.Evidence, in.Worker, string(raw), triage).Scan(&out.FindingID); err != nil {
+	reproductionJSON := []byte("{}")
+	if in.Reproduction != nil {
+		reproductionJSON, _ = json.Marshal(reproduction)
+	}
+	if err := tx.QueryRow(`INSERT INTO findings(task_id,node_id,vulnclass,name,severity,summary,evidence,worker,asset_ids,triage_state,reproduction)
+VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id`, in.TaskID, out.NodeID, in.VulnClass, in.Name, in.Severity, in.Summary, in.Evidence, in.Worker, string(raw), triage, string(reproductionJSON)).Scan(&out.FindingID); err != nil {
 		return nil, err
 	}
 	// 在**同一事务**里登记一条推送事件：提交即保证「漏洞落库」与「推送任务存在」
@@ -448,7 +473,6 @@ VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id`, in.TaskID, out.N
 	if err := AddFindingTrafficTx(tx, out.FindingID, prepared); err != nil {
 		return nil, err
 	}
-	var err error
 	out.Traffic, err = FindingTrafficTx(tx, out.FindingID)
 	return out, err
 }

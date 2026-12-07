@@ -59,6 +59,39 @@ func TestTaskAuthorizedCIDRsHTTP(t *testing.T) {
 	if len(cidrs) != 1 {
 		t.Fatalf("invalid PUT changed stored CIDRs: %v", cidrs)
 	}
+
+	for _, body := range []string{
+		`{}`,
+		`null`,
+		`{"cidrs":null}`,
+		`{"cidrs":[null]}`,
+		`{"cidrs":[" "]}`,
+		`{"cidrs":{}}`,
+		`{"cidrs":[],"cidrs":[]}`,
+		`{"cidrs":[],"unknown":true}`,
+		`{"cidrs":["10.1.0.0/16"`,
+		`{"cidrs":[]} {"cidrs":[]}`,
+		`{"cidrs":[]} trailing`,
+	} {
+		if rec, _ := call(http.MethodPut, body); rec.Code != http.StatusBadRequest {
+			t.Fatalf("PUT %q: status=%d body=%s", body, rec.Code, rec.Body.String())
+		}
+		if rec, cidrs := call(http.MethodGet, ""); rec.Code != http.StatusOK || len(cidrs) != 1 || cidrs[0] != "10.0.0.0/8" {
+			t.Fatalf("PUT %q changed stored scope: status=%d cidrs=%v", body, rec.Code, cidrs)
+		}
+	}
+	if rec, _ := call(http.MethodPut, `{"cidrs":[]}`+strings.Repeat(" ", maxAuthorizedCIDRsBody)); rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized PUT status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec, cidrs := call(http.MethodGet, ""); rec.Code != http.StatusOK || len(cidrs) != 1 || cidrs[0] != "10.0.0.0/8" {
+		t.Fatalf("oversized PUT changed stored scope: status=%d cidrs=%v", rec.Code, cidrs)
+	}
+	if rec, _ := call(http.MethodPut, `{"cidrs":[]}`); rec.Code != http.StatusOK {
+		t.Fatalf("explicit clear status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec, cidrs := call(http.MethodGet, ""); rec.Code != http.StatusOK || cidrs == nil || len(cidrs) != 0 {
+		t.Fatalf("explicit clear left scope: status=%d cidrs=%v", rec.Code, cidrs)
+	}
 }
 
 func TestCreateTaskCarriesAuthorizedCIDRs(t *testing.T) {

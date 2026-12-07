@@ -21,7 +21,7 @@ func TestNetProbeReportsAllPolicyDenials(t *testing.T) {
 	if !res.IsError {
 		t.Fatalf("fully denied probe reported success: %s", text)
 	}
-	for _, want := range []string{"探测未执行", "denied_count=1", "probed_count=1"} {
+	for _, want := range []string{"探测未执行", "denied_count=1", "probed_count=0", "open_count=0"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("denial message missing %q: %s", want, text)
 		}
@@ -34,7 +34,7 @@ func TestNetProbeMixedResultsStaySuccessful(t *testing.T) {
 		{Target: "10.0.0.1", Port: 80, Open: true},
 		{Target: "10.0.0.2", Port: 80, Denied: true, Error: "出站检查拒绝：目标未授权"},
 		{Target: "10.0.0.3", Port: 80},
-	}, "")
+	}, "", 0)
 	if err != nil {
 		t.Fatalf("mixed result returned an error: %v", err)
 	}
@@ -42,7 +42,7 @@ func TestNetProbeMixedResultsStaySuccessful(t *testing.T) {
 	if res.IsError {
 		t.Fatalf("mixed result was reported as a failure: %s", text)
 	}
-	for _, want := range []string{`"probed_count":3`, `"denied_count":1`, `"open_count":1`} {
+	for _, want := range []string{`"probed_count":2`, `"denied_count":1`, `"open_count":1`} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("mixed result missing %s: %s", want, text)
 		}
@@ -95,7 +95,7 @@ func TestNetProbeShardsLargeSingleHost(t *testing.T) {
 		t.Fatalf("merged results = %d", len(results))
 	}
 	ts := NewToolSet(nil, "")
-	res, err := ts.netProbeResult(results, "")
+	res, err := ts.netProbeResult(results, "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}

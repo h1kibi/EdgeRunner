@@ -6,6 +6,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"time"
 )
 
 type captureContextKey struct{}
@@ -24,22 +25,35 @@ type captureContextKey struct{}
 // norma/llm/retry.go, which closes non-final bodies unread) are exactly what
 // makes rate-limit and gateway failures diagnosable.
 //
+// Every attempt also records its response-header arrival. The Recorder turns the
+// first one into the always-on gateway_queue_ms metric, so a timing-only capture
+// is attached even when body recording is off.
+//
 // The transport writes from norma's stream-reading goroutine while the Recorder
 // snapshots at stream end, so all state is mutex-guarded.
 type Capture struct {
 	mu       sync.Mutex
 	request  string
 	attempts []*attempt
+	// captureBodies keeps the wire bytes. Timing-only captures still record each
+	// attempt's response-header arrival (the usage ledger needs that latency) but
+	// neither snapshot the request body nor tee the response stream.
+	captureBodies bool
 }
 
 type attempt struct {
-	status int
-	body   strings.Builder
+	status   int
+	headerAt time.Time
+	body     strings.Builder
 }
 
 // NewCapture returns a context carrying a fresh Capture, plus the Capture itself.
 func NewCapture(ctx context.Context) (context.Context, *Capture) {
-	c := &Capture{}
+	return newCapture(ctx, true)
+}
+
+func newCapture(ctx context.Context, bodies bool) (context.Context, *Capture) {
+	c := &Capture{captureBodies: bodies}
 	return context.WithValue(ctx, captureContextKey{}, c), c
 }
 
@@ -57,7 +71,7 @@ func CaptureFrom(ctx context.Context) *Capture {
 // SetRequest stores the outgoing request body. Retries re-send identical bytes,
 // so only the first attempt's body is kept.
 func (c *Capture) SetRequest(body string) {
-	if c == nil || body == "" {
+	if c == nil || body == "" || !c.captureBodies {
 		return
 	}
 	c.mu.Lock()
@@ -74,11 +88,30 @@ func (c *Capture) TeeResponse(status int, rc io.ReadCloser) io.ReadCloser {
 	if c == nil || rc == nil {
 		return rc
 	}
-	a := &attempt{status: status}
+	// The transport calls this immediately after RoundTrip returns, so this
+	// timestamp is the first response-header arrival of the attempt.
+	a := &attempt{status: status, headerAt: time.Now()}
 	c.mu.Lock()
 	c.attempts = append(c.attempts, a)
 	c.mu.Unlock()
+	if !c.captureBodies {
+		return rc
+	}
 	return &teeBody{rc: rc, c: c, a: a}
+}
+
+// FirstHeaderAt returns when the first HTTP attempt's response headers arrived,
+// or the zero time when no response was received (transport error, no request).
+func (c *Capture) FirstHeaderAt() time.Time {
+	if c == nil {
+		return time.Time{}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.attempts) == 0 {
+		return time.Time{}
+	}
+	return c.attempts[0].headerAt
 }
 
 // RawRequest returns the request body as sent, or "" if nothing was captured.

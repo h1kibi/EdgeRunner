@@ -307,3 +307,40 @@ func TestSettlementStopsOnTaskDelete(t *testing.T) {
 		t.Fatal("termination waiter did not settle after delete")
 	}
 }
+
+func TestEnvironmentTerminationFinishReason(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name       string
+		activities []db.Activity
+		want       bool
+	}{
+		{"no activity", nil, false},
+		{"no tool result", []db.Activity{{Kind: "tool_use", Tool: "Bash"}}, false},
+		{"environment shutdown", []db.Activity{
+			{Kind: "tool_use", Summary: "http_request"},
+			{Kind: "tool_result", Summary: "409 invalid_state: already finished"},
+		}, true},
+		{"detail carries shutdown", []db.Activity{
+			{Kind: "tool_result", Summary: "request failed", Detail: "409 INVALID_STATE: Already Finished"},
+		}, true},
+		{"newest normal result wins", []db.Activity{
+			{Kind: "tool_result", Tool: "http_request", Summary: "HTTP/1.1 200 OK"},
+			{Kind: "tool_result", Tool: "http_request", Summary: "409 invalid_state: already finished"},
+		}, false},
+		{"bookkeeping after shutdown is skipped", []db.Activity{
+			{Kind: "tool_result", Tool: "record_fact", Summary: "事实已登记"},
+			{Kind: "tool_result", Tool: "http_request", Summary: "409 invalid_state: already finished"},
+		}, true},
+		{"ordinary timeout stays timeout", []db.Activity{
+			{Kind: "tool_result", Tool: "http_request", Summary: "context deadline exceeded"},
+		}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := latestToolResultReportsEnvironmentTermination(tc.activities); got != tc.want {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

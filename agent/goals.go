@@ -42,6 +42,8 @@ const goalsDefaultTmpl = `你是渗透测试目标分解器。你的职责是从
 - 存在多个**相互独立**的最终交付物 → 分别列出
 - 能对应明确漏洞类的标注 vulnclass；信息收集/业务逻辑类目标留空
 - 严禁臆造用户未提及的目标
+- 目标文本明确是“尽可能多 / 尽量多 / 越多越好 / maximize / as many as possible”时，kind 必须为 open_ended；其余目标 kind 为 bounded。
+- 只有用户明确给出多个可分别验收的结果时，才为复合目标填写 criteria（每项至少 text，可给 id；缺 id 时系统按顺序生成 c1、c2）。不得臆造用户未提出的验收条目，单一目标不要填 criteria。
 
 调用 set_goals 提交结果。`
 
@@ -68,8 +70,10 @@ const goalsScopeTail = `
 
 // GoalSpec is one decomposed objective.
 type GoalSpec struct {
-	Text      string `json:"text"`
-	VulnClass string `json:"vulnclass,omitempty"`
+	Text      string             `json:"text"`
+	VulnClass string             `json:"vulnclass,omitempty"`
+	Kind      string             `json:"kind,omitempty"`
+	Criteria  []db.GoalCriterion `json:"criteria,omitempty"`
 }
 
 // DecomposeGoals asks the LLM to break a pentest task goal into discrete,
@@ -170,12 +174,14 @@ func DecomposeGoalsWithProvider(ctx context.Context, prov llm.Provider, dataDir,
 	var out []GoalSpec
 	for _, n := range nodes {
 		var p struct {
-			Text      string `json:"text"`
-			VulnClass string `json:"vulnclass"`
+			Text      string             `json:"text"`
+			VulnClass string             `json:"vulnclass"`
+			Kind      string             `json:"kind"`
+			Criteria  []db.GoalCriterion `json:"criteria"`
 		}
 		_ = json.Unmarshal(n.Payload, &p)
 		if strings.TrimSpace(p.Text) != "" {
-			out = append(out, GoalSpec{Text: p.Text, VulnClass: p.VulnClass})
+			out = append(out, GoalSpec{Text: p.Text, VulnClass: p.VulnClass, Kind: p.Kind, Criteria: p.Criteria})
 		}
 	}
 	return out

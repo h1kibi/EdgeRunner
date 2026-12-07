@@ -25,6 +25,120 @@ func (w *Worker) SetFindingRecorder(r FindingRecorder)    { w.findingRecorder = 
 func (p *Planner) SetFindingRecorder(r FindingRecorder)   { p.findingRecorder = r }
 func (m *MainAgent) SetFindingRecorder(r FindingRecorder) { m.findingRecorder = r }
 
+// reproductionArg is the report_finding input shape. It deliberately omits
+// evidence_status: that field is derived by the host, so a model cannot mark its
+// own traffic reference as verified.
+type reproductionArg struct {
+	EntryPoint    string   `json:"entry_point"`
+	Prerequisites []string `json:"prerequisites"`
+	Steps         []struct {
+		Request      string   `json:"request"`
+		Response     string   `json:"response"`
+		Expected     string   `json:"expected"`
+		Proves       string   `json:"proves"`
+		EvidenceRefs []string `json:"evidence_refs"`
+		TrafficID    string   `json:"traffic_id"`
+	} `json:"steps"`
+	Provenance string `json:"provenance"`
+}
+
+func (a *reproductionArg) reproduction() *db.Reproduction {
+	if a == nil {
+		return nil
+	}
+	rep := &db.Reproduction{
+		EntryPoint:    a.EntryPoint,
+		Prerequisites: append([]string(nil), a.Prerequisites...),
+		Steps:         make([]db.ReproductionStep, 0, len(a.Steps)),
+		Provenance:    a.Provenance,
+	}
+	for _, step := range a.Steps {
+		rep.Steps = append(rep.Steps, db.ReproductionStep{
+			Request:      step.Request,
+			Response:     step.Response,
+			Expected:     step.Expected,
+			Proves:       step.Proves,
+			EvidenceRefs: append([]string(nil), step.EvidenceRefs...),
+			TrafficID:    step.TrafficID,
+		})
+	}
+	return rep
+}
+
+func reproductionSchema() map[string]any {
+	return obj(map[string]any{
+		"entry_point":   str("必填：复现入口，例如 GET /api/orders?user_id=2"),
+		"prerequisites": map[string]any{"type": "array", "items": str("前置条件，例如已登录的普通用户身份"), "description": "可选，最多 20 条"},
+		"steps": map[string]any{"type": "array", "description": "可选，最多 30 步；每步 request/response/expected/proves 至少一项非空，空步骤会被丢弃", "items": obj(map[string]any{
+			"request":       str("请求报文"),
+			"response":      str("响应报文"),
+			"expected":      str("预期结果"),
+			"proves":        str("该步证明的结论"),
+			"evidence_refs": map[string]any{"type": "array", "items": str("证据引用 traffic:<id> / artifact:<path> / activity:<id> / node:<id> / finding:<id> / oast:<id> / listener:<name>:<seq> / db:<id> / credential:<id>")},
+			"traffic_id":    str("可选：该步对应的真实流量编号，无法解析时标记为未核验"),
+		})},
+		"provenance": str("可选：复现来源说明"),
+	}, "entry_point")
+}
+
+// resolveReproductionEvidence marks each step's traffic reference as verified
+// only when it resolves to the current task or one of its direct source tasks.
+// Unresolvable ids are preserved verbatim with evidence_status=unverified.
+func (t *ToolSet) resolveReproductionEvidence(rep *db.Reproduction) {
+	if rep == nil {
+		return
+	}
+	var scope map[int64]bool
+	for i := range rep.Steps {
+		step := &rep.Steps[i]
+		step.TrafficID = strings.TrimSpace(step.TrafficID)
+		// A step may cite traffic only through evidence_refs. Treat a single
+		// unambiguous traffic ref as the step's exchange id, so the persisted
+		// reproduction still has a concrete packet reference.
+		if step.TrafficID == "" {
+			var trafficRefs []string
+			for _, ref := range step.EvidenceRefs {
+				ref = strings.TrimSpace(ref)
+				if len(ref) > len("traffic:") && strings.EqualFold(ref[:len("traffic:")], "traffic:") {
+					trafficRefs = append(trafficRefs, strings.TrimSpace(ref[len("traffic:"):]))
+				}
+			}
+			if len(trafficRefs) == 1 {
+				step.TrafficID = trafficRefs[0]
+			}
+		}
+		if step.TrafficID == "" {
+			if len(step.EvidenceRefs) > 0 {
+				step.EvidenceStatus = db.ReproductionEvidenceUnverified
+			} else {
+				step.EvidenceStatus = ""
+			}
+			continue
+		}
+		step.EvidenceStatus = db.ReproductionEvidenceUnverified
+		if t.trafficEv == nil || t.taskID <= 0 {
+			continue
+		}
+		owner, err := t.trafficEv.ExchangeTaskID(step.TrafficID)
+		if err != nil || owner <= 0 {
+			continue
+		}
+		if scope == nil {
+			scope = map[int64]bool{t.taskID: true}
+			if t.ts != nil {
+				if sourceIDs, sourceErr := t.ts.TaskSourceIDs(t.taskID); sourceErr == nil {
+					for _, id := range sourceIDs {
+						scope[id] = true
+					}
+				}
+			}
+		}
+		if scope[owner] {
+			step.EvidenceStatus = db.ReproductionEvidenceVerified
+		}
+	}
+}
+
 var (
 	urlHostPattern       = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]*://[^\s"'<>]+`)
 	ipv4Pattern          = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)

@@ -5,11 +5,13 @@ import (
 	"fmt"
 	"log"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/internal/hostruntime"
 )
 
@@ -23,6 +25,10 @@ const (
 	deadlinePollInterval = 2 * time.Second  // deadline 未盖章/LLM 未就绪时的轮询间隔
 	deadlineMaxSleep     = 30 * time.Second // 单次最长睡眠(便于周期复查终态)
 )
+
+// envExpiredFinishReason marks a task whose environment shut down before the
+// goal could be judged, as opposed to reaching the task's own time limit.
+const envExpiredFinishReason = "env_expired"
 
 // ---------- settling 状态 ----------
 
@@ -217,6 +223,33 @@ func (e *Engine) handleHostSuspend(t *Task, drift time.Duration) {
 	})
 }
 
+// latestToolResultReportsEnvironmentTermination inspects the newest real
+// tool_result in newest-first activities. Local bookkeeping rows written after
+// a shutdown are skipped so they cannot hide the environment failure; an
+// ordinary target result after a recovered environment still wins.
+func latestToolResultReportsEnvironmentTermination(activities []db.Activity) bool {
+	for _, a := range activities {
+		if !strings.EqualFold(a.Kind, "tool_result") || guard.IsLocalOnlyTool(a.Tool) {
+			continue
+		}
+		return agent.ReportsEnvironmentTermination(strings.ToLower(a.Summary + "\n" + a.Detail))
+	}
+	return false
+}
+
+// environmentTerminated reads the task's recent trace and reports whether its
+// latest tool result describes an environment shutdown.
+func (e *Engine) environmentTerminated(t *Task) bool {
+	if t == nil || t.Store == nil {
+		return false
+	}
+	activities, err := t.Store.RecentActivities(0, 50)
+	if err != nil {
+		return false
+	}
+	return latestToolResultReportsEnvironmentTermination(activities)
+}
+
 // settleTask runs the ordered settle sequence once (§4 steps ①–⑥).
 func (e *Engine) settleTask(ctx context.Context, t *Task) {
 	if !e.markSettling(t.ID) {
@@ -262,6 +295,8 @@ func (e *Engine) settleTask(ctx context.Context, t *Task) {
 				finishReason = "manual_finish"
 			}
 		}
+	} else if e.environmentTerminated(t) {
+		finishReason = envExpiredFinishReason
 	}
 	won, err := e.m.SetTaskStatusGuardedWithReason(t.ID, status, finishReason)
 	switch {

@@ -27,7 +27,7 @@ func TestFootholdReportWritesObservationsAndGatewayRole(t *testing.T) {
 	}
 	if _, err := d.UpsertTaskFoothold(db.TaskFoothold{
 		TaskID: task.ID, AssetID: entry, Kind: "ssh", Privilege: "user",
-		PivotName: "p1", State: "active",
+		PivotName: "p1", State: "active", InstanceEpoch: 1,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -66,6 +66,10 @@ func TestFootholdReportWritesObservationsAndGatewayRole(t *testing.T) {
 	}
 	if sources["10.0.0.9/32"] != "probed" {
 		t.Fatalf("probed observation should be /32: %+v", row.InternalNICs)
+	}
+	verified, err := d.ListVerifiedFootholdCIDRs(task.ID, "p1", 1)
+	if err != nil || len(verified) != 0 {
+		t.Fatalf("reported addresses entered the verified scope: %v, %v", verified, err)
 	}
 	var role string
 	if err := d.QueryRow(`SELECT COALESCE(extra->>'network_role','') FROM assets WHERE type='ip' AND ip='10.0.0.1'`).Scan(&role); err != nil {
@@ -227,5 +231,96 @@ func TestFootholdSelfTargetsKeepsActiveSession(t *testing.T) {
 	}
 	if footholdFirstCheckBlock(ts) == "" {
 		t.Fatal("active foothold did not enable the first-check prompt")
+	}
+}
+
+func footholdGuardRowForSession(t *testing.T, manager *pivot.Manager, name string) (db.TaskFoothold, *pivot.Session) {
+	t.Helper()
+	session, ok := manager.Get(name)
+	if !ok || session == nil {
+		t.Fatalf("session %q missing", name)
+	}
+	return db.TaskFoothold{
+		TaskID: 1, AssetID: 7, PivotName: name, State: "active",
+		SelfIPs:          []string{"10.0.0.5"},
+		InstanceEpoch:    session.StartedAt.UnixNano(),
+		EntryFingerprint: session.EntryFingerprint,
+	}, session
+}
+
+func footholdGuardToolSetWithRow(t *testing.T, manager *pivot.Manager, row db.TaskFoothold) (*ToolSet, *fakeFootholdStore) {
+	t.Helper()
+	store := &fakeFootholdStore{rows: []db.TaskFoothold{row}}
+	ts := NewToolSet(nil, "")
+	ts.SetTaskID(1)
+	ts.SetFootholdStore(store)
+	ts.SetPivotManager(manager)
+	return ts, store
+}
+
+func TestFootholdGuardSkipsStaleInstanceEpoch(t *testing.T) {
+	manager := pivot.NewManager(pivot.Config{})
+	defer manager.Shutdown()
+	openTestFootholdSession(t, manager, "p")
+	row, _ := footholdGuardRowForSession(t, manager, "p")
+	row.InstanceEpoch--
+	ts, store := footholdGuardToolSetWithRow(t, manager, row)
+
+	self, assets := ts.footholdSelfTargets()
+	if len(self) != 0 || len(assets) != 0 {
+		t.Fatalf("stale epoch row still treated as current: self=%v assets=%v", self, assets)
+	}
+	if len(store.updates) != 1 || store.updates[0].name != "p" ||
+		store.updates[0].epoch != row.InstanceEpoch || store.updates[0].state != "superseded" {
+		t.Fatalf("stale epoch row was not superseded: %+v", store.updates)
+	}
+
+	ts, _ = footholdGuardToolSetWithRow(t, manager, row)
+	if footholdFirstCheckBlock(ts) != "" {
+		t.Fatal("stale epoch row enabled the first-check prompt")
+	}
+}
+
+func TestFootholdGuardSkipsFingerprintMismatch(t *testing.T) {
+	manager := pivot.NewManager(pivot.Config{})
+	defer manager.Shutdown()
+	openTestFootholdSession(t, manager, "p")
+	row, session := footholdGuardRowForSession(t, manager, "p")
+	if session.EntryFingerprint == "" {
+		t.Fatal("test session has no entry fingerprint")
+	}
+	row.EntryFingerprint = "stale-entry"
+	ts, store := footholdGuardToolSetWithRow(t, manager, row)
+
+	if footholdFirstCheckBlock(ts) != "" {
+		t.Fatal("fingerprint-mismatched row enabled the first-check prompt")
+	}
+	if len(store.updates) != 1 || store.updates[0].state != "superseded" {
+		t.Fatalf("fingerprint-mismatched row was not superseded: %+v", store.updates)
+	}
+
+	ts, _ = footholdGuardToolSetWithRow(t, manager, row)
+	self, assets := ts.footholdSelfTargets()
+	if len(self) != 0 || len(assets) != 0 {
+		t.Fatalf("fingerprint-mismatched row still treated as current: self=%v assets=%v", self, assets)
+	}
+}
+
+func TestFootholdGuardKeepsMatchingIdentity(t *testing.T) {
+	manager := pivot.NewManager(pivot.Config{})
+	defer manager.Shutdown()
+	openTestFootholdSession(t, manager, "p")
+	row, _ := footholdGuardRowForSession(t, manager, "p")
+	ts, store := footholdGuardToolSetWithRow(t, manager, row)
+
+	self, assets := ts.footholdSelfTargets()
+	if !self["10.0.0.5"] || !assets[7] {
+		t.Fatalf("matching identity row was dropped: self=%v assets=%v", self, assets)
+	}
+	if footholdFirstCheckBlock(ts) == "" {
+		t.Fatal("matching identity row did not enable the first-check prompt")
+	}
+	if len(store.updates) != 0 {
+		t.Fatalf("matching identity row was superseded: %+v", store.updates)
 	}
 }

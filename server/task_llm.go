@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
@@ -287,6 +286,13 @@ func completeTaskLLM(ctx context.Context, taskID string, req llm.CompletionReque
 
 func streamTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest, hooks taskLLMStreamHooks) iter.Seq2[llm.StreamEvent, error] {
 	return func(yield func(llm.StreamEvent, error) bool) {
+		watchdog := streamIdleWatchdog{timeout: streamIdleTimeout}
+		defer func() {
+			watchdog.stop()
+			if watchdog.cancel != nil {
+				watchdog.cancel(nil)
+			}
+		}()
 		for {
 			selection, err := hooks.current()
 			if err != nil {
@@ -304,20 +310,12 @@ func streamTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest
 				committed = false
 				pending = nil
 				streamErr = nil
-				attemptCtx, attemptCancel := context.WithCancel(ctx)
-				defer attemptCancel()
-				var idle atomic.Bool
-				var idleTimer *time.Timer
-				if streamIdleTimeout > 0 {
-					idleTimer = time.AfterFunc(streamIdleTimeout, func() {
-						idle.Store(true)
-						attemptCancel()
-					})
-					defer idleTimer.Stop()
-				}
+				var attemptCtx context.Context
+				attemptCtx, watchdog.cancel = context.WithCancelCause(ctx)
+				watchdog.arm()
 				for event, err := range selection.provider.Stream(attemptCtx, req) {
-					if idleTimer != nil {
-						idleTimer.Reset(streamIdleTimeout)
+					if watchdog.stop() && errors.Is(context.Cause(attemptCtx), llmrec.ErrStreamIdle) {
+						break
 					}
 					if err != nil {
 						streamErr = err
@@ -325,6 +323,7 @@ func streamTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest
 					}
 					if !committed && !streamEventCommitsOutput(event) {
 						pending = append(pending, event)
+						watchdog.arm()
 						continue
 					}
 					if !committed {
@@ -339,14 +338,14 @@ func streamTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest
 					if !yield(event, nil) {
 						return
 					}
+					watchdog.arm()
 				}
-				if idleTimer != nil {
-					idleTimer.Stop()
+				watchdog.stop()
+				if cause := context.Cause(attemptCtx); errors.Is(cause, llmrec.ErrStreamIdle) {
+					streamErr = cause
 				}
-				attemptCancel()
-				if idle.Load() {
-					streamErr = fmt.Errorf("stream idle: no event for %s", streamIdleTimeout)
-				}
+				watchdog.cancel(nil)
+				watchdog.cancel = nil
 				if streamErr != nil && !committed && ctx.Err() == nil &&
 					attempt < retries && isRetryableStreamError(streamErr) {
 					backoff := backoffOf(attempt)
@@ -376,7 +375,14 @@ func streamTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest
 						return
 					}
 				}
-				yield(llm.StreamEvent{}, streamErr)
+				if committed {
+					// Output already reached the consumer (and may have driven tool
+					// execution). Classify the failure as router-handled so the worker
+					// does not replay the whole intent, including idle aborts.
+					yield(llm.StreamEvent{}, &taskLLMError{taskID: taskID, cause: streamErr})
+				} else {
+					yield(llm.StreamEvent{}, streamErr)
+				}
 				return
 			}
 			transition, markErr := hooks.exhaust(selection, streamErr)
@@ -423,14 +429,52 @@ func streamEventCommitsOutput(event llm.StreamEvent) bool {
 // 把这类抖动挡在意图整体重跑之前。可被 LLM 配置的重试覆盖/全局重试策略改写。
 const sameProviderStreamRetries = 2
 
-// sameProviderRetryBackoff 是第 attempt 次重试前的【默认】退避(0.5s、1s…,上限 4s),
-// 与 SDK 的指数梯度同风格但封顶更小,避免拖住 worker 的收尾/取消响应。
-// 以变量形式暴露,便于测试将退避置零。
+// One stream owns the watchdog. Arm only while waiting for the provider;
+// stop it before forwarding an event to the consumer.
+type streamIdleWatchdog struct {
+	timeout time.Duration
+	timer   *time.Timer
+	fired   chan struct{}
+	cancel  context.CancelCauseFunc
+	armed   bool
+}
+
+func (w *streamIdleWatchdog) arm() {
+	if w.timeout <= 0 {
+		return
+	}
+	w.armed = true
+	if w.timer == nil {
+		w.fired = make(chan struct{}, 1)
+		w.timer = time.AfterFunc(w.timeout, func() {
+			w.cancel(fmt.Errorf("%w: no event for %s", llmrec.ErrStreamIdle, w.timeout))
+			w.fired <- struct{}{}
+		})
+	} else {
+		w.timer.Reset(w.timeout)
+	}
+}
+
+func (w *streamIdleWatchdog) stop() bool {
+	if !w.armed {
+		return false
+	}
+	w.armed = false
+	if w.timer.Stop() {
+		return false
+	}
+	// Stop does not join a running AfterFunc. Wait before replacing its
+	// cancellation target or resetting the timer for the next wait.
+	<-w.fired
+	return true
+}
+
 // streamIdleTimeout aborts a provider stream that produces no event for this
 // long. It is an idle timer, not a total reasoning budget: a model that keeps
 // thinking/streaming resets it. Tests may shorten it.
 var streamIdleTimeout = 2 * time.Minute
 
+// sameProviderRetryBackoff 是第 attempt 次重试前的默认退避，测试可将其置零。
 var sameProviderRetryBackoff = func(attempt int) time.Duration {
 	return min(500*time.Millisecond*(1<<attempt), 4*time.Second)
 }

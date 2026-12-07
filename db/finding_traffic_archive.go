@@ -89,6 +89,7 @@ var archivedFindingDefaults = map[string]any{
 	"report":       "",
 	"asset_ids":    []any{},
 	"triage_state": "confirmed",
+	"reproduction": map[string]any{},
 }
 
 func normalizeArchivedFindingVersions(raw json.RawMessage) (json.RawMessage, error) {

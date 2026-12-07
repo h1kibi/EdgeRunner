@@ -281,7 +281,7 @@ func TestProbeLimits(t *testing.T) {
 }
 
 type batchRecordingDriver struct {
-	open       map[int]bool
+	states     map[int]string
 	batchCalls int
 	dials      map[string]int
 }
@@ -297,12 +297,12 @@ func (d *batchRecordingDriver) DialContext(ctx context.Context, network, addr st
 
 func (d *batchRecordingDriver) MaxConcurrency() int { return 8 }
 
-func (d *batchRecordingDriver) ProbeBatch(_ context.Context, _ string, ports []int) ([]int, error) {
+func (d *batchRecordingDriver) ProbeBatch(_ context.Context, _ string, ports []int) ([]BatchPortState, error) {
 	d.batchCalls++
-	var out []int
+	out := make([]BatchPortState, 0, len(ports))
 	for _, port := range ports {
-		if d.open[port] {
-			out = append(out, port)
+		if state, ok := d.states[port]; ok {
+			out = append(out, BatchPortState{Port: port, State: state})
 		}
 	}
 	return out, nil
@@ -325,7 +325,7 @@ func TestProbeTwoPhaseFingerprintsOnlyOpenPorts(t *testing.T) {
 	closedPort, _ := strconv.Atoi(closedPortText)
 	_ = probe.Close()
 
-	driver := &batchRecordingDriver{open: map[int]bool{openPort: true}}
+	driver := &batchRecordingDriver{states: map[int]string{openPort: StateOpen, closedPort: StateClosed}}
 	results, err := Probe(context.Background(), Request{
 		Targets:    []string{"127.0.0.1"},
 		Ports:      fmt.Sprintf("%d,%d", openPort, closedPort),
@@ -362,7 +362,7 @@ func TestProbeTwoPhaseFingerprintsOnlyOpenPorts(t *testing.T) {
 
 func TestProbeMarksPolicyDeniedPorts(t *testing.T) {
 	guard := egress.NewGuard()
-	driver := &batchRecordingDriver{open: map[int]bool{}}
+	driver := &batchRecordingDriver{states: map[int]string{}}
 	batch, err := Probe(context.Background(), Request{
 		Targets: []string{"10.0.0.5"},
 		Ports:   "80,443",
@@ -446,5 +446,93 @@ func TestProbeStatesClassifyClosedAndTimeout(t *testing.T) {
 	}
 	if timeout[0].State != StateTimeout && timeout[0].State != StateClosed {
 		t.Fatalf("unexpected timeout classification: %+v", timeout[0])
+	}
+}
+
+func TestProbeBatchReportsPortStates(t *testing.T) {
+	driver := &batchRecordingDriver{states: map[int]string{
+		22:   StateOpen,
+		80:   StateClosed,
+		443:  StateTimeout,
+		8080: StateClosed,
+	}}
+	results, err := Probe(context.Background(), Request{
+		Targets: []string{"198.51.100.10"},
+		Ports:   "22,80,443,8080",
+		Driver:  driver,
+		Guard:   egress.NewGuard(),
+	})
+	if err != nil {
+		t.Fatalf("probe: %v", err)
+	}
+	if driver.batchCalls != 1 {
+		t.Fatalf("batch calls = %d, want 1", driver.batchCalls)
+	}
+	byPort := make(map[int]Result, len(results))
+	for _, result := range results {
+		byPort[result.Port] = result
+	}
+	want := map[int]string{
+		22:   StateOpen,
+		80:   StateClosed,
+		443:  StateTimeout,
+		8080: StateClosed,
+	}
+	for port, state := range want {
+		result, ok := byPort[port]
+		if !ok {
+			t.Fatalf("missing result for port %d", port)
+		}
+		if result.State != state {
+			t.Fatalf("port %d state = %q, want %q", port, result.State, state)
+		}
+		if result.Open != (state == StateOpen) {
+			t.Fatalf("port %d open = %v, state %q", port, result.Open, state)
+		}
+	}
+}
+
+func TestProbeBatchFallsBackWhenAStateIsMissing(t *testing.T) {
+	driver := &batchRecordingDriver{states: map[int]string{
+		22: StateOpen,
+	}}
+	p := &prober{req: Request{Guard: egress.NewGuard()}, timeout: time.Millisecond}
+	if _, ok := p.probeBatch(context.Background(), []string{"198.51.100.10"}, []int{22, 80}, driver); ok {
+		t.Fatal("incomplete batch response was accepted")
+	}
+	if len(driver.dials) != 0 {
+		t.Fatalf("fallback unexpectedly dialed during probeBatch: %v", driver.dials)
+	}
+}
+
+func TestProbeBatchMixedStatesAndDeniedHost(t *testing.T) {
+	driver := &batchRecordingDriver{states: map[int]string{
+		22:  StateOpen,
+		80:  StateClosed,
+		443: StateTimeout,
+	}}
+	results, err := Probe(context.Background(), Request{
+		Targets: []string{"198.51.100.10", "10.0.0.5"},
+		Ports:   "22,80,443",
+		Driver:  driver,
+		Guard:   egress.NewGuard(),
+	})
+	if err != nil {
+		t.Fatalf("probe: %v", err)
+	}
+	if driver.batchCalls != 1 {
+		t.Fatalf("batch calls = %d, want 1 for the authorized host", driver.batchCalls)
+	}
+	want := map[int]string{22: StateOpen, 80: StateClosed, 443: StateTimeout}
+	for _, result := range results {
+		if result.Target == "10.0.0.5" {
+			if !result.Denied || result.State != StateDeniedByPolicy || result.Error == "" {
+				t.Fatalf("denied host result = %+v", result)
+			}
+			continue
+		}
+		if result.State != want[result.Port] {
+			t.Fatalf("authorized host port %d state = %q, want %q", result.Port, result.State, want[result.Port])
+		}
 	}
 }

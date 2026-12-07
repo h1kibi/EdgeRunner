@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 )
 
@@ -52,6 +53,7 @@ func (e *Engine) writeRunCheckpoint(t *Task, intent *db.Node, runID string, star
 	var (
 		confirmed, openHypotheses, findingIDs []int64
 		evidenceRefs, attempted, nextActions  []string
+		runProductive                         bool
 	)
 	seenEvidence := map[string]bool{}
 	seenAttempted := map[string]bool{}
@@ -74,6 +76,7 @@ func (e *Engine) writeRunCheckpoint(t *Task, intent *db.Node, runID string, star
 		if n.Kind == db.KindFinding {
 			findingIDs = append(findingIDs, n.ID)
 			addEvidence(fmt.Sprintf("finding:%d", n.ID))
+			runProductive = true
 			continue
 		}
 		if n.FactType() == db.FactTypeCheckpoint {
@@ -82,6 +85,9 @@ func (e *Engine) writeRunCheckpoint(t *Task, intent *db.Node, runID string, star
 			continue
 		}
 		p := db.ParseFactPayload(n.Payload)
+		if db.IsHighValueProgressEvent(p.ProgressEvent) {
+			runProductive = true
+		}
 		for _, ref := range p.EvidenceRefs {
 			addEvidence(ref)
 		}
@@ -157,14 +163,26 @@ func (e *Engine) writeRunCheckpoint(t *Task, intent *db.Node, runID string, star
 		return 0, fmt.Errorf("读取路线 checkpoint: %w", err)
 	}
 	previousUsed := db.RouteBudgetUsed{}
+	previousHealth := db.CheckpointRunHealth{}
+	previousSameRun := false
 	routeStartedAt := route.RouteStartedAt
 	if previous != nil {
 		prevPayload := db.ParseFactPayload(previous.Payload)
 		previousUsed = prevPayload.BudgetUsed
+		previousHealth = db.CheckpointRunHealth{
+			ConsecutiveUnproductiveRuns: prevPayload.ConsecutiveUnproductiveRuns,
+			LastProductiveAt:            prevPayload.LastProductiveAt,
+			RunProductive:               prevPayload.RunProductive,
+			ChannelFailureCount:         prevPayload.ChannelFailureCount,
+			LastChannelFailure:          prevPayload.LastChannelFailure,
+			AutoContinuationCount:       prevPayload.AutoContinuationCount,
+			HandoffNote:                 prevPayload.HandoffNote,
+		}
+		previousSameRun = prevPayload.CreatedByRun == runID
 		if routeStartedAt == "" {
 			routeStartedAt = prevPayload.RouteStartedAt
 		}
-		if prevPayload.CreatedByRun == runID {
+		if previousSameRun {
 			// A retry or a repeated settlement for the same run must not double-count.
 			used = previousUsed
 		} else {
@@ -174,11 +192,49 @@ func (e *Engine) writeRunCheckpoint(t *Task, intent *db.Node, runID string, star
 	if routeStartedAt == "" {
 		routeStartedAt = time.Now().UTC().Format(time.RFC3339)
 	}
+
+	blocker := agent.ClassifyRunBlockers(acts)
+	autoCounts, err := t.Store.AutoContinuationCounts([]int64{routeID})
+	if err != nil {
+		return 0, fmt.Errorf("统计自动续跳: %w", err)
+	}
+	autoContinuationCount := autoCounts[routeID]
+
+	consecutiveUnproductive := previousHealth.ConsecutiveUnproductiveRuns
+	lastProductiveAt := previousHealth.LastProductiveAt
+	lastChannelFailure := previousHealth.LastChannelFailure
+	if blocker.ChannelFailures > 0 {
+		lastChannelFailure = blocker.LastChannelFailure
+	}
+	nowRFC3339 := time.Now().UTC().Format(time.RFC3339)
+	switch {
+	case runProductive:
+		consecutiveUnproductive = 0
+		if !previousSameRun || lastProductiveAt == "" {
+			lastProductiveAt = nowRFC3339
+		}
+	case previousSameRun:
+		// Idempotent re-settlement: keep the previous streak.
+	case blocker.SuppressesUnproductive():
+		// External failure: record it, do not charge the route with an unproductive run.
+	default:
+		consecutiveUnproductive++
+	}
+
+	health := db.CheckpointRunHealth{
+		ConsecutiveUnproductiveRuns: consecutiveUnproductive,
+		LastProductiveAt:            lastProductiveAt,
+		RunProductive:               runProductive,
+		ChannelFailureCount:         blocker.ChannelFailures,
+		LastChannelFailure:          lastChannelFailure,
+		AutoContinuationCount:       autoContinuationCount,
+		HandoffNote:                 checkpointHandoffNote(runProductive, consecutiveUnproductive, blocker, nextActions),
+	}
 	payload := db.CheckpointPayload(
 		summary, route.RouteKind, route.Objective, route.PathPhase,
 		runID, reason, routeID, intent.ID,
 		confirmed, openHypotheses, findingIDs,
-		evidenceRefs, attempted, nextActions, used,
+		evidenceRefs, attempted, nextActions, used, health,
 	)
 	payload["route_started_at"] = routeStartedAt
 	if first, ok := parseRFC3339(routeStartedAt); ok {
@@ -253,4 +309,25 @@ func addBudgetUsed(a, b db.RouteBudgetUsed) db.RouteBudgetUsed {
 func parseRFC3339(s string) (time.Time, bool) {
 	t, err := time.Parse(time.RFC3339, strings.TrimSpace(s))
 	return t, err == nil
+}
+
+// checkpointHandoffNote gives the next run one short directive. It never
+// restates the checkpoint body; the full state stays in the payload.
+func checkpointHandoffNote(productive bool, consecutive int, blocker agent.RunBlockerSummary, nextActions []string) string {
+	switch {
+	case blocker.ChannelFailures > 0:
+		return fmt.Sprintf("上一棒发生 %d 次通道故障（最近：%s）；先确认通道恢复，再继续原方向。",
+			blocker.ChannelFailures, firstLine(blocker.LastChannelFailure, 140))
+	case blocker.SuppressesUnproductive():
+		return fmt.Sprintf("上一棒被外部故障阻塞（%s），不计入无产出；故障恢复后从建议的下一步继续。", blocker.Label)
+	case productive:
+		if len(nextActions) > 0 {
+			return "最近有高价值产出；下一棒优先执行：" + firstLine(nextActions[0], 160)
+		}
+		return "最近有高价值产出；下一棒先核对证据，再决定加深或换线。"
+	case consecutive > 0:
+		return fmt.Sprintf("已连续 %d 次无高价值产出；下一棒优先换机制或引用新证据，不原样重复上一棒动作。", consecutive)
+	default:
+		return ""
+	}
 }

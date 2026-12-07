@@ -13,7 +13,7 @@ import (
 // CheckpointPayload builds the checkpoint fact payload. The caller supplies the
 // route and run facts; this function only centralizes the JSON shape and the
 // observed-at timestamp so engine code stays small.
-func CheckpointPayload(summary, routeKind, objective, phase, runID, settlementReason string, routeID, intentID int64, confirmed, openHypotheses, findingIDs []int64, evidenceRefs, attempted, nextActions []string, used RouteBudgetUsed) map[string]any {
+func CheckpointPayload(summary, routeKind, objective, phase, runID, settlementReason string, routeID, intentID int64, confirmed, openHypotheses, findingIDs []int64, evidenceRefs, attempted, nextActions []string, used RouteBudgetUsed, health ...CheckpointRunHealth) map[string]any {
 	p := map[string]any{
 		"fact_type":           FactTypeCheckpoint,
 		"summary":             summary,
@@ -36,7 +36,30 @@ func CheckpointPayload(summary, routeKind, objective, phase, runID, settlementRe
 	if settlementReason != "" {
 		p["settlement_reason"] = settlementReason
 	}
+	if len(health) > 0 {
+		h := health[0]
+		p["consecutive_unproductive_runs"] = h.ConsecutiveUnproductiveRuns
+		p["last_productive_at"] = h.LastProductiveAt
+		p["run_productive"] = h.RunProductive
+		p["channel_failure_count"] = h.ChannelFailureCount
+		p["last_channel_failure"] = h.LastChannelFailure
+		p["auto_continuation_count"] = h.AutoContinuationCount
+		p["handoff_note"] = h.HandoffNote
+	}
 	return p
+}
+
+// CheckpointRunHealth is the long-chain handoff state stored with a checkpoint.
+// Every field is optional so checkpoints written before this state existed read
+// back as zero values.
+type CheckpointRunHealth struct {
+	ConsecutiveUnproductiveRuns int
+	LastProductiveAt            string
+	RunProductive               bool
+	ChannelFailureCount         int
+	LastChannelFailure          string
+	AutoContinuationCount       int
+	HandoffNote                 string
 }
 
 func int64Slice(v []int64) []int64 {

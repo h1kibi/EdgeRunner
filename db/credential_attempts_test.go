@@ -6,6 +6,35 @@ import (
 	"time"
 )
 
+func TestSeedCredentialUntestedIsIdempotent(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	task, _ := newFootholdCredentialTestTask(t, d, "credseed")
+	defer d.DeleteTask(task.ID)
+	cred, err := d.UpsertTaskCredential(TaskCredential{
+		TaskID: task.ID, Role: "db", Kind: "password", Username: "app",
+		SecretCipher: []byte{1, 2, 3}, SecretHash: "seed-hash",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := d.SeedCredentialUntested(task.ID, cred.ID, "10.0.0.6", 3306, "mysql"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	attempts, err := d.ListCredentialAttempts(task.ID, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(attempts) != 1 || attempts[0].Status != AttemptUntested || attempts[0].AttemptCount != 0 {
+		t.Fatalf("seeded matrix = %+v", attempts)
+	}
+}
+
 func TestCredentialAttemptMatrixDoesNotBlameTransport(t *testing.T) {
 	d, err := Open(testDSN(t))
 	if err != nil {

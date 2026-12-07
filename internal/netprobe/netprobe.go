@@ -52,9 +52,15 @@ type Driver interface {
 	MaxConcurrency() int
 }
 
-// BatchProber 是桥接模板批量探测扩展。
+// BatchPortState 是批量探测返回的单个端口状态。
+type BatchPortState struct {
+	Port  int    `json:"port"`
+	State string `json:"state"`
+}
+
+// BatchProber 是桥接模板批量探测扩展，为每个请求端口返回显式状态。
 type BatchProber interface {
-	ProbeBatch(ctx context.Context, host string, ports []int) ([]int, error)
+	ProbeBatch(ctx context.Context, host string, ports []int) ([]BatchPortState, error)
 }
 
 // Request 保存一次探测的输入。
@@ -76,7 +82,6 @@ type Request struct {
 	AllowRules         []db.AssetInterceptRule
 	AutoPivotScope     bool
 	PivotCloudMetadata bool
-	FootholdCIDRs      []*net.IPNet
 	AllowBoundedProbe  bool
 }
 
@@ -251,7 +256,7 @@ func (p *prober) fingerprintOpen(ctx context.Context, results []Result) []Result
 func (p *prober) probeBatch(ctx context.Context, hosts []string, ports []int, batch BatchProber) ([]Result, bool) {
 	results := make([]Result, 0, len(hosts)*len(ports))
 	for _, host := range hosts {
-		openSet := make(map[int]struct{}, len(ports))
+		states := make(map[int]string, len(ports))
 		denied := make(map[int]string)
 		allowed := make([]int, 0, len(ports))
 		for _, port := range ports {
@@ -271,19 +276,32 @@ func (p *prober) probeBatch(ctx context.Context, hosts []string, ports []int, ba
 				p.dials.Add(-int64(len(chunk)))
 				return nil, false
 			}
-			open, err := batch.ProbeBatch(ctx, host, chunk)
+			batchStates, err := batch.ProbeBatch(ctx, host, chunk)
 			if err != nil {
 				return nil, false
 			}
-			for _, port := range open {
-				openSet[port] = struct{}{}
+			for _, item := range batchStates {
+				switch item.State {
+				case StateOpen, StateClosed, StateTimeout:
+					states[item.Port] = item.State
+				default:
+					return nil, false
+				}
+			}
+			for _, port := range chunk {
+				if _, ok := states[port]; !ok {
+					return nil, false
+				}
 			}
 		}
 		for _, port := range ports {
 			result := Result{Target: host, Port: port, State: StateClosed}
-			if _, ok := openSet[port]; ok {
+			switch states[port] {
+			case StateOpen:
 				result.Open = true
 				result.State = StateOpen
+			case StateTimeout:
+				result.State = StateTimeout
 			}
 			if reason, ok := denied[port]; ok {
 				result.Denied = true
@@ -365,7 +383,6 @@ func (p *prober) checkGuard(host string, port int) error {
 		AllowRules:         p.req.AllowRules,
 		AutoPivotScope:     p.req.AutoPivotScope,
 		PivotCloudMetadata: p.req.PivotCloudMetadata,
-		FootholdCIDRs:      p.req.FootholdCIDRs,
 		AllowBoundedProbe:  p.req.AllowBoundedProbe,
 	})
 	if !decision.Allowed {

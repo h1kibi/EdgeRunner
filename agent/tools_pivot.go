@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -16,6 +17,7 @@ import (
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/internal/egress"
 	"github.com/Autumn-27/artex/internal/pivot"
+	"github.com/Autumn-27/artex/traffic"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -25,14 +27,21 @@ type RawTrafficRecorder interface {
 	RecordRawExchange(taskID, intentID int64, targetURL string, rawReq, rawResp []byte) (string, error)
 }
 
+// TrafficEvidenceReader reads one captured exchange and its owning task. Kept as
+// an interface so the agent package's diff tool is testable without a live
+// recorder.
+type TrafficEvidenceReader interface {
+	ReadEvidence(ctx context.Context, ids []string, consume func(traffic.EvidenceExchange) error) error
+	ExchangeTaskID(id string) (int64, error)
+}
+
 // FootholdStore persists task_footholds rows. *db.DB satisfies it.
 type FootholdStore interface {
 	UpsertTaskFoothold(in db.TaskFoothold) (db.TaskFoothold, error)
 	ListTaskFootholds(taskID int64) ([]db.TaskFoothold, error)
-	UpdateTaskFootholdState(taskID int64, pivotName, state, healthNote string) error
+	UpdateTaskFootholdState(taskID int64, pivotName string, epoch int64, state, healthNote string) (bool, error)
 	SupersedeTaskFootholdsForAsset(taskID, assetID int64, exceptPivot, fingerprint string) (int64, error)
-	AppendFootholdProbedCIDR(taskID int64, pivotName, cidrStr string) error
-	ListActiveFootholdCIDRs(taskID int64, pivotName string) ([]*net.IPNet, error)
+	AppendFootholdProbedCIDR(taskID int64, pivotName string, epoch int64, cidrStr string) error
 }
 
 // guardRef returns the wired outbound gate, falling back to the pivot manager's.
@@ -46,10 +55,8 @@ func (t *ToolSet) guardRef() *egress.Guard {
 	return nil
 }
 
-// checkEgress runs the unified outbound gate for one target. Private targets are
-// only reachable through a registered foothold subnet (or an explicitly bounded
-// probe), matching the pivot manager's own policy.
-func (t *ToolSet) checkEgress(ctx context.Context, pivotName, host string, port int, rawURL string, bounded bool) error {
+// checkEgress applies the outbound policy for the selected session.
+func (t *ToolSet) checkEgress(pivotName, host string, port int, rawURL string) error {
 	guard := t.guardRef()
 	if guard == nil {
 		return fmt.Errorf("出站保护未配置，已拒绝连接 %s:%d", host, port)
@@ -59,15 +66,15 @@ func (t *ToolSet) checkEgress(ctx context.Context, pivotName, host string, port 
 		Host:               host,
 		Port:               port,
 		RawURL:             rawURL,
-		AllowBoundedProbe:  bounded,
 		AutoPivotScope:     t.autoPivotScope,
 		PivotCloudMetadata: t.pivotCloudMetadata,
 	}
 	if pivotName != "" {
 		req.Mode = egress.ModePivot
-		if t.footholds != nil && t.taskID > 0 {
-			if cidrs, err := t.footholds.ListActiveFootholdCIDRs(t.taskID, pivotName); err == nil {
-				req.FootholdCIDRs = cidrs
+		req.PivotName = pivotName
+		if t.pivots != nil {
+			if s, ok := t.pivots.Get(pivotName); ok {
+				req.PivotEpoch = s.StartedAt.UnixNano()
 			}
 		}
 	} else {
@@ -77,6 +84,21 @@ func (t *ToolSet) checkEgress(ctx context.Context, pivotName, host string, port 
 		return fmt.Errorf("出站检查拒绝 %s:%d：%s", host, port, decision.Reason)
 	}
 	return nil
+}
+
+// pivotInstanceEpoch returns the StartedAt epoch of the live named session, or
+// zero when no session is open. Asset registration uses it to bind records to
+// the exact foothold instance instead of a same-name older ledger row.
+func (t *ToolSet) pivotInstanceEpoch(name string) int64 {
+	name = strings.TrimSpace(name)
+	if t.pivots == nil || name == "" {
+		return 0
+	}
+	sess, ok := t.pivots.Get(name)
+	if !ok || sess == nil {
+		return 0
+	}
+	return sess.StartedAt.UnixNano()
 }
 
 // pivotSession returns a named session or a tool-facing error.
@@ -403,7 +425,7 @@ func (t *ToolSet) pivotOpen() actool.CoreTool {
 					h, p, err := hostPort(host, port, 22)
 					if err != nil {
 						failures = append(failures, "ssh: "+err.Error())
-					} else if checkErr := t.checkEgress(ctx, base.ViaPivot, h, p, "", false); checkErr != nil {
+					} else if checkErr := t.checkEgress(base.ViaPivot, h, p, ""); checkErr != nil {
 						failures = append(failures, "ssh: "+checkErr.Error())
 					} else {
 						spec := base
@@ -419,7 +441,7 @@ func (t *ToolSet) pivotOpen() actool.CoreTool {
 					bh, bp, berr := bridgeEgressTarget(base.BridgeURL)
 					if berr != nil {
 						failures = append(failures, "http_bridge: "+berr.Error())
-					} else if checkErr := t.checkEgress(ctx, base.ViaPivot, bh, bp, base.BridgeURL, false); checkErr != nil {
+					} else if checkErr := t.checkEgress(base.ViaPivot, bh, bp, base.BridgeURL); checkErr != nil {
 						failures = append(failures, "http_bridge: "+checkErr.Error())
 					} else if sess, err := t.openVerifiedBridge(ctx, base, a.BridgeMode, verifyTarget, auth); err == nil {
 						return finish(sess)
@@ -431,7 +453,7 @@ func (t *ToolSet) pivotOpen() actool.CoreTool {
 					h, p, err := hostPort(host, port, 0)
 					if err != nil {
 						failures = append(failures, "port_forward: "+err.Error())
-					} else if checkErr := t.checkEgress(ctx, base.ViaPivot, h, p, "", false); checkErr != nil {
+					} else if checkErr := t.checkEgress(base.ViaPivot, h, p, ""); checkErr != nil {
 						failures = append(failures, "port_forward: "+checkErr.Error())
 					} else {
 						spec := base
@@ -453,7 +475,7 @@ func (t *ToolSet) pivotOpen() actool.CoreTool {
 				if err != nil {
 					return actool.Errorf(err.Error()), nil
 				}
-				if err := t.checkEgress(ctx, base.ViaPivot, host, port, "", false); err != nil {
+				if err := t.checkEgress(base.ViaPivot, host, port, ""); err != nil {
 					return actool.Errorf("pivot_open 被出站检查拒绝：" + err.Error()), nil
 				}
 				spec := base
@@ -468,7 +490,7 @@ func (t *ToolSet) pivotOpen() actool.CoreTool {
 				if err != nil {
 					return actool.Errorf(err.Error()), nil
 				}
-				if err := t.checkEgress(ctx, base.ViaPivot, bh, bp, base.BridgeURL, false); err != nil {
+				if err := t.checkEgress(base.ViaPivot, bh, bp, base.BridgeURL); err != nil {
 					return actool.Errorf("pivot_open 被出站检查拒绝：" + err.Error()), nil
 				}
 				sess, err := t.openVerifiedBridge(ctx, base, a.BridgeMode, verifyTarget, auth)
@@ -477,7 +499,7 @@ func (t *ToolSet) pivotOpen() actool.CoreTool {
 				}
 				return finish(sess)
 			default:
-				if err := t.checkEgress(ctx, base.ViaPivot, host, port, "", false); err != nil {
+				if err := t.checkEgress(base.ViaPivot, host, port, ""); err != nil {
 					return actool.Errorf("pivot_open 被出站检查拒绝：" + err.Error()), nil
 				}
 				spec := base
@@ -530,28 +552,38 @@ func (t *ToolSet) pivotClose() actool.CoreTool {
 			if name == "" {
 				return actool.Errorf("name 不能为空"), nil
 			}
-			if _, exists := t.pivots.Get(name); !exists {
-				if t.footholds != nil && t.taskID > 0 {
-					rows, err := t.footholds.ListTaskFootholds(t.taskID)
-					if err == nil {
-						for _, row := range rows {
-							if row.PivotName == name {
-								_ = t.footholds.UpdateTaskFootholdState(t.taskID, name, "lost", "会话已回收")
-								return jsonResult(map[string]any{"closed": name, "already_closed": true})
-							}
-						}
-					}
-				}
-				return actool.Errorf("跳板不存在：" + name), nil
-			}
 			stats, err := t.pivots.Close(name)
-			if err != nil {
+			if err == nil {
+				return jsonResult(map[string]any{"closed": name, "stats": stats})
+			}
+			if !errors.Is(err, pivot.ErrSessionNotFound) || t.footholds == nil || t.taskID <= 0 {
 				return actool.Errorf(err.Error()), nil
 			}
-			if t.footholds != nil && t.taskID > 0 {
-				_ = t.footholds.UpdateTaskFootholdState(t.taskID, name, "lost", "pivot closed by pivot_close")
+			rows, loadErr := t.footholds.ListTaskFootholds(t.taskID)
+			if loadErr != nil {
+				return actool.Errorf("读取立足点状态失败"), nil
 			}
-			return jsonResult(map[string]any{"closed": name, "stats": stats})
+			// If the name was reopened while reading the ledger, leave its new
+			// session alone. Subsequent writes can only touch epochs read above.
+			if _, exists := t.pivots.Get(name); exists {
+				return actool.Errorf("同名跳板已重新建立，未关闭新会话"), nil
+			}
+			found := false
+			for _, row := range rows {
+				if row.PivotName != name {
+					continue
+				}
+				found = true
+				if row.State == "active" || row.State == "degraded" {
+					if _, err := t.footholds.UpdateTaskFootholdState(t.taskID, name, row.InstanceEpoch, "lost", "会话已回收"); err != nil {
+						return actool.Errorf("转发会话已关闭，但立足点状态写入失败"), nil
+					}
+				}
+			}
+			if found {
+				return jsonResult(map[string]any{"closed": name, "already_closed": true})
+			}
+			return actool.Errorf(err.Error()), nil
 		})
 }
 
@@ -631,15 +663,15 @@ func (t *ToolSet) pivotEnv() actool.CoreTool {
 
 func (t *ToolSet) footholdReport() actool.CoreTool {
 	return writeTool("foothold_report",
-		"记录立足点只读首检结果：self_ips（本机接口地址，禁止当作外部横向目标）、gateway_ips（默认路由网关，资产标记 network_role=gateway 并降权）、interface_cidrs（接口配置观测）与 probed_cidrs（真实响应观测，单地址按 /32 记）。只写观测，不产生任务授权。",
+		"记录立足点接口、网关和报告中的地址观测。报告不改变任务授权，也不将观测标为运行时已核验。",
 		obj(map[string]any{
 			"pivot":             str("立足点名称（pivot_open 的 name）"),
 			"self_ips":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "本机接口 IPv4/IPv6 地址"},
 			"gateway_ips":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "默认路由网关地址"},
 			"interface_cidrs":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "接口配置中的 CIDR（仅描述配置，不代表整段可达）"},
-			"probed_cidrs":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "实际收到响应的地址/网段；单个 IPv4 只记 /32"},
+			"probed_cidrs":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "报告中的单个响应地址（IPv4 /32 或 IPv6 /128）；不用于授权判定"},
 			"note":              str("可选说明，写入 health_note"),
-			"entry_fingerprint": str("入口实例的稳定特征摘要（可选）；与旧台账不同说明容器已重建，旧立足点将归档为 superseded"),
+			"entry_fingerprint": str("可选；用于核对报告与当前台账的入口身份是否一致"),
 		}, "pivot"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			if t.footholds == nil || t.taskID <= 0 {
@@ -665,17 +697,34 @@ func (t *ToolSet) footholdReport() actool.CoreTool {
 			if err != nil {
 				return actool.Errorf("读取立足点失败：" + err.Error()), nil
 			}
+			sessionEpoch := int64(0)
+			if t.pivots != nil {
+				session, ok := t.pivots.Get(pivot)
+				if !ok || session == nil {
+					return actool.Errorf("立足点实例已变更，未写入观测"), nil
+				}
+				sessionEpoch = session.StartedAt.UnixNano()
+			}
 			var existing *db.TaskFoothold
 			for i := range rows {
-				if rows[i].PivotName == pivot {
-					existing = &rows[i]
-					break
+				if rows[i].PivotName != pivot || rows[i].State != "active" {
+					continue
 				}
+				if sessionEpoch > 0 && rows[i].InstanceEpoch != sessionEpoch {
+					continue
+				}
+				existing = &rows[i]
 			}
 			if existing == nil {
-				return actool.Errorf(fmt.Sprintf("立足点 %q 不存在或不属于当前任务", pivot)), nil
+				return actool.Errorf(fmt.Sprintf("立足点 %q 在当前任务中没有有效台账", pivot)), nil
 			}
-			nics := make([]db.InternalNIC, 0, len(a.InterfaceCIDRs))
+			if sessionEpoch > 0 && sessionEpoch != existing.InstanceEpoch {
+				return actool.Errorf("立足点实例已变更，未写入观测"), nil
+			}
+			if fingerprint := strings.TrimSpace(a.EntryFingerprint); fingerprint != "" && fingerprint != existing.EntryFingerprint {
+				return actool.Errorf("入口身份与当前台账不一致，未写入观测"), nil
+			}
+			nics := make([]db.InternalNIC, 0, len(a.InterfaceCIDRs)+len(a.ProbedCIDRs))
 			for _, cidr := range a.InterfaceCIDRs {
 				cidr = strings.TrimSpace(cidr)
 				if cidr == "" {
@@ -683,36 +732,12 @@ func (t *ToolSet) footholdReport() actool.CoreTool {
 				}
 				nics = append(nics, db.InternalNIC{CIDR: cidr, Source: "interface"})
 			}
-			state := existing.State
-			if state == "" {
-				state = "active"
-			}
-			fingerprint := strings.TrimSpace(a.EntryFingerprint)
-			if fingerprint == "" {
-				fingerprint = existing.EntryFingerprint
-			}
-			if fingerprint != "" && fingerprint != existing.EntryFingerprint {
-				if _, err := t.footholds.SupersedeTaskFootholdsForAsset(t.taskID, existing.AssetID, pivot, fingerprint); err != nil {
-					return actool.Errorf("归档旧立足点失败：" + err.Error()), nil
-				}
-			}
-			updated, err := t.footholds.UpsertTaskFoothold(db.TaskFoothold{
-				TaskID: t.taskID, AssetID: existing.AssetID, Kind: existing.Kind,
-				Privilege: existing.Privilege, PivotName: pivot, State: state,
-				HealthNote: strings.TrimSpace(a.Note), SelfIPs: a.SelfIPs,
-				GatewayIPs: a.GatewayIPs, InternalNICs: nics,
-				InstanceEpoch: existing.InstanceEpoch, EntryFingerprint: fingerprint,
-			})
-			if err != nil {
-				return actool.Errorf("写入立足点首检失败：" + err.Error()), nil
-			}
 			probed := 0
 			for _, cidr := range a.ProbedCIDRs {
 				cidr = strings.TrimSpace(cidr)
 				if cidr == "" {
 					continue
 				}
-				// A single responding address is an observation of that host only.
 				if ip := net.ParseIP(cidr); ip != nil {
 					if ip.To4() != nil {
 						cidr = ip.String() + "/32"
@@ -720,14 +745,26 @@ func (t *ToolSet) footholdReport() actool.CoreTool {
 						cidr = ip.String() + "/128"
 					}
 				}
-				if err := t.footholds.AppendFootholdProbedCIDR(t.taskID, pivot, cidr); err != nil {
-					return actool.Errorf("写入可达观测失败：" + err.Error()), nil
-				}
+				nics = append(nics, db.InternalNIC{CIDR: cidr, Source: "probed"})
 				probed++
+			}
+			updated, err := t.footholds.UpsertTaskFoothold(db.TaskFoothold{
+				ID: existing.ID, TaskID: t.taskID, AssetID: existing.AssetID, Kind: existing.Kind,
+				Privilege: existing.Privilege, PivotName: pivot,
+				HealthNote: strings.TrimSpace(a.Note), SelfIPs: a.SelfIPs,
+				GatewayIPs: a.GatewayIPs, InternalNICs: nics,
+				InstanceEpoch: existing.InstanceEpoch,
+			})
+			if err != nil {
+				return actool.Errorf("写入立足点首检失败：" + err.Error()), nil
 			}
 			gateways := 0
 			if t.as != nil && len(a.GatewayIPs) > 0 {
-				zone, via, viaFoothold := t.footholdZone(pivot)
+				epoch := sessionEpoch
+				if epoch <= 0 {
+					epoch = existing.InstanceEpoch
+				}
+				zone, via, viaFoothold := t.footholdZone(pivot, epoch)
 				for _, gateway := range a.GatewayIPs {
 					gateway = strings.TrimSpace(gateway)
 					if gateway == "" {
@@ -749,8 +786,8 @@ func (t *ToolSet) footholdReport() actool.CoreTool {
 			return jsonResult(map[string]any{
 				"pivot": pivot, "self_ips": updated.SelfIPs, "gateway_ips": updated.GatewayIPs,
 				"gateway_assets_tagged": gateways, "probed_cidrs": probed,
-				"reachable_cidrs": internalNICCIDRs(updated.InternalNICs),
-				"note":            "观测只描述配置与真实响应，不改变任务授权；网关资产在规划中降权，deep 意图需明确证据。",
+				"observed_cidrs": internalNICCIDRs(updated.InternalNICs),
+				"note":           "报告中的地址不会改变出站授权。",
 			})
 		})
 }
@@ -766,7 +803,7 @@ func (t *ToolSet) IntranetTools() []actool.CoreTool {
 		t.dbInspect(),
 		t.tcpSend(),
 		t.listenerStart(), t.listenerSessions(), t.listenerStop(),
-		t.credentialList(), t.credentialAdd(), t.sessionLogin(),
+		t.credentialList(), t.credentialAdd(), t.sessionLogin(), t.credentialVerify(),
 	}
 	return tools
 }

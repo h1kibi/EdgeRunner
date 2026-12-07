@@ -21,11 +21,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/internal/egress"
+	"github.com/Autumn-27/artex/internal/netprobe"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/net/proxy"
 )
@@ -1329,69 +1331,167 @@ func TestHTTPBridgeMarkVerifiedCapabilities(t *testing.T) {
 	}
 }
 
+type closeEvent struct {
+	name   string
+	epoch  int64
+	reason string
+}
+
 func TestCloseReportsOnClosed(t *testing.T) {
-	sshServer := newTestSSHServer(t, "secret", nil)
-	events := make(chan [2]string, 2)
+	addr := startEchoServer(t).Addr().(*net.TCPAddr)
+	ledgerErr := errors.New("ledger unavailable")
+	var events []closeEvent
 	manager := NewManager(Config{
-		Guard:       egress.NewGuard(),
-		AllowRules:  []db.AssetInterceptRule{testLoopbackAllow},
-		HostKeys:    NewHostKeyStore(""),
 		IdleTimeout: time.Hour,
-		OnClosed: func(name, reason string) {
-			events <- [2]string{name, reason}
+		OnClosed: func(name string, epoch int64, reason string) error {
+			events = append(events, closeEvent{name, epoch, reason})
+			if reason == "manual" {
+				return ledgerErr
+			}
+			return nil
 		},
 	})
 	t.Cleanup(manager.Shutdown)
-
-	openSSHSession(t, manager, "one", "127.0.0.1", sshServer.Port(), "secret")
-	if _, err := manager.Close("one"); err != nil {
-		t.Fatalf("close: %v", err)
-	}
-	select {
-	case event := <-events:
-		if event[0] != "one" || event[1] != "manual" {
-			t.Fatalf("OnClosed = %v, want one/manual", event)
+	open := func(name string) *Session {
+		t.Helper()
+		s, err := manager.OpenWithAuth(t.Context(), Spec{Name: name, Mode: ModePortForward, Host: addr.IP.String(), Port: addr.Port}, Auth{})
+		if err != nil {
+			t.Fatal(err)
 		}
-	default:
-		t.Fatal("Close did not report OnClosed")
+		return s
 	}
-
-	// Cleanup paths must not write back: CloseAll is a shutdown action.
-	openSSHSession(t, manager, "two", "127.0.0.1", sshServer.Port(), "secret")
+	one := open("one")
+	if _, err := manager.Close(one.Name); !errors.Is(err, ledgerErr) {
+		t.Fatalf("manual close did not report ledger failure: %v", err)
+	}
+	if _, ok := manager.Get(one.Name); ok {
+		t.Fatal("ledger failure kept the closed session registered")
+	}
+	two := open("two")
 	manager.CloseAll()
-	if len(events) != 0 {
-		t.Fatalf("CloseAll reported OnClosed: %v", <-events)
+	three := open("three")
+	manager.Shutdown()
+	want := [...]closeEvent{
+		{one.Name, one.StartedAt.UnixNano(), "manual"},
+		{two.Name, two.StartedAt.UnixNano(), "task_suspended"},
+		{three.Name, three.StartedAt.UnixNano(), "shutdown"},
+	}
+	if len(events) != len(want) {
+		t.Fatalf("close events = %+v, want %+v", events, want)
+	}
+	for i, event := range want {
+		if events[i] != event {
+			t.Fatalf("close event = %+v, want %+v", events[i], event)
+		}
 	}
 }
 
 func TestReapIdleReportsOnClosed(t *testing.T) {
-	sshServer := newTestSSHServer(t, "secret", nil)
-	now := time.Now()
-	events := make(chan [2]string, 1)
+	addr := startEchoServer(t).Addr().(*net.TCPAddr)
+	var clock atomic.Int64
+	clock.Store(time.Now().UnixNano())
+	events := make(chan closeEvent, 1)
 	manager := NewManager(Config{
-		Guard:       egress.NewGuard(),
-		AllowRules:  []db.AssetInterceptRule{testLoopbackAllow},
-		HostKeys:    NewHostKeyStore(""),
 		IdleTimeout: time.Minute,
-		Now:         func() time.Time { return now },
-		OnClosed: func(name, reason string) {
-			events <- [2]string{name, reason}
+		Now:         func() time.Time { return time.Unix(0, clock.Load()) },
+		OnClosed: func(name string, epoch int64, reason string) error {
+			events <- closeEvent{name, epoch, reason}
+			return nil
 		},
 	})
 	t.Cleanup(manager.Shutdown)
-
-	openSSHSession(t, manager, "idle", "127.0.0.1", sshServer.Port(), "secret")
-	now = now.Add(2 * time.Minute)
+	session, err := manager.OpenWithAuth(t.Context(), Spec{Name: "idle", Mode: ModePortForward, Host: addr.IP.String(), Port: addr.Port}, Auth{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock.Store(session.rt.lastUsed() + int64(2*time.Minute))
 	manager.reapIdle()
 	select {
 	case event := <-events:
-		if event[0] != "idle" || event[1] != "idle_timeout" {
-			t.Fatalf("OnClosed = %v, want idle/idle_timeout", event)
+		if want := (closeEvent{session.Name, session.StartedAt.UnixNano(), CloseReasonIdleTimeout}); event != want {
+			t.Fatalf("idle revocation = %+v, want %+v", event, want)
 		}
 	default:
-		t.Fatal("idle reap did not report OnClosed")
+		t.Fatal("idle reaper did not report revocation")
 	}
-	if _, ok := manager.Get("idle"); ok {
+	if _, ok := manager.Get(session.Name); ok {
 		t.Fatal("idle session still registered")
+	}
+}
+
+func TestHTTPBridgeProbeBatchObjectStates(t *testing.T) {
+	var requestBody string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		requestBody = string(body)
+		if r.Header.Get(BridgeHeaderName("secret")) == "" {
+			t.Error("probe request missing bridge header")
+		}
+		_, _ = io.WriteString(w, `{"22":"open","80":"closed","443":"timeout"}`)
+	}))
+	defer server.Close()
+	driver := &httpBridgeDriver{
+		url:    server.URL,
+		token:  "secret",
+		header: BridgeHeaderName("secret"),
+		client: server.Client(),
+	}
+	states, err := driver.ProbeBatch(context.Background(), "198.51.100.10", []int{22, 80, 443})
+	if err != nil {
+		t.Fatalf("probe batch: %v", err)
+	}
+	if requestBody != "22,80,443" {
+		t.Fatalf("request body = %q", requestBody)
+	}
+	want := map[int]string{22: netprobe.StateOpen, 80: netprobe.StateClosed, 443: netprobe.StateTimeout}
+	if len(states) != len(want) {
+		t.Fatalf("states = %+v", states)
+	}
+	for _, state := range states {
+		if state.State != want[state.Port] {
+			t.Fatalf("port %d state = %q, want %q", state.Port, state.State, want[state.Port])
+		}
+	}
+}
+
+func TestHTTPBridgeProbeBatchRejectsMissingObjectState(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"22":"open","443":"timeout"}`)
+	}))
+	defer server.Close()
+	driver := &httpBridgeDriver{
+		url:    server.URL,
+		token:  "secret",
+		header: BridgeHeaderName("secret"),
+		client: server.Client(),
+	}
+	if _, err := driver.ProbeBatch(context.Background(), "198.51.100.10", []int{22, 80, 443}); err == nil {
+		t.Fatal("missing port state was silently treated as closed")
+	}
+}
+
+func TestHTTPBridgeProbeBatchLegacyArray(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `[22,443]`)
+	}))
+	defer server.Close()
+	driver := &httpBridgeDriver{
+		url:    server.URL,
+		token:  "secret",
+		header: BridgeHeaderName("secret"),
+		client: server.Client(),
+	}
+	states, err := driver.ProbeBatch(context.Background(), "198.51.100.10", []int{22, 80, 443})
+	if err != nil {
+		t.Fatalf("probe batch: %v", err)
+	}
+	want := map[int]string{22: netprobe.StateOpen, 80: netprobe.StateClosed, 443: netprobe.StateOpen}
+	if len(states) != len(want) {
+		t.Fatalf("states = %+v", states)
+	}
+	for _, state := range states {
+		if state.State != want[state.Port] {
+			t.Fatalf("port %d state = %q, want %q", state.Port, state.State, want[state.Port])
+		}
 	}
 }

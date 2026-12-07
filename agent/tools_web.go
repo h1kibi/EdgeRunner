@@ -79,7 +79,7 @@ func (t *ToolSet) webRecon() actool.CoreTool {
 			}
 			portNum, _ := strconv.Atoi(port)
 			pivotName := strings.TrimSpace(a.Pivot)
-			if err := t.checkEgress(ctx, pivotName, host, portNum, base.String(), true); err != nil {
+			if err := t.checkEgress(pivotName, host, portNum, base.String()); err != nil {
 				return actool.Errorf("web_recon 被出站检查拒绝：" + err.Error()), nil
 			}
 			timeout := time.Duration(a.TimeoutMS) * time.Millisecond

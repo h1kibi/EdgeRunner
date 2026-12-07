@@ -76,20 +76,45 @@ func (d *DB) RecordCredentialAttempt(taskID, credID int64, host string, port int
 	return err
 }
 
+// SeedCredentialUntested inserts a pending matrix cell for a target inferred
+// from a sibling asset. It never counts an attempt and keeps an existing cell.
+func (d *DB) SeedCredentialUntested(taskID, credID int64, host string, port int, protocol string) error {
+	if taskID <= 0 || credID <= 0 {
+		return errors.New("credential seed requires a task and credential id")
+	}
+	host = strings.ToLower(strings.TrimSpace(host))
+	protocol = strings.ToLower(strings.TrimSpace(protocol))
+	if host == "" || protocol == "" || port < 0 || port > 65535 {
+		return errors.New("credential seed requires host, protocol and a valid port")
+	}
+	_, err := d.Exec(`INSERT INTO credential_attempts(
+ task_id, credential_id, target_host, target_port, protocol, status, last_error, attempt_count)
+ VALUES ($1,$2,$3,$4,$5,$6,'',0)
+ ON CONFLICT (task_id, credential_id, target_host, target_port, protocol) DO NOTHING`,
+		taskID, credID, host, port, protocol, AttemptUntested)
+	return err
+}
+
 // RecordCredentialOutcome writes the matrix row and escalates the credential
 // health only for definite authentication outcomes. net_err rows never increase
 // fail_count or open the breaker.
 func (d *DB) RecordCredentialOutcome(taskID, credID int64, host string, port int, protocol, status, detail string, now time.Time) error {
+	return d.RecordCredentialOutcomeWithPolicy(taskID, credID, host, port, protocol, status, detail, now, DefaultCredentialPolicy)
+}
+
+// RecordCredentialOutcomeWithPolicy is RecordCredentialOutcome with an explicit
+// authentication-matrix policy.
+func (d *DB) RecordCredentialOutcomeWithPolicy(taskID, credID int64, host string, port int, protocol, status, detail string, now time.Time, policy CredentialPolicy) error {
 	if err := d.RecordCredentialAttempt(taskID, credID, host, port, protocol, status, detail); err != nil {
 		return err
 	}
 	switch status {
 	case AttemptOK:
-		return d.RecordCredentialResult(taskID, credID, "ok", now)
+		return d.RecordCredentialResultWithPolicy(taskID, credID, "ok", now, policy)
 	case AttemptFail:
-		return d.RecordCredentialResult(taskID, credID, "auth_failed", now)
+		return d.RecordCredentialResultWithPolicy(taskID, credID, "auth_failed", now, policy)
 	case AttemptLocked:
-		return d.RecordCredentialResult(taskID, credID, "locked", now)
+		return d.RecordCredentialResultWithPolicy(taskID, credID, "locked", now, policy)
 	case AttemptMethodUnsupported:
 		// 凭据未被拒绝，只是服务端没有可用认证方式；与 net_err 一样只写矩阵。
 		return nil

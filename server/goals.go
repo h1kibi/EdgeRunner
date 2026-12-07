@@ -36,6 +36,7 @@ func (s *Server) launchTask(t *Task, seedText string, seedFirstIntent bool) {
 	s.engine.decInflight(t.ID)
 	if _, err := s.admitTask(t, "bootstrap"); err != nil {
 		log.Printf("[concurrency] task %s 启动失败: %v", t.ID, err)
+		s.engine.emitActivity(t, db.Activity{Worker: "system", Kind: "text", Summary: "任务未启动：" + err.Error()})
 	}
 }
 
@@ -378,6 +379,7 @@ func (s *Server) reviveTask(t *Task) {
 	}
 	if _, err := s.admitTask(t, "resume"); err != nil {
 		log.Printf("[revive] task %s 恢复失败: %v", t.ID, err)
+		s.engine.emitActivity(t, db.Activity{Worker: "system", Kind: "text", Summary: "任务未恢复：" + err.Error()})
 	}
 }
 

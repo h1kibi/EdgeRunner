@@ -319,98 +319,236 @@ func (s *ExplorationStore) ProveGoal(goalID, evidenceID int64) error {
 // Re-checking here is what makes "the evidence still supports the claim" true at the
 // instant the proves edge and the `met` state are written.
 func (s *ExplorationStore) ProveGoalChecked(goalID, evidenceID int64, verify func(kind, state string, payload []byte) error) error {
-	var adapted func(kind, state string, payload []byte, inherited bool) error
+	var adapted func(*Node, ProofSources) error
 	if verify != nil {
-		adapted = func(kind, state string, payload []byte, _ bool) error {
-			return verify(kind, state, payload)
+		adapted = func(n *Node, _ ProofSources) error {
+			return verify(n.Kind, n.State, n.Payload)
 		}
 	}
 	return s.ProveGoalCheckedWithInheritance(goalID, evidenceID, adapted)
 }
 
-// ProveGoalCheckedWithInheritance is ProveGoalChecked for evidence that may live in
-// a DIRECT SOURCE task: the verify callback also learns whether the evidence node
-// came from one, so the cross-task inheritance policy can be re-checked inside the
-// same transaction. The proves edge itself needs no special handling — its src_id
-// references exploration_nodes(id) globally and the node id is unique across
-// explorations.
-func (s *ExplorationStore) ProveGoalCheckedWithInheritance(goalID, evidenceID int64, verify func(kind, state string, payload []byte, inherited bool) error) error {
+// GoalIsOpenEnded reports whether a goal asks for an unbounded amount of work
+// ("as many as possible", "maximize", "尽可能多"). Such a goal cannot be
+// completed by one proof: every verified delivery is progress, so proving one
+// edge marks the goal partial instead of met.
+func GoalIsOpenEnded(text string) bool {
+	lowered := strings.ToLower(strings.TrimSpace(text))
+	if lowered == "" {
+		return false
+	}
+	for _, marker := range [...]string{
+		"尽可能多", "尽量多", "越多越好",
+		"as many as possible", "maximize",
+	} {
+		if strings.Contains(lowered, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// ProveGoalCheckedWithInheritance verifies evidence and its sources using the
+// same transaction that updates the goal. Source reads are scoped to the
+// current exploration and its direct source tasks.
+//
+// A bounded goal without criteria becomes met after one verified proof. A
+// compound goal (criteria present) only becomes met when every criterion has
+// its own evidence. An open-ended goal records the proves edge, keeps the node
+// open and increments the payload's verified delivery count.
+func (s *ExplorationStore) ProveGoalCheckedWithInheritance(goalID, evidenceID int64, verify func(*Node, ProofSources) error) error {
+	_, err := s.ProveGoalWithCriterion(goalID, evidenceID, "", verify)
+	return err
+}
+
+// ProveGoalWithCriterion is the criterion-aware proof path. Empty criterionID
+// is valid only for simple and open-ended goals; a compound goal requires the
+// caller to name the acceptance item being proven.
+func (s *ExplorationStore) ProveGoalWithCriterion(goalID, evidenceID int64, criterionID string, verify func(*Node, ProofSources) error) (*GoalProofResult, error) {
 	if goalID <= 0 || evidenceID <= 0 {
-		return fmt.Errorf("goal_id 和 evidence_id 必填")
+		return nil, fmt.Errorf("goal_id 和 evidence_id 必填")
 	}
 	tx, err := s.db.Begin()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer tx.Rollback()
 	var state string
-	if err := tx.QueryRow(`SELECT state FROM exploration_nodes
-WHERE id=$1 AND exploration_id=$2 AND kind='goal' FOR UPDATE`, goalID, s.expID).Scan(&state); err != nil {
+	var goalPayload []byte
+	if err := tx.QueryRow(`SELECT state, payload FROM exploration_nodes
+WHERE id=$1 AND exploration_id=$2 AND kind='goal' FOR UPDATE`, goalID, s.expID).Scan(&state, &goalPayload); err != nil {
 		if err == sql.ErrNoRows {
-			return fmt.Errorf("goal %d 不存在于本任务", goalID)
+			return nil, fmt.Errorf("goal %d 不存在于本任务", goalID)
 		}
-		return err
+		return nil, err
 	}
-	if verify != nil {
-		var kind, evState string
-		var payload []byte
-		inherited := false
-		err := tx.QueryRow(`SELECT kind, state, COALESCE(payload,'{}'::jsonb)
-FROM exploration_nodes WHERE id=$1 AND exploration_id=$2 FOR UPDATE`, evidenceID, s.expID).
-			Scan(&kind, &evState, &payload)
-		if err == sql.ErrNoRows {
-			// Not ours: it may still be legitimate evidence inherited from a live
-			// direct source task. The source's node is locked (read-only for us) so
-			// its state cannot change under the verification below.
-			err = tx.QueryRow(`SELECT n.kind, n.state, COALESCE(n.payload,'{}'::jsonb)
-FROM tasks owner
-JOIN task_relations relation ON relation.task_id=owner.id
-JOIN tasks source ON source.id=relation.source_task_id AND source.deleted_at IS NULL
-JOIN exploration_nodes n ON n.exploration_id=source.exploration_id
-WHERE owner.exploration_id=$1 AND owner.deleted_at IS NULL AND n.id=$2
-FOR UPDATE OF n`, s.expID, evidenceID).
-				Scan(&kind, &evState, &payload)
-			if err == nil {
-				inherited = true
+	goal := ParseGoalState(goalPayload)
+	openEnded := goal.IsOpenEnded()
+	compound := !openEnded && len(goal.Criteria) > 0
+	if compound {
+		criteria, err := NormalizeGoalCriteria(goal.Criteria)
+		if err != nil {
+			return nil, fmt.Errorf("目标验收条目无效：%w", err)
+		}
+		goal.Criteria = criteria
+	}
+	criterionID = strings.TrimSpace(criterionID)
+	if compound {
+		if criterionID == "" {
+			return nil, fmt.Errorf("复合目标必须提供 criterion_id；未完成条目：%s", criterionListText(goal.Criteria))
+		}
+		if !hasGoalCriterion(goal.Criteria, criterionID) {
+			return nil, fmt.Errorf("验收条目 %q 不属于该目标；可用条目：%s", criterionID, criterionListText(goal.Criteria))
+		}
+		if bound := goal.CriterionProofs[criterionID]; bound > 0 && bound != evidenceID {
+			return nil, fmt.Errorf("验收条目 %q 已由证据 %d 证明，不能用证据 %d 重复绑定", criterionID, bound, evidenceID)
+		}
+		for other, bound := range goal.CriterionProofs {
+			if other != criterionID && bound == evidenceID {
+				return nil, fmt.Errorf("证据 %d 已证明验收条目 %q，不能重复用于其他条目", evidenceID, other)
 			}
 		}
-		if err == sql.ErrNoRows {
-			return fmt.Errorf("证据节点 %d 不属于本任务，也无法从直接来源任务继承，无法证明目标", evidenceID)
-		}
-		if err != nil {
-			return err
-		}
-		if err := verify(kind, evState, payload, inherited); err != nil {
-			return fmt.Errorf("证据节点 %d 在提交时已不再支持该结论：%w", evidenceID, err)
+	}
+	sources := ProofSources{tx: tx, explorationID: s.expID}
+	evidence, err := sources.Node(evidenceID)
+	if err != nil {
+		return nil, err
+	}
+	if evidence == nil {
+		return nil, fmt.Errorf("证据节点 %d 不属于本任务或直接来源任务，或类型不能用于证明", evidenceID)
+	}
+	if verify != nil {
+		if err := verify(evidence, sources); err != nil {
+			return nil, fmt.Errorf("证据节点 %d 不能证明目标：%w", evidenceID, err)
 		}
 	}
-	if _, err := tx.Exec(`
+	edge, err := tx.Exec(`
 INSERT INTO exploration_edges(exploration_id, src_id, rel, dst_id) VALUES ($1,$2,$3,$4)
-ON CONFLICT (exploration_id, src_id, rel, dst_id) DO NOTHING`, s.expID, evidenceID, RelProves, goalID); err != nil {
-		return err
+ON CONFLICT (exploration_id, src_id, rel, dst_id) DO NOTHING`, s.expID, evidenceID, RelProves, goalID)
+	if err != nil {
+		return nil, err
 	}
-	res, err := tx.Exec(`UPDATE exploration_nodes
+	rows, _ := edge.RowsAffected()
+	newEdge := rows > 0
+	result := &GoalProofResult{GoalID: goalID, State: state, OpenEnded: openEnded, Duplicate: !newEdge}
+	switch {
+	case openEnded:
+		if newEdge {
+			goal.VerifiedDeliveries++
+		}
+		goal.GoalStatus = GoalStatusPartial
+		result.VerifiedDeliveries = goal.VerifiedDeliveries
+		if err := updateGoalProofPayload(tx, s.expID, goalID, goalPayload, goal, false); err != nil {
+			return nil, err
+		}
+	case compound:
+		if goal.CriterionProofs == nil {
+			goal.CriterionProofs = map[string]int64{}
+		}
+		goal.CriterionProofs[criterionID] = evidenceID
+		result.MissingCriteria = MissingGoalCriteria(goal.Criteria, goal.CriterionProofs)
+		met := len(result.MissingCriteria) == 0
+		if !met {
+			goal.GoalStatus = GoalStatusPartial
+		} else {
+			goal.GoalStatus = ""
+			result.State = "met"
+		}
+		if err := updateGoalProofPayload(tx, s.expID, goalID, goalPayload, goal, met); err != nil {
+			return nil, err
+		}
+	default:
+		result.State = "met"
+		res, err := tx.Exec(`UPDATE exploration_nodes
 SET state='met', blocked_reason=NULL, terminal_reason=NULL, content_version=content_version+1
 WHERE id=$1 AND exploration_id=$2 AND kind='goal'`, goalID, s.expID)
+		if err != nil {
+			return nil, err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return nil, fmt.Errorf("goal %d 更新失败", goalID)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func updateGoalProofPayload(tx *sql.Tx, explorationID, goalID int64, raw []byte, goal GoalState, met bool) error {
+	payload := map[string]any{}
+	if len(raw) > 0 {
+		_ = json.Unmarshal(raw, &payload)
+	}
+	if len(goal.Criteria) > 0 {
+		payload["criteria"] = goal.Criteria
+	}
+	if goal.VerifiedDeliveries > 0 {
+		payload["verified_deliveries"] = goal.VerifiedDeliveries
+	}
+	if len(goal.CriterionProofs) > 0 {
+		payload["criterion_proofs"] = goal.CriterionProofs
+	}
+	if goal.GoalStatus == "" {
+		delete(payload, "goal_status")
+	} else {
+		payload["goal_status"] = goal.GoalStatus
+	}
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	var res sql.Result
+	if met {
+		res, err = tx.Exec(`UPDATE exploration_nodes
+SET state='met', blocked_reason=NULL, terminal_reason=NULL, payload=$3, content_version=content_version+1
+WHERE id=$1 AND exploration_id=$2 AND kind='goal'`, goalID, explorationID, string(encoded))
+	} else {
+		res, err = tx.Exec(`UPDATE exploration_nodes
+SET payload=$3, content_version=content_version+1
+WHERE id=$1 AND exploration_id=$2 AND kind='goal'`, goalID, explorationID, string(encoded))
+	}
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return fmt.Errorf("goal %d 更新失败", goalID)
 	}
-	return tx.Commit()
+	return nil
+}
+
+func hasGoalCriterion(criteria []GoalCriterion, id string) bool {
+	for _, criterion := range criteria {
+		if criterion.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+func criterionListText(criteria []GoalCriterion) string {
+	parts := make([]string, 0, len(criteria))
+	for _, criterion := range criteria {
+		parts = append(parts, fmt.Sprintf("%s=%s", criterion.ID, criterion.Text))
+	}
+	if len(parts) == 0 {
+		return "无"
+	}
+	return strings.Join(parts, "；")
 }
 
 // UpdateGoalPayload rewrites a goal node's payload text (and optional vulnclass);
 // scoped to kind='goal' so it can never mutate an intent/fact by id. Returns an
 // error if no such goal exists in this exploration.
 func (s *ExplorationStore) UpdateGoalPayload(id int64, text, vulnclass string) error {
-	payload := map[string]any{"text": text}
-	if vulnclass != "" {
-		payload["vulnclass"] = vulnclass
-	}
-	raw, _ := json.Marshal(payload)
-	res, err := s.db.Exec(`UPDATE exploration_nodes SET payload=$1 WHERE id=$2 AND exploration_id=$3 AND kind='goal'`, string(raw), id, s.expID)
+	// Preserve kind/criteria/criterion_proofs: an operator edit changes the goal
+	// text and vulnclass, not the acceptance structure or its proofs.
+	res, err := s.db.Exec(`UPDATE exploration_nodes
+SET payload = CASE WHEN $1::text = ''
+    THEN jsonb_set(COALESCE(payload,'{}'::jsonb), '{text}', to_jsonb($2::text), true) - 'vulnclass'
+    ELSE jsonb_set(jsonb_set(COALESCE(payload,'{}'::jsonb), '{text}', to_jsonb($2::text), true), '{vulnclass}', to_jsonb($1::text), true)
+END
+WHERE id=$3 AND exploration_id=$4 AND kind='goal'`, vulnclass, text, id, s.expID)
 	if err != nil {
 		return err
 	}
@@ -524,6 +662,13 @@ WHERE id=$2 AND exploration_id=$3 AND kind='intent'`, state, id, s.expID, termin
 	}
 	if n, _ := res.RowsAffected(); n > 0 {
 		s.noteIntentPhase(id, state)
+		if state == "done" {
+			if _, err := s.db.Exec(`UPDATE finding_followups
+SET state='done', updated_at=now()
+WHERE intent_id=$1 AND state='queued'`, id); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
@@ -575,6 +720,13 @@ WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state=$4`, state, id, s.
 	n, err := res.RowsAffected()
 	if err == nil && n == 1 {
 		s.noteIntentPhase(id, state)
+		if state == "done" {
+			if _, ferr := s.db.Exec(`UPDATE finding_followups
+SET state='done', updated_at=now()
+WHERE intent_id=$1 AND state='queued'`, id); ferr != nil {
+				return true, ferr
+			}
+		}
 	}
 	return n == 1, err
 }
@@ -587,6 +739,26 @@ SET state='paused', blocked_reason=NULL, terminal_reason=NULL,
     payload = payload || '{"paused_reason":"paused_by_proxy"}'::jsonb,
     content_version=content_version+1, completed_at=NULL
 WHERE id=$1 AND exploration_id=$2 AND kind='intent' AND state='running'`, id, s.expID)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err == nil && n == 1 {
+		s.noteIntentPhase(id, "paused")
+	}
+	return n == 1, err
+}
+
+// PauseIntentByDefense parks a running intent when the target's protection
+// shows sustained blocking. The reason is stored alongside the payload so the
+// UI and the planner can distinguish it from user/proxy pauses. Other intents
+// keep running; the caller cancels only the current run's context.
+func (s *ExplorationStore) PauseIntentByDefense(id int64, reason string) (bool, error) {
+	res, err := s.db.Exec(`UPDATE exploration_nodes
+SET state='paused', blocked_reason=NULL, terminal_reason=NULL,
+    payload = payload || jsonb_build_object('paused_reason','paused_by_defense','paused_detail',$3::text),
+    content_version=content_version+1, completed_at=NULL
+WHERE id=$1 AND exploration_id=$2 AND kind='intent' AND state='running'`, id, s.expID, reason)
 	if err != nil {
 		return false, err
 	}
@@ -1597,11 +1769,12 @@ type FindingSeverityCounts struct{ Critical, High, Medium, Low int }
 
 // TaskListMetrics contains the aggregates rendered in task lists.
 type TaskListMetrics struct {
-	Tokens         TokenUsage
-	LastActivity   int64
-	Goals          GoalCounts
-	RunningIntents int                   // kind='intent' 且 state='running' 的条数，即运行中 Worker 数
-	Findings       FindingSeverityCounts // findings 表里该任务的漏洞数（按严重度分档）
+	Tokens             TokenUsage
+	LastActivity       int64
+	Goals              GoalCounts
+	RunningIntents     int                   // kind='intent' 且 state='running' 的条数，即运行中 Worker 数
+	Findings           FindingSeverityCounts // findings 表里该任务的漏洞数（按严重度分档）
+	VerifiedDeliveries int                   // 已验证证据交付数（proves 边数量；同一目标可有多条证据）
 }
 
 // TaskListMetricsAll returns list aggregates for every live task in one query.
@@ -1621,7 +1794,8 @@ func (d *DB) TaskListMetricsAll() (map[int64]TaskListMetrics, error) {
 		       COALESCE(finding_metrics.critical,0),
 		       COALESCE(finding_metrics.high,0),
 		       COALESCE(finding_metrics.medium,0),
-		       COALESCE(finding_metrics.low,0)
+		       COALESCE(finding_metrics.low,0),
+		       COALESCE(delivery_metrics.verified,0)
 		FROM tasks task
 		LEFT JOIN LATERAL (
 			SELECT SUM(input_tokens) AS input_tokens,
@@ -1657,6 +1831,11 @@ func (d *DB) TaskListMetricsAll() (map[int64]TaskListMetrics, error) {
 			FROM findings
 			WHERE task_id=task.id
 		) finding_metrics ON true
+		LEFT JOIN LATERAL (
+			SELECT COUNT(*) AS verified
+			FROM exploration_edges
+			WHERE exploration_id=task.exploration_id AND rel='proves'
+		) delivery_metrics ON true
 		WHERE task.deleted_at IS NULL`)
 	if err != nil {
 		return nil, err
@@ -1680,12 +1859,22 @@ func (d *DB) TaskListMetricsAll() (map[int64]TaskListMetrics, error) {
 			&metrics.Findings.High,
 			&metrics.Findings.Medium,
 			&metrics.Findings.Low,
+			&metrics.VerifiedDeliveries,
 		); err != nil {
 			return nil, err
 		}
 		out[explorationID] = metrics
 	}
 	return out, rows.Err()
+}
+
+// VerifiedDeliveries counts this exploration's proves edges. Each edge records
+// one goal backed by a verified evidence node.
+func (s *ExplorationStore) VerifiedDeliveries() (int, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM exploration_edges
+WHERE exploration_id=$1 AND rel=$2`, s.expID, RelProves).Scan(&n)
+	return n, err
 }
 
 // GoalCountsAll returns goal totals (total / met) per exploration id, one query

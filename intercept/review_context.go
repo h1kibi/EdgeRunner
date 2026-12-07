@@ -1,10 +1,14 @@
 package intercept
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"maps"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -58,43 +62,189 @@ func redactReviewText(text string) string {
 	return text
 }
 
-// redactReviewArguments walks the JSON values so scrubbers cannot break the
-// payload into invalid JSON.
-func redactReviewArguments(raw json.RawMessage) json.RawMessage {
+const (
+	redactedMarker    = "[REDACTED]"
+	invalidAuditInput = `{"error":"invalid tool input"}`
+)
+
+// redactionPolicy selects the structural protections applied while walking a
+// decoded JSON document. String leaves are always scrubbed.
+type redactionPolicy struct {
+	credentialCandidates bool
+	credentialFields     bool
+	rejectSecretKeys     bool
+}
+
+// RedactAuditInput returns one complete JSON document with registered secrets
+// and credential fields removed. The original bytes are never returned when the
+// document cannot be decoded as a single JSON value.
+func RedactAuditInput(toolName string, raw []byte) []byte {
+	policy := redactionPolicy{credentialCandidates: true}
+	switch toolName {
+	case "credential_add", "session_login":
+		policy.credentialFields = true
+	}
+	return redactArguments(raw, policy)
+}
+
+func redactArguments(raw []byte, policy redactionPolicy) []byte {
 	if len(raw) == 0 {
 		return raw
 	}
-	decoder := json.NewDecoder(strings.NewReader(string(raw)))
+	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.UseNumber()
 	var value any
 	if err := decoder.Decode(&value); err != nil {
-		return raw
+		return []byte(invalidAuditInput)
 	}
-	redacted := redactJSONValue(value)
-	encoded, err := json.Marshal(redacted)
+	if err := decoder.Decode(new(any)); err != io.EOF {
+		// Trailing data means this is not one complete JSON value.
+		return []byte(invalidAuditInput)
+	}
+	encoded, err := json.Marshal(redactJSONValue(value, policy))
 	if err != nil {
-		return raw
+		return []byte(invalidAuditInput)
 	}
 	return encoded
 }
 
-func redactJSONValue(value any) any {
+func redactJSONValue(value any, policy redactionPolicy) any {
+	out, _, _ := redactJSONValueWith(value, policy, redactReviewText)
+	return out
+}
+
+// RedactJSONStrings returns a copy of one decoded JSON document with every string
+// leaf passed through the registered secret redactor. It never mutates value and
+// shares containers that did not change; changed reports whether any leaf was
+// rewritten. Only registered-secret scrubbing applies here — the credential-field
+// rules of RedactAuditInput are not part of this entry point.
+//
+// secretKey reports an object key that itself contains a registered secret. A key
+// cannot be rewritten without renaming a request parameter, so a caller that must
+// keep the document's keys intact refuses the request instead.
+//
+// The traversal covers the types encoding/json produces (map[string]any, []any,
+// json.Number) plus the []string enum lists used by tool input schemas. Numbers
+// keep their exact representation.
+func RedactJSONStrings(value any) (any, bool, bool) {
+	return redactJSONValueWith(value, redactionPolicy{rejectSecretKeys: true}, RedactSecrets)
+}
+
+func redactJSONValueWith(value any, policy redactionPolicy, scrub func(string) string) (any, bool, bool) {
 	switch v := value.(type) {
 	case string:
-		return redactReviewText(v)
+		next := scrub(v)
+		return next, next != v, false
 	case []any:
-		for i := range v {
-			v[i] = redactJSONValue(v[i])
+		var out []any
+		secretKey := false
+		for i, item := range v {
+			next, changed, keyHit := redactJSONValueWith(item, policy, scrub)
+			secretKey = secretKey || keyHit
+			if !changed {
+				continue
+			}
+			if out == nil {
+				out = slices.Clone(v)
+			}
+			out[i] = next
 		}
-		return v
+		if out != nil {
+			return out, true, secretKey
+		}
+		return v, false, secretKey
+	case []string:
+		var out []string
+		for i, item := range v {
+			next := scrub(item)
+			if next == item {
+				continue
+			}
+			if out == nil {
+				out = slices.Clone(v)
+			}
+			out[i] = next
+		}
+		if out != nil {
+			return out, true, false
+		}
+		return v, false, false
 	case map[string]any:
-		for key, item := range v {
-			v[key] = redactJSONValue(item)
+		var out map[string]any
+		copyOnce := func() {
+			if out == nil {
+				out = maps.Clone(v)
+			}
 		}
-		return v
+		secretKey := false
+		for key, item := range v {
+			if policy.rejectSecretKeys && scrub(key) != key {
+				secretKey = true
+			}
+			if policy.credentialFields && isCredentialField(key) {
+				if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+					copyOnce()
+					out[key] = redactedMarker
+					continue
+				}
+			}
+			next, changed, keyHit := redactJSONValueWith(item, policy, scrub)
+			secretKey = secretKey || keyHit
+			if policy.credentialCandidates && key == "credential_candidates" {
+				if list, ok := next.([]any); ok {
+					nextList, listChanged := redactCredentialCandidates(list)
+					if listChanged {
+						next, changed = nextList, true
+					}
+				}
+			}
+			if changed {
+				copyOnce()
+				out[key] = next
+			}
+		}
+		if out != nil {
+			return out, true, secretKey
+		}
+		return v, false, secretKey
 	default:
-		return value
+		return value, false, false
 	}
+}
+
+func isCredentialField(key string) bool {
+	switch key {
+	case "secret", "password", "token", "private_key", "passwd":
+		return true
+	default:
+		return false
+	}
+}
+
+// redactCredentialCandidates masks non-empty candidate secrets, copying the list
+// and each affected map so the caller's decoded value is never mutated.
+func redactCredentialCandidates(list []any) ([]any, bool) {
+	var out []any
+	for i, candidate := range list {
+		m, ok := candidate.(map[string]any)
+		if !ok {
+			continue
+		}
+		s, ok := m["secret"].(string)
+		if !ok || strings.TrimSpace(s) == "" {
+			continue
+		}
+		if out == nil {
+			out = slices.Clone(list)
+		}
+		cloned := maps.Clone(m)
+		cloned["secret"] = redactedMarker
+		out[i] = cloned
+	}
+	if out != nil {
+		return out, true
+	}
+	return list, false
 }
 
 const reviewTextLimit = 4000
@@ -250,15 +400,13 @@ func BuildReviewInput(ctx context.Context, tool string, arguments json.RawMessag
 	if !json.Valid(arguments) {
 		return ReviewInput{}, fmt.Errorf("工具参数不是有效 JSON")
 	}
-	in := ReviewInput{Version: 5, Tool: tool, Arguments: append(json.RawMessage(nil), arguments...)}
-	in.Arguments = redactReviewArguments(in.Arguments)
+	in := ReviewInput{Version: 5, Tool: tool, Arguments: redactArguments(arguments, redactionPolicy{})}
 	if env, ok := ctx.Value(reviewContextKey{}).(reviewEnvironment); ok {
 		in.WorkingDir = env.workingDir
 		background := env.background
 		if background.Source == BackgroundUserMessage && strings.TrimSpace(background.Text) != "" {
 			var cut bool
-			background.Text, cut = bounded(background.Text, reviewTextLimit)
-			background.Text = redactReviewText(background.Text)
+			background.Text, cut = bounded(redactReviewText(background.Text), reviewTextLimit)
 			background.Truncated = background.Truncated || cut
 			in.Background = &background
 		}

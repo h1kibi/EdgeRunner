@@ -19,6 +19,13 @@ type InternalNIC struct {
 	Source string `json:"source"`
 }
 
+const (
+	// FootholdNICSourceVerifiedProbe marks a single address confirmed by a
+	// successful probe through the foothold.
+	FootholdNICSourceVerifiedProbe = "verified_probe"
+	verifiedProbeSource            = FootholdNICSourceVerifiedProbe
+)
+
 // TaskFoothold is a task-owned pivot with its verified internal networks.
 type TaskFoothold struct {
 	ID           int64         `json:"id"`
@@ -109,8 +116,8 @@ func normalizeInternalNIC(nic InternalNIC) (InternalNIC, error) {
 	nic.Iface = strings.TrimSpace(nic.Iface)
 	nic.IP = strings.TrimSpace(nic.IP)
 	nic.Source = strings.ToLower(strings.TrimSpace(nic.Source))
-	if nic.Source != "direct" && nic.Source != "probed" && nic.Source != "interface" {
-		return InternalNIC{}, fmt.Errorf("internal nic source %q must be direct, interface or probed", nic.Source)
+	if nic.Source != "direct" && nic.Source != "probed" && nic.Source != "interface" && nic.Source != verifiedProbeSource {
+		return InternalNIC{}, fmt.Errorf("invalid internal nic source %q", nic.Source)
 	}
 	cidr := strings.TrimSpace(nic.CIDR)
 	_, network, err := net.ParseCIDR(cidr)
@@ -121,7 +128,7 @@ func normalizeInternalNIC(nic InternalNIC) (InternalNIC, error) {
 	if ones == 0 {
 		return InternalNIC{}, fmt.Errorf("internal nic cidr %q is a default route", cidr)
 	}
-	if nic.Source == "probed" && ones != bits {
+	if (nic.Source == "probed" || nic.Source == verifiedProbeSource) && ones != bits {
 		return InternalNIC{}, errors.New("probed CIDR must identify a single address")
 	}
 	if nic.IP != "" && net.ParseIP(nic.IP) == nil {
@@ -136,6 +143,9 @@ func mergeInternalNICs(existing, incoming []InternalNIC) []InternalNIC {
 	index := make(map[string]int, len(existing)+len(incoming))
 	add := func(nic InternalNIC) {
 		if i, ok := index[nic.CIDR]; ok {
+			if out[i].Source == verifiedProbeSource && nic.Source != verifiedProbeSource {
+				return
+			}
 			out[i] = nic
 			return
 		}
@@ -158,9 +168,12 @@ func normalizeInternalNICs(in []InternalNIC) ([]InternalNIC, error) {
 		if err != nil {
 			return nil, err
 		}
-		out = mergeInternalNICs(out, []InternalNIC{normalized})
+		if normalized.Source == verifiedProbeSource {
+			return nil, errors.New("only the runtime can write a verified observation")
+		}
+		out = append(out, normalized)
 	}
-	return out, nil
+	return mergeInternalNICs(nil, out), nil
 }
 
 func scanTaskFoothold(sc interface{ Scan(...any) error }) (TaskFoothold, error) {
@@ -233,14 +246,26 @@ func (d *DB) UpsertTaskFoothold(in TaskFoothold) (TaskFoothold, error) {
 	}
 	defer tx.Rollback() //nolint:errcheck
 
-	var id int64
+	var id, epoch int64
 	var stored, storedSelf, storedGateway []byte
-	err = tx.QueryRow(`SELECT id, internal_nics, self_ips, gateway_ips FROM task_footholds
+	err = tx.QueryRow(`SELECT id, instance_epoch, internal_nics, self_ips, gateway_ips FROM task_footholds
 WHERE task_id=$1 AND asset_id=$2 AND kind=$3 AND pivot_name=$4
-  AND state IN ('active','degraded') FOR UPDATE`,
-		in.TaskID, in.AssetID, in.Kind, in.PivotName).Scan(&id, &stored, &storedSelf, &storedGateway)
+  AND state IN ('active','degraded') AND ($5::bigint=0 OR state='active') FOR UPDATE`,
+		in.TaskID, in.AssetID, in.Kind, in.PivotName, in.ID).Scan(&id, &epoch, &stored, &storedSelf, &storedGateway)
+	if in.ID != 0 && (errors.Is(err, sql.ErrNoRows) || err == nil && (in.ID != id || in.InstanceEpoch != epoch)) {
+		return TaskFoothold{}, errors.New("foothold observation no longer refers to the current session")
+	}
+	if err == nil && in.InstanceEpoch > 0 && in.InstanceEpoch != epoch {
+		if in.InstanceEpoch < epoch {
+			return TaskFoothold{}, errors.New("foothold observation belongs to an older session")
+		}
+		if _, err := tx.Exec(`UPDATE task_footholds SET state='superseded', health_note='入口会话已更新' WHERE id=$1`, id); err != nil {
+			return TaskFoothold{}, err
+		}
+		id = 0
+	}
 	switch {
-	case errors.Is(err, sql.ErrNoRows):
+	case errors.Is(err, sql.ErrNoRows) || err == nil && id == 0:
 		out, err := scanTaskFoothold(tx.QueryRow(`INSERT INTO task_footholds(
  task_id, asset_id, kind, privilege, internal_nics, self_ips, gateway_ips,
  pivot_name, state, health_note, instance_epoch, entry_fingerprint, last_verified_at, source_fact_id)
@@ -292,11 +317,11 @@ RETURNING `+taskFootholdCols,
  state=COALESCE(NULLIF($9,''),state),
  instance_epoch=CASE WHEN $6 > 0 THEN $6 ELSE instance_epoch END,
  entry_fingerprint=CASE WHEN NULLIF($7,'') IS NOT NULL THEN $7 ELSE entry_fingerprint END,
- last_verified_at=CASE WHEN COALESCE(NULLIF($9,''),state) IN ('active','degraded') THEN now() ELSE last_verified_at END,
+ last_verified_at=CASE WHEN $10::bigint=0 AND COALESCE(NULLIF($9,''),state) IN ('active','degraded') THEN now() ELSE last_verified_at END,
  source_fact_id=COALESCE($8,source_fact_id), updated_at=now()
 WHERE id=$1 RETURNING `+taskFootholdCols,
 		id, string(merged), string(mergedSelf), string(mergedGateway), in.Privilege,
-		in.InstanceEpoch, in.EntryFingerprint, in.SourceFactID, in.State))
+		in.InstanceEpoch, in.EntryFingerprint, in.SourceFactID, in.State, in.ID))
 	if err != nil {
 		return TaskFoothold{}, err
 	}
@@ -327,22 +352,14 @@ func (d *DB) ListTaskFootholds(taskID int64) ([]TaskFoothold, error) {
 	return out, rows.Err()
 }
 
-// ListActiveFootholdCIDRs returns interface and verified host observations for
-// active footholds. An empty pivotName includes every active foothold of the
-// task. Degraded sessions contribute nothing: a channel that just failed must not
-// keep authorizing new lateral targets. Interface CIDRs describe configured
-// reachability; probed CIDRs prove a live response.
-func (d *DB) ListActiveFootholdCIDRs(taskID int64, pivotName string) ([]*net.IPNet, error) {
-	if taskID <= 0 {
+// ListVerifiedFootholdCIDRs returns witnessed host addresses for one active
+// session. Interface configuration and self-reported observations are not proof.
+func (d *DB) ListVerifiedFootholdCIDRs(taskID int64, pivotName string, epoch int64) ([]*net.IPNet, error) {
+	if taskID <= 0 || pivotName == "" || epoch <= 0 {
 		return nil, nil
 	}
-	query := `SELECT internal_nics FROM task_footholds WHERE task_id=$1 AND state='active'`
-	args := []any{taskID}
-	if pivotName != "" {
-		query += ` AND pivot_name=$2`
-		args = append(args, pivotName)
-	}
-	rows, err := d.Query(query+` ORDER BY id`, args...)
+	rows, err := d.Query(`SELECT internal_nics FROM task_footholds
+WHERE task_id=$1 AND pivot_name=$2 AND instance_epoch=$3 AND state='active'`, taskID, pivotName, epoch)
 	if err != nil {
 		return nil, err
 	}
@@ -360,7 +377,7 @@ func (d *DB) ListActiveFootholdCIDRs(taskID int64, pivotName string) ([]*net.IPN
 			}
 		}
 		for _, nic := range nics {
-			if nic.Source != "probed" && nic.Source != "interface" && nic.Source != "direct" {
+			if nic.Source != verifiedProbeSource {
 				continue
 			}
 			_, network, err := net.ParseCIDR(nic.CIDR)
@@ -375,40 +392,37 @@ func (d *DB) ListActiveFootholdCIDRs(taskID int64, pivotName string) ([]*net.IPN
 	return out, rows.Err()
 }
 
-// UpdateTaskFootholdState records the lifecycle state and its health note.
-func (d *DB) UpdateTaskFootholdState(taskID int64, pivotName, state, healthNote string) error {
+// UpdateTaskFootholdState changes only the named session epoch. A stale
+// notification or an already-closed session returns false without an error.
+func (d *DB) UpdateTaskFootholdState(taskID int64, pivotName string, epoch int64, state, healthNote string) (bool, error) {
+	if taskID <= 0 || strings.TrimSpace(pivotName) == "" || epoch < 0 {
+		return false, errors.New("foothold update requires task_id, pivot_name and a non-negative epoch")
+	}
 	switch state {
 	case "active", "degraded", "lost", "expired", "superseded":
 	default:
-		return fmt.Errorf("foothold state %q must be active, degraded, lost, expired or superseded", state)
+		return false, fmt.Errorf("foothold state %q must be active, degraded, lost, expired or superseded", state)
 	}
-	res, err := d.Exec(`UPDATE task_footholds SET state=$3, health_note=$4,
-last_verified_at=CASE WHEN $3 IN ('active','degraded') THEN now() ELSE last_verified_at END,
+	res, err := d.Exec(`UPDATE task_footholds SET state=$4, health_note=$5,
+last_verified_at=CASE WHEN $4='active' THEN now() ELSE last_verified_at END,
 updated_at=now()
-WHERE task_id=$1 AND pivot_name=$2 AND state IN ('active','degraded')`, taskID, pivotName, state, healthNote)
+WHERE task_id=$1 AND pivot_name=$2 AND instance_epoch=$3 AND state IN ('active','degraded')`,
+		taskID, pivotName, epoch, state, healthNote)
 	if err != nil {
-		return err
+		return false, err
 	}
 	affected, err := res.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if affected == 0 {
-		return fmt.Errorf("foothold %q for task %d not found", pivotName, taskID)
-	}
-	return nil
+	return affected > 0, err
 }
 
-// MarkTaskFootholdsLostExcept expires active rows whose pivot session no longer
-// exists. The process that owned a pivot cannot restore it after a restart, so a
-// manager created with no live sessions must purge the ledger before it is used
-// as an observation grant.
+// MarkTaskFootholdsLostExcept revokes live-session rows that can no longer be
+// verified, including degraded sessions from a previous process.
 func (d *DB) MarkTaskFootholdsLostExcept(taskID int64, live []string, reason string) (int64, error) {
 	if taskID <= 0 {
 		return 0, nil
 	}
 	res, err := d.Exec(`UPDATE task_footholds SET state='lost', health_note=$3, updated_at=now()
-WHERE task_id=$1 AND state='active' AND NOT (pivot_name = ANY($2::text[]))`,
+WHERE task_id=$1 AND state IN ('active','degraded') AND NOT (pivot_name = ANY($2::text[]))`,
 		taskID, marshalStringArray(live), reason)
 	if err != nil {
 		return 0, err
@@ -442,10 +456,13 @@ WHERE task_id=$1 AND asset_id=$2 AND state IN ('active','degraded')
 	return res.RowsAffected()
 }
 
-// AppendFootholdProbedCIDR records a single observed address for the given
-// pivot. Re-appending the same host prefix leaves the list unchanged.
-func (d *DB) AppendFootholdProbedCIDR(taskID int64, pivotName, cidrStr string) error {
-	nic, err := normalizeInternalNIC(InternalNIC{CIDR: cidrStr, Source: "probed"})
+// AppendFootholdProbedCIDR records a host verified by the runtime. A probe
+// completing after its session is replaced cannot update the new session.
+func (d *DB) AppendFootholdProbedCIDR(taskID int64, pivotName string, epoch int64, cidrStr string) error {
+	if taskID <= 0 || pivotName == "" || epoch <= 0 {
+		return errors.New("verified observation requires a task and session epoch")
+	}
+	nic, err := normalizeInternalNIC(InternalNIC{CIDR: cidrStr, Source: verifiedProbeSource})
 	if err != nil {
 		return err
 	}
@@ -455,7 +472,7 @@ func (d *DB) AppendFootholdProbedCIDR(taskID int64, pivotName, cidrStr string) e
 	}
 	defer tx.Rollback() //nolint:errcheck
 	rows, err := tx.Query(`SELECT id, internal_nics FROM task_footholds
-WHERE task_id=$1 AND pivot_name=$2 FOR UPDATE`, taskID, pivotName)
+WHERE task_id=$1 AND pivot_name=$2 AND instance_epoch=$3 AND state='active' FOR UPDATE`, taskID, pivotName, epoch)
 	if err != nil {
 		return err
 	}

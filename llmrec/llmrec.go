@@ -6,18 +6,26 @@ package llmrec
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"iter"
 	"log"
 	"strings"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/transcript"
 )
 
 type taskIDContextKey struct{}
 type workerContextKey struct{}
+
+// ErrStreamIdle identifies a cancellation caused by the stream idle watchdog.
+// The task runtime wraps it in context.CancelCause so this recorder attributes
+// the attempt to the idle guard even when the provider only returns
+// context.Canceled or stops iterating without an error.
+var ErrStreamIdle = errors.New("stream idle")
 
 // WithTaskID attaches the owning task registry id to an LLM call. Session ids
 // are based on exploration ids, which are not interchangeable with task ids.
@@ -140,29 +148,42 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 		taskID = parsedID
 	}
 
-	// Serialize the request only when storing bodies (this is the expensive part).
-	// Alongside it, attach a Capture so the HTTP transport can hand back the
-	// untouched wire bodies — the normalized view below cannot reconstruct them
-	// (tool schemas are dropped, tool_use blocks never reach this layer, and the
-	// SSE framing is already decoded). See capture.go.
+	// Privacy scrub happens before anything leaves the process and is independent
+	// of the recording toggle. A failure records the same lightweight metering row
+	// as any other pre-provider failure, but no body: the refused request is
+	// exactly the one whose raw content must not be persisted.
+	redactedReq, redactErr := redactRequest(req)
+	if redactErr != nil {
+		return func(yield func(llm.StreamEvent, error) bool) {
+			r.recordUsage(taskID, expID, worker, llm.Usage{}, int(time.Since(start).Milliseconds()), nil, nil, nil, 0, llmErrorCode(redactErr), "error")
+			yield(llm.StreamEvent{}, redactErr)
+		}
+	}
+	req = redactedReq
+
+	// Attach a Capture so the HTTP transport can report the response-header
+	// arrival for the always-on gateway-queue metric. Body capture (request
+	// serialization plus wire teeing) stays gated by the recording toggle: the
+	// normalized view below cannot reconstruct those bytes (tool schemas are
+	// dropped, tool_use blocks never reach this layer, and the SSE framing is
+	// already decoded). See capture.go.
 	reqBody := ""
 	var capt *Capture
+	ctx, capt = newCapture(ctx, recordBodies)
 	if recordBodies {
 		reqBody = r.serializeRequest(req)
-		ctx, capt = NewCapture(ctx)
 	}
 
 	return func(yield func(llm.StreamEvent, error) bool) {
 		var (
-			textBuf          strings.Builder
-			thinkingBuf      strings.Builder
-			usage            llm.Usage
-			stopReason       string
-			streamErr        error
-			firstStreamEvent time.Time
-			firstEvent       time.Time
-			lastEvent        time.Time
-			maxIdle          time.Duration
+			textBuf           strings.Builder
+			thinkingBuf       strings.Builder
+			usage             llm.Usage
+			stopReason        string
+			firstStreamEvent  time.Time
+			firstContentEvent time.Time
+			waitStarted       time.Time
+			maxIdle           time.Duration
 		)
 
 		finished := false
@@ -171,50 +192,63 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 				return
 			}
 			finished = true
+			cause := context.Cause(ctx)
+			idle := errors.Is(cause, ErrStreamIdle)
+			if idle {
+				err = cause
+			} else if err == nil {
+				err = ctx.Err()
+			}
 			status := "ok"
 			if err != nil {
 				status = "error"
 			}
-			latencyMs := int(time.Since(start).Milliseconds())
-			ttftMs := latencyMs
-			if !firstEvent.IsZero() {
-				ttftMs = int(firstEvent.Sub(start).Milliseconds())
+			now := time.Now()
+			// The final wait has no subsequent event to close the interval.
+			if idle && !waitStarted.IsZero() {
+				maxIdle = max(maxIdle, now.Sub(waitStarted))
 			}
-			queueMs := 0
+			latencyMs := int(now.Sub(start).Milliseconds())
+			var firstContentMs *int
+			if !firstContentEvent.IsZero() {
+				ms := int(firstContentEvent.Sub(start).Milliseconds())
+				firstContentMs = &ms
+			}
+			var firstEventMs *int
 			if !firstStreamEvent.IsZero() {
-				queueMs = int(firstStreamEvent.Sub(start).Milliseconds())
+				ms := int(firstStreamEvent.Sub(start).Milliseconds())
+				firstEventMs = &ms
+			}
+			var gatewayQueueMs *int
+			if headerAt := capt.FirstHeaderAt(); !headerAt.IsZero() {
+				ms := int(headerAt.Sub(start).Milliseconds())
+				gatewayQueueMs = &ms
 			}
 			// Lightweight metering row — always written.
-			r.recordUsage(taskID, expID, worker, usage, latencyMs, queueMs, ttftMs, int(maxIdle.Milliseconds()), llmErrorCode(err), status)
+			r.recordUsage(taskID, expID, worker, usage, latencyMs, gatewayQueueMs, firstEventMs, firstContentMs, int(maxIdle.Milliseconds()), llmErrorCode(err), status)
 			// Heavy trace row — only when body recording is on.
 			if recordBodies {
 				r.record(req, session, taskID, worker, reqBody, capt, start, textBuf.String(), thinkingBuf.String(), usage, stopReason, err)
 			}
 		}
-		defer func() { finish(ctx.Err()) }()
+		defer finish(nil)
 
 		for ev, err := range r.inner.Stream(ctx, req) {
 			if err != nil {
-				streamErr = err
-				finish(streamErr)
-				if !yield(ev, err) {
-					return
-				}
+				finish(err)
+				yield(ev, err)
 				return
 			}
 			now := time.Now()
-			if !lastEvent.IsZero() {
-				if gap := now.Sub(lastEvent); gap > maxIdle {
-					maxIdle = gap
-				}
+			if !waitStarted.IsZero() {
+				maxIdle = max(maxIdle, now.Sub(waitStarted))
 			}
 			if firstStreamEvent.IsZero() {
 				firstStreamEvent = now
 			}
-			if firstEvent.IsZero() && isContentStreamEvent(ev.Type) {
-				firstEvent = now
+			if firstContentEvent.IsZero() && isContentStreamEvent(ev.Type) {
+				firstContentEvent = now
 			}
-			lastEvent = now
 			// Always track usage (cheap); accumulate text/thinking only for bodies.
 			// Anthropic (and the other providers) split token usage across events:
 			// message_start carries ONLY the input side (input + cache), message_delta
@@ -238,13 +272,11 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 				}
 				usage.Add(ev.Usage)
 			}
-			if !yield(ev, err) {
+			if !yield(ev, nil) {
 				return
 			}
+			waitStarted = time.Now()
 		}
-
-		// Stream completed normally.
-		finish(streamErr)
 	}
 }
 
@@ -264,11 +296,18 @@ func (r *Recorder) Complete(ctx context.Context, req llm.CompletionRequest) (llm
 		taskID = parsedID
 	}
 
+	redactedReq, redactErr := redactRequest(req)
+	if redactErr != nil {
+		r.recordUsage(taskID, expID, worker, llm.Usage{}, int(time.Since(start).Milliseconds()), nil, nil, nil, 0, llmErrorCode(redactErr), "error")
+		return llm.Message{}, "", llm.Usage{}, redactErr
+	}
+	req = redactedReq
+
 	reqBody := ""
 	var capt *Capture
+	ctx, capt = newCapture(ctx, recordBodies)
 	if recordBodies {
 		reqBody = r.serializeRequest(req)
-		ctx, capt = NewCapture(ctx)
 	}
 
 	msg, stopReason, usage, err := r.inner.Complete(ctx, req)
@@ -277,7 +316,12 @@ func (r *Recorder) Complete(ctx context.Context, req llm.CompletionRequest) (llm
 		status = "error"
 	}
 	latencyMs := int(time.Since(start).Milliseconds())
-	r.recordUsage(taskID, expID, worker, usage, latencyMs, 0, latencyMs, 0, llmErrorCode(err), status)
+	var gatewayQueueMs *int
+	if headerAt := capt.FirstHeaderAt(); !headerAt.IsZero() {
+		ms := int(headerAt.Sub(start).Milliseconds())
+		gatewayQueueMs = &ms
+	}
+	r.recordUsage(taskID, expID, worker, usage, latencyMs, gatewayQueueMs, nil, nil, 0, llmErrorCode(err), status)
 	if recordBodies {
 		r.record(req, session, taskID, worker, reqBody, capt, start, msg.Text(), thinkingText(msg), usage, stopReason, err)
 	}
@@ -311,6 +355,9 @@ func llmErrorCode(err error) string {
 	if err == nil {
 		return ""
 	}
+	if errors.Is(err, ErrStreamIdle) {
+		return "stream_idle"
+	}
 	s := strings.ToLower(err.Error())
 	for _, code := range []string{"400", "401", "403", "404", "408", "409", "413", "422", "429", "500", "502", "503", "504"} {
 		if strings.Contains(s, "status "+code) {
@@ -337,7 +384,7 @@ func llmErrorCode(err error) string {
 
 // recordUsage appends one lightweight metering row to llm_usage (no bodies). Skips
 // zero-token calls with no model, which carry nothing worth metering.
-func (r *Recorder) recordUsage(taskID string, expID int64, worker string, usage llm.Usage, latencyMs, queueMs, ttftMs, maxIdleMs int, errorCode, status string) {
+func (r *Recorder) recordUsage(taskID string, expID int64, worker string, usage llm.Usage, latencyMs int, gatewayQueueMs, firstEventMs, firstContentMs *int, maxIdleMs int, errorCode, status string) {
 	if r.usageSink == nil {
 		return
 	}
@@ -346,21 +393,22 @@ func (r *Recorder) recordUsage(taskID string, expID int64, worker string, usage 
 		return
 	}
 	err := r.usageSink(&db.LLMUsage{
-		TaskID:        taskID,
-		ExplorationID: expID,
-		Worker:        worker,
-		Model:         r.model,
-		ProfileName:   r.prof,
-		LatencyMs:     latencyMs,
-		QueueMs:       queueMs,
-		TTFTMs:        ttftMs,
-		MaxIdleMs:     maxIdleMs,
-		ErrorCode:     errorCode,
-		InputTokens:   usage.InputTokens,
-		OutputTokens:  usage.OutputTokens,
-		CacheRead:     usage.CacheReadTokens,
-		CacheWrite:    usage.CacheWriteTokens,
-		Status:        status,
+		TaskID:         taskID,
+		ExplorationID:  expID,
+		Worker:         worker,
+		Model:          r.model,
+		ProfileName:    r.prof,
+		LatencyMs:      latencyMs,
+		GatewayQueueMs: gatewayQueueMs,
+		FirstEventMs:   firstEventMs,
+		FirstContentMs: firstContentMs,
+		MaxIdleMs:      maxIdleMs,
+		ErrorCode:      errorCode,
+		InputTokens:    usage.InputTokens,
+		OutputTokens:   usage.OutputTokens,
+		CacheRead:      usage.CacheReadTokens,
+		CacheWrite:     usage.CacheWriteTokens,
+		Status:         status,
 	})
 	if err != nil {
 		log.Printf("[llmusage] insert: %v", err)
@@ -395,6 +443,14 @@ func (r *Recorder) record(req llm.CompletionRequest, session, taskID, worker, re
 	}
 	respBody, _ := json.Marshal(resp)
 
+	// Diagnostic bodies follow the same secret policy as the outbound request and
+	// historical activities. RedactSecrets returns the input unchanged when no
+	// redactor is registered or no secret is present.
+	reqBody = intercept.RedactSecrets(reqBody)
+	respBodyText := intercept.RedactSecrets(string(respBody))
+	rawRequest := intercept.RedactSecrets(capt.RawRequest())
+	rawResponse := intercept.RedactSecrets(capt.RawResponse())
+
 	model := ""
 	if len(req.System) > 0 {
 		// model is not in CompletionRequest; use the configured model name
@@ -415,12 +471,12 @@ func (r *Recorder) record(req llm.CompletionRequest, session, taskID, worker, re
 		Status:       status,
 		Error:        errMsg,
 		RequestBody:  reqBody,
-		ResponseBody: string(respBody),
+		ResponseBody: respBodyText,
 		// Raw wire bodies; empty when the transport did not fill the Capture
 		// (e.g. a provider dialing through a client without the capture hook, or
 		// a call that failed before any HTTP request went out).
-		RawRequest:  capt.RawRequest(),
-		RawResponse: capt.RawResponse(),
+		RawRequest:  rawRequest,
+		RawResponse: rawResponse,
 	}
 
 	if err := r.pg.InsertLLMRecord(rec); err != nil {

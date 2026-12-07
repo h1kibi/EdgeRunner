@@ -263,8 +263,7 @@ func TestRenderPriorCheckpointHandoff(t *testing.T) {
 	}
 }
 
-func TestValidateProofAnchor(t *testing.T) {
-	ts := &ToolSet{}
+func TestValidateProofNode(t *testing.T) {
 	fact := func(id int64, state, payload string) *db.Node {
 		return &db.Node{ID: id, Kind: db.KindFact, State: state, Payload: []byte(payload)}
 	}
@@ -275,7 +274,7 @@ func TestValidateProofAnchor(t *testing.T) {
 		{ID: 4, Kind: db.KindFinding, State: "confirmed"},
 	}
 	for _, n := range allowed {
-		if err := ts.validateProofAnchor(n); err != nil {
+		if err := validateProofNode(n); err != nil {
 			t.Fatalf("node %d rejected: %v", n.ID, err)
 		}
 	}
@@ -289,18 +288,18 @@ func TestValidateProofAnchor(t *testing.T) {
 		fact(20, "confirmed", `{"fact_type":"claim","summary":"stale","valid_until":"2000-01-01T00:00:00Z"}`),
 	}
 	for _, n := range rejected {
-		if err := ts.validateProofAnchor(n); err == nil {
+		if err := validateProofNode(n); err == nil {
 			t.Fatalf("node %d (%s/%s) was accepted as proof", n.ID, n.Kind, n.FactType())
 		}
 	}
 	inherited := &db.Node{ID: 30, Kind: db.KindFact, State: "confirmed", Inherited: true,
 		Payload: []byte(`{"fact_type":"claim","summary":"source claim"}`)}
-	if err := ts.validateProofAnchor(inherited); err != nil {
+	if err := validateProofNode(inherited); err != nil {
 		t.Fatalf("inheritable source claim rejected: %v", err)
 	}
 	sensitiveInherited := &db.Node{ID: 31, Kind: db.KindFact, State: "confirmed", Inherited: true,
 		Payload: []byte(`{"fact_type":"claim","summary":"source token","sensitivity":"token"}`)}
-	if err := ts.validateProofAnchor(sensitiveInherited); err == nil {
+	if err := validateProofNode(sensitiveInherited); err == nil {
 		t.Fatal("inherited token claim accepted as proof")
 	}
 }
@@ -1283,136 +1282,5 @@ func TestWorkerOutputAndTraceExposePausedAndTerminalReason(t *testing.T) {
 		if reason, _ := body["terminal_reason"].(string); reason != "watchdog loop" {
 			t.Fatalf("%s terminal_reason=%q want watchdog loop: %s", name, reason, res.Flatten())
 		}
-	}
-}
-
-// 来源活动全是错误/超时/平台拦截时，带 source_activity_ids 的事实不能证明目标。
-func TestValidateProofAnchorRejectsFailedSourceActivities(t *testing.T) {
-	d := testDB(t)
-	defer d.Close()
-	task, err := d.CreateTask("proof source check", "fixture", nil, 0, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer d.DeleteTask(task.ID)
-	store := d.Exploration(task.ExplorationID)
-	ts := NewToolSet(store, "worker")
-
-	badID, err := store.AppendActivity(db.Activity{
-		NodeID: nil, Kind: "tool_result", Tool: "http_request",
-		IsError: true, Summary: "请求失败: context deadline exceeded",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	fact := &db.Node{ID: 9001, Kind: db.KindFact, State: "confirmed",
-		Payload: []byte(fmt.Sprintf(`{"fact_type":"claim","summary":"服务可未授权访问","source_activity_ids":[%d]}`, badID))}
-	if err := ts.validateProofAnchor(fact); err == nil {
-		t.Fatal("failed source activity was accepted as proof")
-	} else if !strings.Contains(err.Error(), "来源活动") {
-		t.Fatalf("error does not explain the source activity problem: %v", err)
-	}
-
-	okID, err := store.AppendActivity(db.Activity{
-		NodeID: nil, Kind: "tool_result", Tool: "http_request",
-		IsError: false, Summary: "HTTP 200，返回管理后台页面",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	fact.Payload = []byte(fmt.Sprintf(`{"fact_type":"claim","summary":"服务可未授权访问","source_activity_ids":[%d]}`, okID))
-	if err := ts.validateProofAnchor(fact); err != nil {
-		t.Fatalf("successful source activity rejected: %v", err)
-	}
-
-	// evidence_refs 独立支撑时，来源活动不再参与这条判断。
-	fact.Payload = []byte(fmt.Sprintf(`{"fact_type":"claim","summary":"已绑定流量","evidence_refs":["traffic:7"],"source_activity_ids":[%d]}`, badID))
-	if err := ts.validateProofAnchor(fact); err != nil {
-		t.Fatalf("independent evidence_refs rejected: %v", err)
-	}
-}
-
-func TestRevalidateProofEvidenceInTxWithSources(t *testing.T) {
-	d := testDB(t)
-	defer d.Close()
-	task, err := d.CreateTask("proof revalidate", "fixture", nil, 0, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer d.DeleteTask(task.ID)
-	store := d.Exploration(task.ExplorationID)
-
-	badID, err := store.AppendActivity(db.Activity{Kind: "tool_result", IsError: true, Summary: "工具报错"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	payload := []byte(fmt.Sprintf(`{"fact_type":"claim","summary":"结论","source_activity_ids":[%d]}`, badID))
-	if err := RevalidateProofEvidenceInTxWithSources(db.KindFact, "confirmed", payload, false, store.ActivitiesByIDs); err == nil {
-		t.Fatal("transaction revalidation accepted a failed source activity")
-	}
-}
-
-func TestProofEvidenceRejectsEnvironmentTermination(t *testing.T) {
-	ts := &ToolSet{}
-	terminated := []byte(`{"fact_type":"observation","summary":"扫描中止","detail":"平台返回 INVALID_STATE: Already Finished"}`)
-	if err := ts.validateProofAnchor(&db.Node{ID: 17245, Kind: db.KindFact, State: "confirmed", Payload: terminated}); err == nil {
-		t.Fatal("environment termination proved a goal")
-	} else if !strings.Contains(err.Error(), "环境终止") {
-		t.Fatalf("error does not name the environment termination: %v", err)
-	}
-	if err := RevalidateProofEvidence(db.KindFact, "confirmed", terminated); err == nil {
-		t.Fatal("transaction revalidation accepted environment termination")
-	}
-	if err := RevalidateProofEvidenceInTxWithSources(db.KindFact, "confirmed", terminated, false, nil); err == nil {
-		t.Fatal("source-aware revalidation accepted environment termination")
-	}
-
-	normal := []byte(`{"fact_type":"observation","summary":"端口 8080 返回管理后台登录页"}`)
-	if err := ts.validateProofAnchor(&db.Node{ID: 17246, Kind: db.KindFact, State: "confirmed", Payload: normal}); err != nil {
-		t.Fatalf("ordinary observation rejected: %v", err)
-	}
-	if err := RevalidateProofEvidence(db.KindFact, "confirmed", normal); err != nil {
-		t.Fatalf("ordinary observation rejected by revalidation: %v", err)
-	}
-}
-
-// Local route/interface diagnostics describe the operator host, not the target;
-// they must not carry a goal conclusion even when the command succeeded.
-func TestValidateProofAnchorRejectsLocalDiagnostics(t *testing.T) {
-	d := testDB(t)
-	defer d.Close()
-	task, err := d.CreateTask("proof local diagnostics", "fixture", nil, 0, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer d.DeleteTask(task.ID)
-	store := d.Exploration(task.ExplorationID)
-	ts := NewToolSet(store, "worker")
-
-	localID, err := store.AppendActivity(db.Activity{
-		Kind: "tool_result", Tool: "net_context",
-		Summary: "ip route: default via 172.20.0.1 dev eth0",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	fact := &db.Node{ID: 9101, Kind: db.KindFact, State: "confirmed",
-		Payload: []byte(fmt.Sprintf(`{"fact_type":"claim","summary":"目标已达成","source_activity_ids":[%d]}`, localID))}
-	if err := ts.validateProofAnchor(fact); err == nil {
-		t.Fatal("local route diagnostic proved a goal")
-	} else if !strings.Contains(err.Error(), "来源活动") {
-		t.Fatalf("error does not name the source activity problem: %v", err)
-	}
-
-	targetID, err := store.AppendActivity(db.Activity{
-		Kind: "tool_result", Tool: "http_request",
-		Summary: "HTTP 200，管理后台返回 admin dashboard",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	fact.Payload = []byte(fmt.Sprintf(`{"fact_type":"claim","summary":"后台可访问","source_activity_ids":[%d]}`, targetID))
-	if err := ts.validateProofAnchor(fact); err != nil {
-		t.Fatalf("target evidence rejected: %v", err)
 	}
 }

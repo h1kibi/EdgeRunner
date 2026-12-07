@@ -16,7 +16,7 @@ import (
 
 func (t *ToolSet) graphOverview() actool.CoreTool {
 	return t.readExpTool("graph_overview",
-		"(探索链路图)规划者的战略索引：路线单行账本、未测目标样本、可复用凭据、同指纹候选资产，按 12KB 确定裁剪。规划时先调它；查看单个节点完整正文用 node_detail，翻页读取全部事实用 list_facts。",
+		"(探索链路图)规划者的战略索引：路线单行账本、未测目标样本、可复用凭据、同指纹候选资产，以及不超过 2KB 的内网态势快照，按 12KB 确定裁剪。规划时先调它；查看单个节点完整正文用 node_detail，翻页读取全部事实用 list_facts。",
 		obj(map[string]any{}),
 		func(context.Context, json.RawMessage) (actool.Result, error) {
 			return jsonResult(t.plannerOverviewData())
@@ -33,9 +33,25 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	goals, _ := t.ts.ListByKind(db.KindGoal, 100)
 	gsum := make([]map[string]any, 0, len(goals))
 	for _, g := range goals {
-		var p map[string]any
-		_ = json.Unmarshal(g.Payload, &p)
-		gsum = append(gsum, map[string]any{"id": g.ID, "state": g.State, "text": p["text"]})
+		goal := db.ParseGoalState(g.Payload)
+		entry := map[string]any{"id": g.ID, "state": g.State, "text": goal.Text}
+		if goal.Kind != "" {
+			entry["kind"] = goal.Kind
+		}
+		if goal.IsOpenEnded() {
+			entry["open_ended"] = true
+		}
+		if len(goal.Criteria) > 0 {
+			entry["criteria"] = goal.Criteria
+			entry["criterion_proofs"] = goal.CriterionProofs
+		}
+		if goal.VerifiedDeliveries > 0 {
+			entry["verified_deliveries"] = goal.VerifiedDeliveries
+		}
+		if goal.GoalStatus != "" {
+			entry["goal_status"] = goal.GoalStatus
+		}
+		gsum = append(gsum, entry)
 	}
 	out["goals"] = gsum
 	// hints: 人类/主 agent 通过 add_hint 挂上图的战略提示；folded in so the
@@ -157,6 +173,11 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		if attrs := t.guardAttributions(); len(attrs) > 0 {
 			out["guard_attributions"] = attrs
 		}
+	}
+	// Task-level protection profiles: a detected WAF or repeated block tells the
+	// planner to slow down or switch targets without expanding authorization.
+	if list := t.serviceDefenseSummaries(10); len(list) > 0 {
+		out["service_defenses"] = list
 	}
 	if t.openIntentCap > 0 {
 		remaining := t.openIntentCap - frontierOpen
@@ -383,6 +404,7 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		routeIDs = append(routeIDs, id)
 	}
 	health, _ := t.ts.RouteHealthByID(routeIDs)
+	autoContinuation, _ := t.ts.AutoContinuationCounts(routeIDs)
 	routes := make([]map[string]any, 0, len(routeMap))
 	for _, agg := range routeMap {
 		m := map[string]any{
@@ -390,7 +412,8 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 			"objective": agg.objective, "intents": agg.intents, "active_intents": agg.active,
 			"asset_ids": agg.assets,
 		}
-		if h, ok := health[agg.id]; ok {
+		h, hasHealth := health[agg.id]
+		if hasHealth {
 			m["total_runs"] = h.TotalRuns
 			m["consecutive_dry_runs"] = h.ConsecutiveDryRuns
 			m["runs_since_finding"] = h.RunsSinceLastFinding
@@ -406,9 +429,29 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		if agg.used != (db.RouteBudgetUsed{}) {
 			m["budget_used"] = agg.used
 		}
-		if agg.checkpoint != nil {
-			p := db.ParseFactPayload(agg.checkpoint.Payload)
-			m["checkpoint"] = compactCheckpoint(agg.checkpoint, p)
+		var cpPayload db.FactPayload
+		hasCheckpoint := agg.checkpoint != nil
+		if hasCheckpoint {
+			cpPayload = db.ParseFactPayload(agg.checkpoint.Payload)
+			m["checkpoint"] = compactCheckpoint(agg.checkpoint, cpPayload)
+		}
+		autoCount := autoContinuation[agg.id]
+		unproductiveRuns := h.ConsecutiveDryRuns
+		if hasCheckpoint {
+			unproductiveRuns = cpPayload.ConsecutiveUnproductiveRuns
+		}
+		if hasCheckpoint || autoCount > 0 || unproductiveRuns > 0 {
+			runHealth := map[string]any{
+				"unproductive_runs":       unproductiveRuns,
+				"last_productive_at":      cpPayload.LastProductiveAt,
+				"channel_failure":         cpPayload.LastChannelFailure,
+				"auto_continuation_count": autoCount,
+				"handoff_note":            cpPayload.HandoffNote,
+			}
+			if cpPayload.ChannelFailureCount > 0 {
+				runHealth["channel_failure_count"] = cpPayload.ChannelFailureCount
+			}
+			m["run_health"] = runHealth
 		}
 		if agg.effort != "" {
 			m["effort"] = agg.effort
@@ -499,6 +542,11 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 			}
 		}
 	}
+	// WP7 只读覆盖矩阵：按资产适用范围与现有意图/漏洞统计维度状态，不改变
+	// coverage 块，也不产生派单或执行权限。
+	if t.ts != nil && t.taskID > 0 {
+		out["dimension_coverage"] = t.dimensionCoverage()
+	}
 	return out
 }
 
@@ -517,7 +565,7 @@ func (t *ToolSet) plannerOverviewData() map[string]any {
 	for _, key := range []string{
 		"task", "goals", "hints", "frontier_open", "open_intent_cap",
 		"open_intent_remaining", "cap_reached", "open_intents", "running_intents",
-		"done_intents_total", "findings_total", "facts", "guard_attributions",
+		"done_intents_total", "findings_total", "facts", "guard_attributions", "service_defenses", "last_blocker",
 	} {
 		if v, ok := base[key]; ok {
 			out[key] = v
@@ -606,12 +654,22 @@ func (t *ToolSet) plannerOverviewData() map[string]any {
 	if len(cov) > 0 {
 		out["coverage"] = cov
 	}
+	if dc, ok := base["dimension_coverage"]; ok {
+		out["dimension_coverage"] = dc
+	}
+	out["task_credentials"] = t.taskCredentialSummaries(10)
 	out["reusable_credentials"] = t.reusableCredentialSummaries(10)
 	out["variant_targets"] = t.variantTargets()
-	out["footholds"] = t.footholdOverview(10)
+	footholds := t.footholdOverview(10)
+	out["footholds"] = footholds
 	out["credential_matches"] = t.credentialMatches()
-	out["credential_matrix_pending"] = t.credentialMatrixPending(6)
-	out["target_health"] = t.targetHealthOverview(8)
+	pending := t.credentialMatrixPending(6)
+	out["credential_matrix_pending"] = pending
+	targets := t.targetHealthOverview(8)
+	out["target_health"] = targets
+	blocker := t.lastBlockerWith(targets)
+	out["last_blocker"] = blocker
+	out["intranet_snapshot"] = compactIntranetSnapshot(footholds, targets, pending, blocker)
 	out["stale_open_intents"] = staleOpenIntents(base["open_intents"])
 	if stage := t.budgetStage(); stage != nil {
 		out["budget_stage"] = stage
@@ -699,8 +757,12 @@ func compactPlannerRoutes(routes []map[string]any) []map[string]any {
 			"worker_seconds_since_objective": r["worker_seconds_since_objective"],
 			"autonomy_status":                r["autonomy_status"],
 			"human_involved":                 r["human_involved"],
+			"run_health":                     r["run_health"],
 			"last_checkpoint_id":             int64(0),
 			"last_summary":                   "",
+		}
+		if m["run_health"] == nil {
+			delete(m, "run_health")
 		}
 		if cp, ok := r["checkpoint"].(map[string]any); ok {
 			if id, ok := cp["id"].(int64); ok {
@@ -1005,7 +1067,7 @@ func trimPlannerOverviewToBudget(out map[string]any, maxBytes int) {
 	shrinkOverviewList(out, "finding_candidates", 0, maxBytes)
 	shrinkOverviewList(out, "milestones", 1, maxBytes)
 	for _, key := range []string{
-		"information_counts", "cold_digest_ids", "related_tasks", "guard_attributions", "coverage",
+		"information_counts", "cold_digest_ids", "related_tasks", "guard_attributions", "service_defenses", "coverage",
 		"credential_matches", "credential_matrix_pending", "target_health", "stale_open_intents",
 		"closed_targets",
 	} {
@@ -1273,11 +1335,22 @@ func (t *ToolSet) relatedTaskOverviews() []map[string]any {
 		goals, _ := ts.ListByKind(db.KindGoal, relatedOverviewMaxGoalsPerSource)
 		goalSummary := make([]map[string]any, 0, len(goals))
 		for _, goal := range goals {
-			var payload map[string]any
-			_ = json.Unmarshal(goal.Payload, &payload)
-			goalSummary = append(goalSummary, inheritedMap(map[string]any{
-				"id": goal.ID, "state": goal.State, "text": budget.take(payload["text"], 400),
-			}, source.Task.TaskID))
+			state := db.ParseGoalState(goal.Payload)
+			entry := map[string]any{"id": goal.ID, "state": goal.State, "text": budget.take(state.Text, 400)}
+			if state.Kind != "" {
+				entry["kind"] = state.Kind
+			}
+			if state.IsOpenEnded() {
+				entry["open_ended"] = true
+			}
+			if len(state.Criteria) > 0 {
+				entry["criteria"] = state.Criteria
+				entry["criterion_proofs"] = state.CriterionProofs
+			}
+			if state.VerifiedDeliveries > 0 {
+				entry["verified_deliveries"] = state.VerifiedDeliveries
+			}
+			goalSummary = append(goalSummary, inheritedMap(entry, source.Task.TaskID))
 		}
 		item["goals"] = goalSummary
 
@@ -1486,6 +1559,15 @@ func footholdSummaries(fs []db.TaskFoothold) []map[string]any {
 			"kind": f.Kind, "privilege": f.Privilege, "state": f.State,
 			"reachable_cidrs": internalNICCIDRs(f.InternalNICs),
 		}
+		if len(f.InternalNICs) > 0 {
+			reachable := make([]map[string]any, 0, len(f.InternalNICs))
+			for _, nic := range f.InternalNICs {
+				reachable = append(reachable, map[string]any{
+					"cidr": nic.CIDR, "ip": nic.IP, "source": nic.Source,
+				})
+			}
+			m["reachable"] = reachable
+		}
 		if strings.TrimSpace(f.HealthNote) != "" {
 			m["health_note"] = truncateRunesBytes(f.HealthNote, 240)
 		}
@@ -1537,6 +1619,130 @@ func (t *ToolSet) footholdOverview(limit int) []map[string]any {
 		items = items[:limit]
 	}
 	return items
+}
+
+const intranetSnapshotMaxBytes = 2048
+
+// compactIntranetSnapshot is the planner's bounded hand-off block. It keeps the
+// live channel capability, verified target health and pending credential cells
+// small enough to survive prompt trimming; the detailed lists remain available
+// under their original keys for callers that need them.
+func compactIntranetSnapshot(footholds, targets, pending []map[string]any, blocker string) map[string]any {
+	channels := make([]map[string]any, 0, min(len(footholds), 3))
+	for _, f := range footholds {
+		if len(channels) >= 3 {
+			break
+		}
+		channel := map[string]any{
+			"asset_id":   f["asset_id"],
+			"pivot_name": truncRunesValue(f["pivot_name"], 80),
+			"state":      f["state"],
+			"channel":    truncRunesValue(footholdChannelLabel(f), 120),
+		}
+		if reachable, ok := f["reachable"].([]map[string]any); ok && len(reachable) > 0 {
+			if len(reachable) > 6 {
+				reachable = reachable[:6]
+			}
+			channel["reachable"] = reachable
+		} else if cidrs, ok := f["reachable_cidrs"].([]string); ok && len(cidrs) > 0 {
+			if len(cidrs) > 6 {
+				cidrs = cidrs[:6]
+			}
+			channel["reachable_cidrs"] = cidrs
+		}
+		channels = append(channels, channel)
+	}
+	targetGroups := make([]map[string]any, 0, min(len(targets), 4))
+	for _, target := range targets {
+		if len(targetGroups) >= 4 {
+			break
+		}
+		targetGroups = append(targetGroups, map[string]any{
+			"target":                     truncRunesValue(target["target"], 120),
+			"state":                      target["state"],
+			"runs_since_last_productive": target["runs_since_last_productive"],
+			"worker_seconds":             target["worker_seconds"],
+		})
+	}
+	verified := make([]map[string]any, 0, min(len(pending), 4))
+	for _, cell := range pending {
+		if len(verified) >= 4 || cell["status"] != db.AttemptOK {
+			continue
+		}
+		verified = append(verified, map[string]any{
+			"target":   truncRunesValue(cell["target"], 120),
+			"protocol": cell["protocol"],
+		})
+	}
+	cells := make([]map[string]any, 0, min(len(pending), 4))
+	for _, cell := range pending {
+		if len(cells) >= 4 {
+			break
+		}
+		cells = append(cells, map[string]any{
+			"credential_id": cell["credential_id"],
+			"target":        truncRunesValue(cell["target"], 120),
+			"protocol":      cell["protocol"],
+			"status":        cell["status"],
+			"attempts":      cell["attempts"],
+		})
+	}
+	out := map[string]any{}
+	if len(channels) > 0 {
+		out["channels"] = channels
+	}
+	if len(targetGroups) > 0 {
+		out["targets"] = targetGroups
+	}
+	if len(verified) > 0 {
+		out["verified_targets"] = verified
+	}
+	if len(cells) > 0 {
+		out["pending_credentials"] = cells
+	}
+	if strings.TrimSpace(blocker) != "" {
+		out["last_blocker"] = truncRunesValue(blocker, 240)
+	}
+	for overviewJSONSize(out) > intranetSnapshotMaxBytes {
+		switch {
+		case len(cells) > 0:
+			cells = cells[:len(cells)-1]
+			if len(cells) == 0 {
+				delete(out, "pending_credentials")
+			} else {
+				out["pending_credentials"] = cells
+			}
+		case len(verified) > 0:
+			verified = verified[:len(verified)-1]
+			if len(verified) == 0 {
+				delete(out, "verified_targets")
+			} else {
+				out["verified_targets"] = verified
+			}
+		case len(targetGroups) > 0:
+			targetGroups = targetGroups[:len(targetGroups)-1]
+			if len(targetGroups) == 0 {
+				delete(out, "targets")
+			} else {
+				out["targets"] = targetGroups
+			}
+		case len(channels) > 0:
+			channels = channels[:len(channels)-1]
+			if len(channels) == 0 {
+				delete(out, "channels")
+			} else {
+				out["channels"] = channels
+			}
+		case out["last_blocker"] != nil:
+			out["last_blocker"] = truncRunesValue(out["last_blocker"], 80)
+			if len(out) == 1 {
+				delete(out, "last_blocker")
+			}
+		default:
+			return map[string]any{}
+		}
+	}
+	return out
 }
 
 // staleOpenIntents surfaces open intents whose premise may have expired: an open

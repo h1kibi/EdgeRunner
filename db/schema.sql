@@ -647,6 +647,8 @@ CREATE TABLE IF NOT EXISTS task_archives (
     original_status            TEXT NOT NULL DEFAULT '',
     category_id_snapshot       BIGINT,
     category_name_snapshot     TEXT NOT NULL DEFAULT '',
+    -- Only sanitized display labels are published or searched.
+    metadata_redacted          BOOLEAN NOT NULL DEFAULT false,
     source_task_ids            BIGINT[] NOT NULL DEFAULT '{}',
     remaining_timeout_seconds  BIGINT NOT NULL DEFAULT 0,
     data_counts                JSONB NOT NULL DEFAULT '{}',
@@ -657,6 +659,7 @@ CREATE TABLE IF NOT EXISTS task_archives (
     updated_at                 TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 ALTER TABLE task_archives ALTER COLUMN format_version SET DEFAULT 2;
+ALTER TABLE task_archives ADD COLUMN IF NOT EXISTS metadata_redacted BOOLEAN NOT NULL DEFAULT false;
 CREATE INDEX IF NOT EXISTS idx_task_archives_state ON task_archives(state, requested_at, id);
 CREATE INDEX IF NOT EXISTS idx_task_archives_archived ON task_archives(archived_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_task_archives_sources ON task_archives USING GIN(source_task_ids);
@@ -718,6 +721,21 @@ CREATE INDEX IF NOT EXISTS idx_task_asset_links_node ON task_asset_links(source_
 DROP TRIGGER IF EXISTS trg_task_asset_links_upd ON task_asset_links;
 CREATE TRIGGER trg_task_asset_links_upd BEFORE UPDATE ON task_asset_links
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+-- Per-asset, per-task applicability overrides for the read-only coverage matrix.
+-- An absent row falls back to the asset-class heuristic; an explicit set is
+-- maintained by the operator or a verified service claim.
+CREATE TABLE IF NOT EXISTS task_asset_dimensions (
+    task_id      BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    asset_id     BIGINT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+    dimension    TEXT NOT NULL,
+    applicable   BOOLEAN NOT NULL DEFAULT true,
+    source       TEXT NOT NULL DEFAULT 'manual',
+    evidence_ref TEXT NOT NULL DEFAULT '',
+    updated_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (task_id, asset_id, dimension)
+);
+CREATE INDEX IF NOT EXISTS idx_task_asset_dimensions_asset ON task_asset_dimensions(asset_id, task_id);
 
 -- Keep provenance rows synchronized when existing asset upsert paths append or
 -- remove task ids. Detailed callers overwrite the generic source after upsert.
@@ -1169,6 +1187,8 @@ CREATE TABLE IF NOT EXISTS findings (
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'pending';
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS name   TEXT NOT NULL DEFAULT '';
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS report TEXT NOT NULL DEFAULT '';
+-- 结构化复现对象(report_finding 写入)；旧数据为空对象，报告统一读作不完整。
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS reproduction JSONB NOT NULL DEFAULT '{}'::jsonb;
 CREATE INDEX IF NOT EXISTS idx_findings_task ON findings(task_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_findings_time ON findings(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_findings_status ON findings(status, created_at DESC);
@@ -1250,6 +1270,44 @@ CREATE TABLE IF NOT EXISTS finding_traffic_bindings (
 );
 CREATE INDEX IF NOT EXISTS idx_finding_traffic_order ON finding_traffic_bindings(finding_id, position, id);
 CREATE INDEX IF NOT EXISTS idx_finding_traffic_snapshot ON finding_traffic_bindings(snapshot_id);
+
+-- 报告引用的证据原文核验结果。每次保存报告整体替换该漏洞的引用记录，
+-- 旧记录不跨版本累积；match_status 由 server 侧白名单校验（matched /
+-- unmatched / not_assessed），match_mode 记录实际使用的比对方式。
+CREATE TABLE IF NOT EXISTS finding_evidence_quotes (
+    id               BIGSERIAL PRIMARY KEY,
+    finding_id       BIGINT NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
+    evidence_version BIGINT NOT NULL DEFAULT 0,
+    ref              TEXT NOT NULL,
+    excerpt          TEXT NOT NULL,
+    match_status     TEXT NOT NULL,
+    match_mode       TEXT NOT NULL DEFAULT '',
+    content_hash     TEXT NOT NULL DEFAULT '',
+    reason           TEXT NOT NULL DEFAULT '',
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_finding_evidence_quotes_finding ON finding_evidence_quotes(finding_id, id);
+
+-- 条件式自动续跳：一条 finding 的同一下一跳类别只允许一次，唯一约束是幂等来源。
+-- state: queued（已生成意图）/ deferred（达到上限或前置条件不足）/ failed（生成失败）/ done。
+CREATE TABLE IF NOT EXISTS finding_followups (
+    id         BIGSERIAL PRIMARY KEY,
+    task_id    BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    finding_id BIGINT NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
+    route_id   BIGINT NOT NULL DEFAULT 0,
+    kind       TEXT NOT NULL,
+    state      TEXT NOT NULL,
+    intent_id  BIGINT REFERENCES exploration_nodes(id) ON DELETE SET NULL,
+    reason     TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (finding_id, kind)
+);
+CREATE INDEX IF NOT EXISTS idx_finding_followups_task ON finding_followups(task_id, state, created_at);
+CREATE INDEX IF NOT EXISTS idx_finding_followups_route ON finding_followups(route_id);
+DROP TRIGGER IF EXISTS trg_finding_followups_upd ON finding_followups;
+CREATE TRIGGER trg_finding_followups_upd BEFORE UPDATE ON finding_followups
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 
 -- =====================================================================
 -- M. 后端日志持久化
@@ -1619,6 +1677,28 @@ ALTER TABLE task_footholds ADD CONSTRAINT task_footholds_state_check
     CHECK (state IN ('active','degraded','lost','expired','superseded'));
 CREATE INDEX IF NOT EXISTS idx_footholds_task ON task_footholds(task_id, state);
 CREATE INDEX IF NOT EXISTS idx_footholds_asset ON task_footholds(asset_id);
+-- 来源关系由真实外键约束。旧库可能残留指向已删除台账的映射：只在首次创建
+-- 约束时把孤立映射置空(不动 network_zone、入口与其他列)，否则 ADD CONSTRAINT
+-- 会因存量行失败。普通写入即时校验；归档恢复先写资产、后写台账，由该事务
+-- 显式 SET CONSTRAINTS ... DEFERRED。删除台账行时 SET NULL，保留资产行本身。
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'assets'::regclass
+          AND conname = 'assets_via_foothold_id_fkey'
+    ) THEN
+        UPDATE assets SET via_foothold_id = NULL
+        WHERE via_foothold_id IS NOT NULL
+          AND NOT EXISTS (
+              SELECT 1 FROM task_footholds foothold
+              WHERE foothold.id = assets.via_foothold_id
+          );
+        ALTER TABLE assets ADD CONSTRAINT assets_via_foothold_id_fkey
+            FOREIGN KEY (via_foothold_id) REFERENCES task_footholds(id)
+            ON DELETE SET NULL DEFERRABLE INITIALLY IMMEDIATE;
+    END IF;
+END $$;
 DROP TRIGGER IF EXISTS trg_task_footholds_upd ON task_footholds;
 CREATE TRIGGER trg_task_footholds_upd BEFORE UPDATE ON task_footholds
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
@@ -1636,6 +1716,7 @@ CREATE TABLE IF NOT EXISTS task_credentials (
     id                 BIGSERIAL PRIMARY KEY,
     task_id            BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
     role               TEXT NOT NULL,
+    header_name        TEXT NOT NULL DEFAULT '',
     kind               TEXT NOT NULL CHECK (kind IN ('password','token','cookie','ssh_key','hash')),
     username           TEXT NOT NULL DEFAULT '',
     secret_cipher      BYTEA NOT NULL,
@@ -1657,6 +1738,7 @@ CREATE TABLE IF NOT EXISTS task_credentials (
 );
 ALTER TABLE task_credentials ADD COLUMN IF NOT EXISTS source_activity_id BIGINT;
 ALTER TABLE task_credentials ADD COLUMN IF NOT EXISTS last_verified_at TIMESTAMPTZ;
+ALTER TABLE task_credentials ADD COLUMN IF NOT EXISTS header_name TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_tc_task ON task_credentials(task_id, health);
 DROP TRIGGER IF EXISTS trg_task_credentials_upd ON task_credentials;
 CREATE TRIGGER trg_task_credentials_upd BEFORE UPDATE ON task_credentials
@@ -1689,3 +1771,71 @@ CREATE TABLE IF NOT EXISTS task_authorized_cidrs (
     UNIQUE (task_id, cidr)
 );
 CREATE INDEX IF NOT EXISTS idx_task_authorized_cidrs_task ON task_authorized_cidrs(task_id);
+
+-- 被动空间搜索候选：只保存供应商返回的候选与归属证据。候选状态不参与任何
+-- 授权判断；资产写入与执行权限仍由既有资产接口和出站门禁决定。
+CREATE TABLE IF NOT EXISTS task_cyberspace_candidates (
+    id                 BIGSERIAL PRIMARY KEY,
+    task_id            BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    source             TEXT NOT NULL CHECK (source IN ('fofa','shodan')),
+    target             TEXT NOT NULL,
+    kind               TEXT NOT NULL CHECK (kind IN ('subdomain','ip','service','related_ip')),
+    root_domain        TEXT NOT NULL DEFAULT '',
+    ip                 TEXT NOT NULL DEFAULT '',
+    port               INTEGER,
+    service            TEXT NOT NULL DEFAULT '',
+    ownership_evidence JSONB NOT NULL DEFAULT '{}'::jsonb,
+    dns_evidence       JSONB NOT NULL DEFAULT '{}'::jsonb,
+    provider_updated_at TIMESTAMPTZ,
+    observed_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+    status             TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','auto_accepted','approved','rejected')),
+    reason             TEXT NOT NULL DEFAULT '',
+    created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at         TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_task_cyberspace_candidate
+    ON task_cyberspace_candidates(task_id, source, target, COALESCE(port,0));
+CREATE INDEX IF NOT EXISTS idx_task_cyberspace_candidates_status
+    ON task_cyberspace_candidates(task_id, status, id);
+
+-- One row per provider call that actually left the host. It records only
+-- operational metadata: no API key, query secret isolation is the caller's job.
+CREATE TABLE IF NOT EXISTS task_cyberspace_queries (
+    id           BIGSERIAL PRIMARY KEY,
+    task_id      BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    provider     TEXT NOT NULL CHECK (provider IN ('fofa','shodan')),
+    query        TEXT NOT NULL DEFAULT '',
+    page         INTEGER NOT NULL DEFAULT 1,
+    page_size    INTEGER NOT NULL DEFAULT 0,
+    status       TEXT NOT NULL DEFAULT 'success' CHECK (status IN ('success','error','timeout','rate_limited')),
+    result_count INTEGER NOT NULL DEFAULT 0,
+    duration_ms  BIGINT NOT NULL DEFAULT 0,
+    error        TEXT NOT NULL DEFAULT '',
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_task_cyberspace_queries_task
+    ON task_cyberspace_queries(task_id, created_at DESC);
+
+-- 任务级目标防护画像：WAF 识别与封禁观察。target 使用 scheme://host 的稳定键，
+-- 同一任务内复用一条记录；last_seen 供预检缓存判断是否过期。
+CREATE TABLE IF NOT EXISTS task_service_defenses (
+    id           BIGSERIAL PRIMARY KEY,
+    task_id      BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    target       TEXT NOT NULL,
+    waf_state    TEXT NOT NULL DEFAULT 'unknown'
+                 CHECK (waf_state IN ('unknown','detected','not_detected')),
+    block_state  TEXT NOT NULL DEFAULT 'clear'
+                 CHECK (block_state IN ('clear','challenge','rate_limited','blocked')),
+    confidence   TEXT NOT NULL DEFAULT 'low'
+                 CHECK (confidence IN ('low','medium','high')),
+    evidence_ref TEXT NOT NULL DEFAULT '',
+    details      JSONB NOT NULL DEFAULT '{}',
+    first_seen   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_seen    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (task_id, target)
+);
+CREATE INDEX IF NOT EXISTS idx_task_service_defenses_task ON task_service_defenses(task_id, last_seen DESC);
+DROP TRIGGER IF EXISTS trg_task_service_defenses_upd ON task_service_defenses;
+CREATE TRIGGER trg_task_service_defenses_upd BEFORE UPDATE ON task_service_defenses
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();

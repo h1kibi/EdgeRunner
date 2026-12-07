@@ -11,7 +11,7 @@ import (
 // layer (IsHighValueProgress) and the route-health aggregation below must agree,
 // or a run can be judged dry by one and productive by the other.
 var HighValueProgressEvents = []string{
-	"validated_weakness", "credential_obtained", "privilege_change",
+	"validated_weakness", "credential_obtained", "auth_ok", "privilege_change",
 	"lateral_progress", "objective_milestone", "finding_written",
 }
 
@@ -24,6 +24,33 @@ func IsHighValueProgressEvent(event string) bool {
 		}
 	}
 	return false
+}
+
+// ProductiveIntents returns the intents that yielded a confirmed finding or a
+// fact carrying a high-value ProgressEvent. The coverage matrix uses it to tell
+// a done intent that advanced from one that ran dry; ordinary observations do
+// not count as output.
+func (s *ExplorationStore) ProductiveIntents() (map[int64]bool, error) {
+	rows, err := s.db.Query(`
+SELECT DISTINCT e.src_id
+FROM exploration_edges e
+JOIN exploration_nodes n ON n.id=e.dst_id AND n.exploration_id=e.exploration_id
+WHERE e.exploration_id=$1 AND e.rel=$2
+  AND (n.kind=$3 OR (n.kind=$4 AND n.payload->>'progress_event' = ANY($5)))`,
+		s.expID, RelYields, KindFinding, KindFact, HighValueProgressEvents)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64]bool{}
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out[id] = true
+	}
+	return out, rows.Err()
 }
 
 // RouteHealth is the route-level autonomy signal the planner needs to stop
@@ -275,7 +302,7 @@ func (s *ExplorationStore) HasRelevantOutsideEvidence(routeID int64, routeAssetI
      AND (
         n.kind = 'finding'
         OR LOWER(COALESCE(n.payload->>'sensitivity','')) IN ('credential','token','secret')
-        OR COALESCE(n.payload->>'progress_event','') IN ('credential_obtained','privilege_change')
+        OR COALESCE(n.payload->>'progress_event','') IN ('credential_obtained','auth_ok','privilege_change')
         OR (cardinality($4::bigint[]) > 0 AND EXISTS (
               SELECT 1 FROM exploration_anchors a
                WHERE a.node_id = n.id AND a.asset_id = ANY($4::bigint[])))
@@ -427,7 +454,7 @@ SELECT DISTINCT e.src_id
   JOIN exploration_nodes n ON n.id = e.dst_id
  WHERE e.exploration_id = $1 AND e.rel = $2
    AND n.kind = 'fact'
-   AND COALESCE(n.payload->>'progress_event','') IN ('objective_milestone','lateral_progress','privilege_change','credential_obtained')`,
+   AND COALESCE(n.payload->>'progress_event','') IN ('objective_milestone','lateral_progress','privilege_change','credential_obtained','auth_ok')`,
 		s.expID, RelYields)
 	if err != nil {
 		return nil, err

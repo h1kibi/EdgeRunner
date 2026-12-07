@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/Autumn-27/artex/db"
@@ -122,6 +123,55 @@ func TestForwardedEgressUsesCurrentTaskRules(t *testing.T) {
 	if decision := guard.Check(req); decision.Allowed || decision.ReasonCode != "envelope_not_matched" {
 		t.Fatalf("revoked rule still effective: %+v", decision)
 	}
+	session := openLifecycleFixture(t, task.PivotManager(), "session-a")
+	epoch := session.StartedAt.UnixNano()
+	staleEpoch := epoch - 1
+	assetID, err := m.assets.UpsertIP(db.UpsertIPReq{IP: authorizedHost, TaskID: taskID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a stale ledger row that still appears active after replacement.
+	if _, err := m.pg.UpsertTaskFoothold(db.TaskFoothold{
+		TaskID: taskID, AssetID: assetID, Kind: "ssh", PivotName: session.Name, InstanceEpoch: staleEpoch,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.pg.AppendFootholdProbedCIDR(taskID, session.Name, staleEpoch, authorizedHost+"/32"); err != nil {
+		t.Fatal(err)
+	}
+	req.Host, req.AutoPivotScope = authorizedHost, true
+	req.PivotName, req.PivotEpoch = session.Name, staleEpoch
+	if got := guard.Check(req); got.Allowed || got.ReasonCode != egress.ReasonCodeObservationNotMatched {
+		t.Fatalf("older session epoch %d still authorized the host: %+v", staleEpoch, got)
+	}
+	if _, err := m.pg.UpsertTaskFoothold(db.TaskFoothold{
+		TaskID: taskID, AssetID: assetID, Kind: "ssh", PivotName: session.Name, InstanceEpoch: epoch,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.pg.AppendFootholdProbedCIDR(taskID, session.Name, epoch, authorizedHost+"/32"); err != nil {
+		t.Fatal(err)
+	}
+	req.PivotEpoch = epoch
+	if got := guard.Check(req); !got.Allowed {
+		t.Fatalf("current session's verified host rejected: %+v", got)
+	}
+	for _, other := range []struct {
+		name  string
+		epoch int64
+	}{{"session-b", epoch}, {session.Name, epoch + 1}, {"", 0}} {
+		req.PivotName, req.PivotEpoch = other.name, other.epoch
+		if got := guard.Check(req); got.Allowed || got.ReasonCode != egress.ReasonCodeObservationNotMatched {
+			t.Fatalf("session %q/%d borrowed another session's observation: %+v", other.name, other.epoch, got)
+		}
+	}
+	req.PivotName, req.PivotEpoch = session.Name, epoch
+	if err := m.pg.SetTaskAuthorizedCIDRs(taskID, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := guard.Check(req); !got.Allowed {
+		t.Fatalf("empty envelope should not block the target: %+v", got)
+	}
 	if _, err := m.DeleteTask(task.ID, DeleteTaskOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -174,6 +224,15 @@ func TestEgressConnectHandling(t *testing.T) {
 	// ... but the decrypted request is then judged by its path.
 	if allowed, _ := m.checkEgressAllowed(taskID, "secure.example", egressReq(t, "https://secure.example/other/path")); allowed {
 		t.Fatal("inner request escaped the URL allow list")
+	}
+}
+
+func TestEgressGateUsesDestinationPort(t *testing.T) {
+	m := &Manager{egressGuard: egress.NewGuard(8787)}
+	req := egressReq(t, "http://127.0.0.1:8787/status")
+	req.Host = "example.invalid:80"
+	if allowed, reason := m.checkEgressAllowed(0, req.URL.Hostname(), req); allowed || !strings.Contains(reason, "控制端口") {
+		t.Fatalf("wrong disposition for control destination: allowed=%t reason=%q", allowed, reason)
 	}
 }
 

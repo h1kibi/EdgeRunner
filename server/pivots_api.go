@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"net"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -15,63 +14,24 @@ import (
 	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/config"
 	pgdb "github.com/Autumn-27/artex/db"
 )
-
-type managerFootholdStore struct {
-	m *Manager
-}
-
-func (f *managerFootholdStore) UpsertTaskFoothold(in pgdb.TaskFoothold) (pgdb.TaskFoothold, error) {
-	out, err := f.m.pg.UpsertTaskFoothold(in)
-	if err == nil {
-		f.m.refreshTaskPivotPolicy(in.TaskID)
-	}
-	return out, err
-}
-
-func (f *managerFootholdStore) ListTaskFootholds(taskID int64) ([]pgdb.TaskFoothold, error) {
-	return f.m.pg.ListTaskFootholds(taskID)
-}
-
-func (f *managerFootholdStore) UpdateTaskFootholdState(taskID int64, pivotName, state, healthNote string) error {
-	err := f.m.pg.UpdateTaskFootholdState(taskID, pivotName, state, healthNote)
-	if err == nil {
-		f.m.refreshTaskPivotPolicy(taskID)
-	}
-	return err
-}
-
-func (f *managerFootholdStore) SupersedeTaskFootholdsForAsset(taskID, assetID int64, exceptPivot, fingerprint string) (int64, error) {
-	n, err := f.m.pg.SupersedeTaskFootholdsForAsset(taskID, assetID, exceptPivot, fingerprint)
-	if err == nil && n > 0 {
-		f.m.refreshTaskPivotPolicy(taskID)
-	}
-	return n, err
-}
-
-func (f *managerFootholdStore) AppendFootholdProbedCIDR(taskID int64, pivotName, cidrStr string) error {
-	err := f.m.pg.AppendFootholdProbedCIDR(taskID, pivotName, cidrStr)
-	if err == nil {
-		f.m.refreshTaskPivotPolicy(taskID)
-	}
-	return err
-}
-
-func (f *managerFootholdStore) ListActiveFootholdCIDRs(taskID int64, pivotName string) ([]*net.IPNet, error) {
-	return f.m.pg.ListActiveFootholdCIDRs(taskID, pivotName)
-}
 
 func (m *Manager) footholdStore() agent.FootholdStore {
 	if m == nil || m.pg == nil {
 		return nil
 	}
-	return &managerFootholdStore{m: m}
+	return m.pg
 }
 
 type serverCredentialService struct {
 	m *Manager
 }
+
+// The agent-side matrix writer is an optional capability; a compile-time
+// assertion keeps the server service from silently losing it again.
+var _ agent.CredentialAttemptRecorder = (*serverCredentialService)(nil)
 
 func (m *Manager) credService() agent.CredentialService {
 	if m == nil || m.pg == nil || m.vault == nil {
@@ -181,6 +141,13 @@ func (s *serverCredentialService) AddReferenced(_ context.Context, taskID int64,
 	}
 	aid := sourceActivityID
 	in.SourceActivityID = &aid
+	if acts[0].NodeID != nil && *acts[0].NodeID > 0 {
+		if byNode, err := store.AssetIDsForNodes([]int64{*acts[0].NodeID}); err == nil {
+			if ids := byNode[*acts[0].NodeID]; len(ids) > 0 {
+				in.SourceAssetID = &ids[0]
+			}
+		}
+	}
 	return s.StoreCandidate(taskID, in, secret)
 }
 
@@ -189,7 +156,38 @@ func (s *serverCredentialService) CheckBreaker(taskID, credID int64, now time.Ti
 }
 
 func (s *serverCredentialService) RecordResult(taskID, credID int64, status string, now time.Time) error {
-	return s.m.pg.RecordCredentialResult(taskID, credID, status, now)
+	return s.m.pg.RecordCredentialResultWithPolicy(taskID, credID, status, now, s.m.credentialPolicy)
+}
+
+// RecordCredentialOutcome writes the credential × target cell immediately. The
+// agent package treats this as an optional capability; without it the matrix
+// never leaves "untested", which was the original silent failure.
+func (s *serverCredentialService) RecordCredentialOutcome(taskID, credID int64, host string, port int, protocol, status, detail string, now time.Time) error {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return errors.New("凭据服务未初始化")
+	}
+	return s.m.pg.RecordCredentialOutcomeWithPolicy(taskID, credID, host, port, protocol, status, detail, now, s.m.credentialPolicy)
+}
+
+func (s *serverCredentialService) CredentialAttemptCount(taskID, credID int64, host string, port int, protocol string) (int, error) {
+	return s.m.pg.CredentialAttemptCount(taskID, credID, host, port, protocol)
+}
+
+// SeedCredentialUntested persists a pending cell before an inferred-target
+// verification, so the planner can see the target even if the attempt fails.
+func (s *serverCredentialService) SeedCredentialUntested(taskID, credID int64, host string, port int, protocol string) error {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return errors.New("凭据服务未初始化")
+	}
+	return s.m.pg.SeedCredentialUntested(taskID, credID, host, port, protocol)
+}
+
+func credentialPolicyFromConfig(p config.CredentialPolicy) pgdb.CredentialPolicy {
+	return pgdb.CredentialPolicy{
+		LockoutThreshold:     p.LockoutThreshold,
+		Cooldown:             p.Cooldown,
+		MaxAttemptsPerTarget: p.MaxAttemptsPerTarget,
+	}
 }
 
 func (m *Manager) UpdateTaskPivotSettings(taskID string, autoPivotScope, pivotCloudMetadata *bool) (*Task, error) {
@@ -274,7 +272,7 @@ func (s *Server) patchTask(w http.ResponseWriter, r *http.Request) {
 	if request.AutoPivotScope != nil || request.PivotCloudMetadata != nil {
 		task, err = s.m.UpdateTaskPivotSettings(taskID, request.AutoPivotScope, request.PivotCloudMetadata)
 		if err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
+			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		if task == nil {
@@ -446,6 +444,7 @@ func (s *Server) createTaskCredential(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 	var req struct {
 		Role          string `json:"role"`
+		HeaderName    string `json:"header_name"`
 		Kind          string `json:"kind"`
 		Username      string `json:"username"`
 		Secret        string `json:"secret"`
@@ -471,6 +470,7 @@ func (s *Server) createTaskCredential(w http.ResponseWriter, r *http.Request) {
 	}
 	saved, err := svc.StoreCandidate(taskID, pgdb.TaskCredential{
 		Role:          role,
+		HeaderName:    strings.TrimSpace(req.HeaderName),
 		Kind:          kind,
 		Username:      strings.TrimSpace(req.Username),
 		Endpoint:      strings.TrimSpace(req.Endpoint),

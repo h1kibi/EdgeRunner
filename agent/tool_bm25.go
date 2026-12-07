@@ -39,6 +39,7 @@ var deferredWorkerDomainTools = map[string]bool{
 	"listener_stop":     true,
 	"credential_list":   true,
 	"credential_add":    true,
+	"credential_verify": true,
 	"session_login":     true,
 	"ssrf_encode":       true,
 }
@@ -47,18 +48,19 @@ var deferredWorkerDomainTools = map[string]bool{
 // any intranet signal. Splitting it by keyword would let one tool in while its
 // collaborator stays hidden, so the gate is the task state, not the wording.
 var intranetWorkerTools = map[string]bool{
-	"pivot_open":      true,
-	"pivot_list":      true,
-	"pivot_close":     true,
-	"pivot_bridge":    true,
-	"pivot_env":       true,
-	"foothold_report": true,
-	"ssh_exec":        true,
-	"db_inspect":      true,
-	"tcp_send":        true,
-	"credential_list": true,
-	"credential_add":  true,
-	"session_login":   true,
+	"pivot_open":        true,
+	"pivot_list":        true,
+	"pivot_close":       true,
+	"pivot_bridge":      true,
+	"pivot_env":         true,
+	"foothold_report":   true,
+	"ssh_exec":          true,
+	"db_inspect":        true,
+	"tcp_send":          true,
+	"credential_list":   true,
+	"credential_add":    true,
+	"credential_verify": true,
+	"session_login":     true,
 }
 
 var internalTargetText = regexp.MustCompile(`(?i)\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2[0-9]|3[01])\.\d{1,3}\.\d{1,3})\b`)

@@ -1,42 +1,95 @@
 #!/usr/bin/env bash
 # Deterministic L1 replay for the failure classes recorded in #3287.
-# It intentionally uses focused test names so a failure points at one contract.
+# These cases exercise protections without running the multihost lab.
 set -euo pipefail
 
 if [[ -z "${ARTEX_PG_DSN:-}" ]]; then
   echo "ARTEX_PG_DSN is required for DB-backed L1 cases" >&2
   exit 2
 fi
-
-echo "== egress envelope / policy denials"
-go test ./internal/egress -run 'TestGuardPivot|TestGuardDirect' -count=1
-
-echo "== net_probe all-denied false-negative"
-go test ./agent -run 'TestNetProbeReportsAllPolicyDenials|TestNetProbeMixedResultsStaySuccessful' -count=1
-
-echo "== proxy Host header / URL destination"
-go test ./traffic -run 'TestEgressGateUsesURLHostNotHostHeader' -count=1
-
-echo "== local-only ledger tools and path boundary"
-go test ./agent -run 'TestReadOutputAcceptsAbsolutePathInsideRoot|TestReadOutputRejectsAbsolutePathOutsideRoot|TestReadOutputRejectsTraversalAndSymlinkEscape' -count=1
-
-echo "== add_intent input envelopes"
-go test ./agent -run 'TestInputNormIntentEnvelope|TestInputNormIntentDetailsArray|TestInputNormToolArrays' -count=1
-
-echo "== strict proof gate / environment termination"
-go test ./agent -run 'TestValidateProofAnchorRejectsLocalDiagnostics|TestProofEvidenceRejectsEnvironmentTermination' -count=1
-
-echo "== same-address instance history"
-go test ./db -run 'TestSamePivotNameKeepsSupersededInstance|TestUpsertTaskFootholdReactivatesSameName' -count=1
-
-echo "== forwarded rule freshness and archive canary"
-go test ./server -run 'TestForwardedEgressUsesCurrentTaskRules|TestArchiveRedactionCoversTablesAndLLMStream' -count=1
-
-if [[ "${ARTEX_L2:-0}" == "1" ]]; then
-  echo "== L2 four-container tool chain"
-  go test -tags l2lab ./agent -run 'TestL2DockerLab' -count=1
-else
-  echo "== L2 skipped (set ARTEX_L2=1 to run the Docker lab)"
+if ! command -v jq >/dev/null; then
+  echo "jq is required to check L1 test results" >&2
+  exit 2
 fi
+
+export ARTEX_OAST_DISABLED=1
+
+run_tests() {
+  local package=$1 pattern
+  shift
+  printf -v pattern '%s|' "$@"
+  printf '== %s\n' "$package"
+  go test -json -count=1 -parallel 1 "$package" -run "^(${pattern%|})$" |
+    jq -sr --args '
+      (.[] | select(.Output != null) | .Output | rtrimstr("\n")),
+      ([.[] | select(.Action == "pass" and .Test != null) | .Test] as $passed
+       | ($ARGS.positional - $passed) as $missing
+       | [.[] | select(.Action == "skip" and .Test != null) | .Test] as $skipped
+       | if ($skipped | length) != 0 then error("tests skipped: " + ($skipped | join(", ")))
+         elif ($missing | length) != 0 then error("tests did not pass: " + ($missing | join(", ")))
+         else empty end)
+    ' "$@"
+}
+
+run_tests ./internal/egress TestGuardDirect TestGuardPivot TestGuardUsesCurrentTaskAuthorizedCIDRs
+run_tests ./internal/netprobe TestProbeBatchReportsPortStates TestProbeBatchMixedStatesAndDeniedHost \
+  TestProbeMarksPolicyDeniedPorts TestProbeTwoPhaseFingerprintsOnlyOpenPorts \
+  TestProbeBatchFallsBackWhenAStateIsMissing
+run_tests ./internal/pivot TestSOCKSPolicyDenialAudited \
+  TestHTTPBridgeHalfTwoWayDeadlineAndClose TestHTTPBridgeHalfSurvivesBufferingProxy \
+  TestHTTPBridgeProbeBatchObjectStates TestHTTPBridgeProbeBatchLegacyArray \
+  TestHTTPBridgeProbeBatchRejectsMissingObjectState
+run_tests ./traffic TestEgressGateUsesURLHostNotHostHeader
+run_tests ./agent \
+  TestCaptureApprovalLifecycle \
+  TestCaptureRunRedactsRegisteredSecretFromFinalText TestCaptureRunRedactsRegisteredSecretFromProviderError \
+  TestRedactAuditInputMasksEscapedSecret TestRedactAuditInputPreservesJSONNumber TestRedactAuditInputDiscardsMalformedJSON \
+  TestNetProbeReportsAllPolicyDenials TestNetProbeMixedResultsStaySuccessful \
+  TestReadOutputAcceptsAbsolutePathInsideRoot TestReadOutputRejectsAbsolutePathOutsideRoot \
+  TestReadOutputRejectsTraversalAndSymlinkEscape \
+  TestInputNormIntentEnvelope TestInputNormIntentDetailsArray TestInputNormToolArrays \
+  TestCredentialVerifyHTTPDelegatesAndWritesMatrix TestCredentialVerifyStopsAtPerTargetAttemptLimit \
+  TestSessionLoginChecksEgressBeforeSendingSecret TestSessionLoginStopsAtPerTargetAttemptLimit \
+  TestCredentialVerifyHTTPRejectsMissingPivot TestRecordCredentialOutcomeWritesAuthOKFact \
+  TestAutoCaptureCredentialFromRecentSteps TestRecordFactCredentialCandidatesAreEncryptedAndRedacted \
+  TestCredentialVerifySSHInfersProtocolAndCaps TestCredentialVerifyRefusesWhenAttemptCountFails \
+  TestVerifySSHCredentialRealHandshake \
+  TestProveGoalRejectsUnsupportedProvenance TestProveGoalTxRejectsUnusableSourceEvidence \
+  TestDBInspectRegistrationBindsCurrentFoothold TestFootholdZoneUsesLedgerInstanceID \
+  TestFootholdGuardSkipsStaleInstanceEpoch TestFootholdGuardSkipsFingerprintMismatch \
+  TestFootholdGuardKeepsMatchingIdentity TestClassifyLastBlocker \
+  TestPlannerOverviewAndWorkerContextExposeLastBlocker \
+  TestCredentialVerifyInfersTargetFromSiblingAssets TestCredentialVerifyRejectsAmbiguousInferredTarget \
+  TestCredentialVerifyDBDispatchRecordsNetErr \
+  TestProveOpenEndedGoalStaysOpenAndMarksPartial TestProveGoalToolReportsOpenEndedPartial \
+  TestVerifiedDeliveriesCountsProvesEdges
+run_tests ./db \
+  TestUpsertIPRejectsUnknownFoothold TestAssetFootholdReferenceMigrationPreservesInventory TestFootholdCredentialArchiveRestore \
+  TestSamePivotNameKeepsSupersededInstance TestUpsertTaskFootholdReactivatesSameName \
+  TestRedactActivitySecretsScopesTask TestRedactLLMRecordSecretsScopesTaskAndColumns \
+  TestSeedCredentialUntestedIsIdempotent TestCredentialBreakerUsesPolicy TestTaskListMetricsAll \
+  TestTargetHealthAuthOKCountsAsTargetProgress \
+  TestLLMUsageFirstEventPersistence TestLLMUsageMigratesLegacyTiming TestRestoreArchiveUsageTimingMapping
+run_tests ./config TestRuntimePolicyDefaults
+run_tests ./llmrec \
+  TestStreamRecordsIdleCancellationCauseAndFinalGap TestStreamRecordsFirstContentAndMaxIdle \
+  TestStreamWithoutContentRecordsOnlyFirstEvent TestStreamErrorWithoutEventsLeavesStreamTimingUnmeasured \
+  TestCompleteLeavesStreamTimingUnmeasured
+run_tests ./server \
+  TestLLMRequestRedactsRegisteredSecretsWithoutRecording TestLLMRequestBlocksSignedThinkingContainingSecret \
+  TestLLMRequestBlocksSignedToolArgumentsContainingSecret TestLLMRequestBlocksSecretInToolInputAndSchemaKeys \
+  TestRecorderPersistsRawWireBodies \
+  TestRedactKnownSecretsMasksLongerDescriptionTokenWhole TestRedactKnownSecretsReflectsCredentialChanges \
+  TestLLMRecordResponseRedactsRegisteredSecret TestTaskDTOIncludesVerifiedDeliveries \
+  TestRecorderRecordsGatewayQueueAndTTFTFromRealHTTP TestTaskGoalStatusUsesDeliveriesForOpenEndedGoals \
+  TestEnvironmentTerminationFinishReason \
+  TestEgressGateUsesDestinationPort TestForwardedEgressUsesCurrentTaskRules \
+  TestTaskAuthorizedCIDRsHTTP TestTaskSuspendRevokesPivotLedger \
+  TestArchiveRedactionCoversTablesAndLLMStream TestArchiveRedactionDecodesEscapedJSONLValues \
+  TestArchiveRedactionRejectsMalformedJSONLWithoutReplacingFile TestArchiveManifestRedactionOnlyInspectsData \
+  TestTaskArchivePackageFilesRoundTrip \
+  TestTaskArchivePackageRejectsSensitiveMembers TestTaskArchivePackageRedactsWithoutTouchingStagedOriginals \
+  TestTaskArchiveAPIQueueListAndLimits TestTaskArchiveRejectsUnreadableSecretAndKeepsOriginal \
+  TestTaskLLMStreamIdleAbortsWithoutReplay
 
 echo "L1 replay passed"

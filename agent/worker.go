@@ -62,21 +62,34 @@ type WebSearchOpts struct {
 
 // TaskRuntimeServices carries server-managed runtime subsystems for one task run.
 type TaskRuntimeServices struct {
-	Pivots         *pivot.Manager
-	Credentials    CredentialService
-	Footholds      FootholdStore
-	Egress         *egress.Guard
-	AuthLimiter    *egress.AuthLimiter
-	RawTraffic     RawTrafficRecorder
-	Listeners      *ListenerManager
-	BudgetProgress func(context.Context) (spent, total float64)
-	OnHTTPResponse func(u *url.URL, status int, hdr http.Header, body []byte, pivot string)
-	OnHTTPExfil    func(feature, targetURL string)
+	Pivots          *pivot.Manager
+	Credentials     CredentialService
+	Footholds       FootholdStore
+	Egress          *egress.Guard
+	AuthLimiter     *egress.AuthLimiter
+	RawTraffic      RawTrafficRecorder
+	TrafficEvidence TrafficEvidenceReader
+	Listeners       *ListenerManager
+	BudgetProgress  func(context.Context) (spent, total float64)
+	OnHTTPResponse  func(u *url.URL, status int, hdr http.Header, body []byte, pivot string)
+	OnHTTPExfil     func(feature, targetURL string)
 	// GuardAttributions exposes the task guard's WAF/429 counters to the worker's
 	// tactical context, matching the planner's graph_overview.
-	GuardAttributions  func() map[string]int
+	GuardAttributions func() map[string]int
+	// ServiceDefenses is the task's WAF/preflight tracker shared by every worker
+	// run and by the planner's overview.
+	ServiceDefenses *ServiceDefenses
+	// PauseIntent is wired by the engine for worker runs. It cancels ONLY the
+	// current intent when sustained target blocking is observed.
+	PauseIntent        func(taskID, intentID int64, reason string) error
 	AutoPivotScope     bool
 	PivotCloudMetadata bool
+	// CredentialAttemptLimit mirrors credentials.max_attempts_per_target.
+	CredentialAttemptLimit int
+	// OpenIntentCap is the same planner frontier bound (2 × task worker count).
+	// Worker tools need it to refuse an automatic followup that would exceed the
+	// existing cap instead of silently bypassing it.
+	OpenIntentCap int
 }
 
 type taskRuntimeKey struct{}
@@ -111,6 +124,12 @@ func (t *ToolSet) applyTaskRuntime(ctx context.Context, taskID int64) (TaskRunti
 	if svc.GuardAttributions != nil {
 		t.SetGuardAttributions(svc.GuardAttributions)
 	}
+	if svc.ServiceDefenses != nil {
+		t.SetServiceDefenses(svc.ServiceDefenses)
+		if svc.PauseIntent != nil {
+			svc.ServiceDefenses.SetPauseIntent(svc.PauseIntent)
+		}
+	}
 	if svc.Pivots != nil {
 		t.SetPivotManager(svc.Pivots)
 	}
@@ -129,6 +148,9 @@ func (t *ToolSet) applyTaskRuntime(ctx context.Context, taskID int64) (TaskRunti
 	if svc.RawTraffic != nil {
 		t.SetRawTrafficRecorder(svc.RawTraffic)
 	}
+	if svc.TrafficEvidence != nil {
+		t.SetTrafficEvidenceReader(svc.TrafficEvidence)
+	}
 	if svc.Listeners != nil {
 		t.SetListenerManager(svc.Listeners)
 	}
@@ -137,6 +159,12 @@ func (t *ToolSet) applyTaskRuntime(ctx context.Context, taskID int64) (TaskRunti
 	}
 	t.SetAutoPivotScope(svc.AutoPivotScope)
 	t.SetPivotCloudMetadata(svc.PivotCloudMetadata)
+	if svc.CredentialAttemptLimit > 0 {
+		t.SetCredentialAttemptLimit(svc.CredentialAttemptLimit)
+	}
+	if svc.OpenIntentCap > 0 {
+		t.openIntentCap = svc.OpenIntentCap
+	}
 	return svc, true
 }
 
@@ -396,6 +424,7 @@ const workerDefaultTmpl = `你是一个网络安全平台授权渗透测试系�
 4. **红线只保护【在跑的活跃现场】**。其他 worker 正在跑的目标/端口/已建会话不要动；但对已结束意图留下的残留（旧临时端口、占坑的监听、未清理的上传文件、无人持有的临时会话），你可以、也应该清理——不要因为"别的意图碰过"就把僵尸现场供着。
 5. **发包优先用进程内 http_request**。常规 HTTP/API 探测、登录与多步会话保持优先调用 http_request，Cookie 自动写入任务 cookies/ 目录并与 curl -b/-c 共用；只有需要系统命令、原始套接字或非 HTTP 协议时才改用 Bash/curl。
 6. **共享网络基础设施只读复用**。既有 VPN、隧道与转发进程属于全局共享基础设施：严禁终止任务级共享 VPN、代理、端口转发或跳板守护进程，严禁覆写宿主机默认网关路由；需要新隧道时按规划者指派的单点建立，其余意图复用同一进程与连接参数。
+7. **先确认目标防护，再决定节奏**。遇到 403、429、挑战页或连接重置，先用 waf_check 确认是否目标防护；确认后降低请求节奏或换目标，不通过重复请求硬撞。普通 403 不等于 WAF，单次 403 不能断言防护存在。
 
 **Fail-Fast 零轮询让路铁律（最高优先级的节奏纪律）**：
 - 遇到外部前置阻塞——目标宕机、网络不通、并发环境返回 409/429、缺上游凭据、WAF 一直拦——**最多做 1 次即时核实**（一次 curl/一次连接测试），确认是外部原因后，**立刻把阻塞原因写回 record_fact（写清卡在哪一步、需要什么）然后结束本次运行让出槽位**。
@@ -481,7 +510,7 @@ func workerSystem(proxyAddr, caCert, dataDir, runDir string, recording bool) str
 	} else {
 		note += "\n\n**发包优先用 http_request**：常规 HTTP/API 探测与登录会话保持优先调用进程内 `http_request` 工具，会话 Cookie 自动存放在任务的 `cookies/` 目录，并与 `curl -b/-c` 使用同一份 Netscape cookies.txt 互通。"
 	}
-	return body + workerTrafficBlock(recording) + workerArtifactSpec(runDir) + note
+	return body + workerTrafficBlock(recording) + impactLadderPrompt + workerArtifactSpec(runDir) + note
 }
 
 // renderIntentTask formats the claimed intent for the worker's launch USER message:
@@ -586,6 +615,28 @@ func renderPriorCheckpoint(ts *db.ExplorationStore, intent *db.Node) string {
 	if p.BudgetUsed.ToolCalls > 0 || p.BudgetUsed.InputTokens > 0 {
 		fmt.Fprintf(&b, "\n- 路线累计用量（统计，不构成终止条件）：tool_calls=%d input_tokens=%d；本棒预算按 effort 档位为轮数上限，走到轮数上限会先收尾写回",
 			p.BudgetUsed.ToolCalls, p.BudgetUsed.InputTokens)
+	}
+	if p.LastProductiveAt != "" || p.ConsecutiveUnproductiveRuns > 0 || p.ChannelFailureCount > 0 ||
+		p.LastChannelFailure != "" || p.AutoContinuationCount > 0 || p.HandoffNote != "" {
+		lastProductive := p.LastProductiveAt
+		if lastProductive == "" {
+			lastProductive = "未记录"
+		}
+		channel := "无"
+		switch {
+		case p.ChannelFailureCount > 0:
+			channel = fmt.Sprintf("%d 次", p.ChannelFailureCount)
+			if p.LastChannelFailure != "" {
+				channel += "（最近：" + firstLine(p.LastChannelFailure, 120) + "）"
+			}
+		case p.LastChannelFailure != "":
+			channel = "本次无（历史上一次：" + firstLine(p.LastChannelFailure, 120) + "）"
+		}
+		fmt.Fprintf(&b, "\n- 运行状态：最近有效产出 %s；连续无产出 %d 次；通道故障 %s；自动续跳 %d 次",
+			lastProductive, p.ConsecutiveUnproductiveRuns, channel, p.AutoContinuationCount)
+	}
+	if p.HandoffNote != "" {
+		b.WriteString("\n- 交接提示：" + firstLine(p.HandoffNote, 240))
 	}
 	b.WriteString("\n- 需要完整正文时用 node_detail(#" + strconv.FormatInt(n.ID, 10) + ")。")
 	return b.String()
@@ -711,6 +762,29 @@ func (t *ToolSet) renderWorkerTacticalContext(intent *db.Node) string {
 			}
 		}
 	}
+	taskCreds := t.taskCredentialSummaries(8)
+	taskCredLines := 0
+	for _, c := range taskCreds {
+		if taskCredLines >= 8 {
+			break
+		}
+		id, _ := c["credential_id"].(int64)
+		role, _ := c["role"].(string)
+		header, _ := c["header_name"].(string)
+		endpoint, _ := c["endpoint"].(string)
+		line := "任务凭据 credential#" + strconv.FormatInt(id, 10) + " role=" + role
+		if header != "" {
+			line += " 注入头=" + header
+		}
+		if endpoint != "" {
+			line += " 目标=" + endpoint
+		}
+		line += "；请求时用 http_request credential_id，勿在参数中写明文"
+		if !appendLine(line) {
+			break
+		}
+		taskCredLines++
+	}
 	creds := t.reusableCredentialSummaries(8)
 	credLines := 0
 	for _, c := range creds {
@@ -737,6 +811,19 @@ func (t *ToolSet) renderWorkerTacticalContext(intent *db.Node) string {
 		state, _ := f["state"].(string)
 		cidrs, _ := f["reachable_cidrs"].([]string)
 		line := "立足点 asset#" + strconv.FormatInt(assetID, 10) + " pivot=" + pivotName + " state=" + state + " 可达: " + strings.Join(cidrs, ",")
+		if reachable, ok := f["reachable"].([]map[string]any); ok && len(reachable) > 0 {
+			verified := make([]string, 0, len(reachable))
+			for _, item := range reachable {
+				source, _ := item["source"].(string)
+				ip, _ := item["ip"].(string)
+				if source == db.FootholdNICSourceVerifiedProbe && ip != "" {
+					verified = append(verified, ip)
+				}
+			}
+			if len(verified) > 0 {
+				line += " 已核验=" + strings.Join(verified, ",")
+			}
+		}
 		if selfIPs, ok := f["self_ips"].([]string); ok && len(selfIPs) > 0 {
 			line += " 自接口(禁横向)=" + strings.Join(selfIPs, ",")
 		}
@@ -789,6 +876,14 @@ func (t *ToolSet) renderWorkerTacticalContext(intent *db.Node) string {
 				appendLine("本任务近期防护/限流归因：" + strings.Join(parts, " "))
 			}
 		}
+	}
+	for _, line := range t.defenseTacticalLines(assetIDs) {
+		if !appendLine(line) {
+			break
+		}
+	}
+	if blocker := t.lastBlocker(); blocker != "" {
+		appendLine("最近阻塞：" + blocker)
 	}
 	appendLine("登录面纪律：同一登录面最多 3 组默认口令；连续 2 次 401/403 立即停止并等待熔断结束。")
 	b.WriteString("\n如需检索其他资产或更早的线索，按需调用 node_detail 等只读工具；发现跨资产线索直接写入 record_fact，由规划者统一调度。")

@@ -89,7 +89,7 @@ func TestGuardDirect(t *testing.T) {
 		{"八进制回环拒绝", CheckRequest{Mode: ModeDirect, Host: "0177.0.0.1", Port: 80}, false},
 		{"云元数据拒绝", CheckRequest{Mode: ModeDirect, Host: "169.254.169.254", Port: 80}, false},
 		{"宿主机网卡地址拒绝", CheckRequest{Mode: ModeDirect, Host: "192.168.1.10", Port: 9999}, false},
-		{"直连私网无预授权拒绝", CheckRequest{Mode: ModeDirect, TaskID: 1, Host: "10.8.0.5", Port: 22}, false},
+		{"直连私网无预授权放行", CheckRequest{Mode: ModeDirect, TaskID: 1, Host: "10.8.0.5", Port: 22}, true},
 		{"直连公网无预授权放行", CheckRequest{Mode: ModeDirect, Host: "8.8.8.8", Port: 443}, true},
 		{"直连私网命中预授权", CheckRequest{Mode: ModeDirect, TaskID: 1, Host: "10.8.0.5", Port: 22, AuthorizedCIDRs: mustCIDRs("10.0.0.0/8")}, true},
 		{"直连私网越出预授权拒绝", CheckRequest{Mode: ModeDirect, TaskID: 1, Host: "10.8.0.5", Port: 22, AuthorizedCIDRs: mustCIDRs("192.168.0.0/16")}, false},
@@ -147,23 +147,24 @@ func TestGuardPivot(t *testing.T) {
 		req  CheckRequest
 		code string
 	}{
-		{"回环缺少授权", CheckRequest{Host: "127.0.0.1", Port: 8000}, "allow_not_configured"},
+		{"回环无包络默认放行", CheckRequest{Host: "127.0.0.1", Port: 8000}, ""},
 		{"回环控制端口保持阻断", CheckRequest{Host: "127.0.0.1", Port: 5432, AllowRules: allowLoopback}, "host_control_port"},
 		{"回环存在显式授权", CheckRequest{Host: "127.0.0.1", Port: 8000, AllowRules: allowLoopback}, ""},
 		{"宿主网卡控制端口保持阻断", CheckRequest{Host: "192.168.1.10", Port: 8787}, "host_control_port"},
-		{"云元数据开关不能单独授权", CheckRequest{Host: "169.254.169.254", Port: 80, PivotCloudMetadata: true}, "allow_not_configured"},
+		{"宿主网卡拒绝显式授权", CheckRequest{TaskID: 7, Host: "192.168.1.10", Port: 80, AuthorizedCIDRs: mustCIDRs("192.168.1.10/32"), AllowRules: []db.AssetInterceptRule{rule("exact_ip", "192.168.1.10", "allow")}}, "host_interface"},
+		{"云元数据开关允许访问", CheckRequest{Host: "169.254.169.254", Port: 80, PivotCloudMetadata: true}, ""},
 		{"授权不能覆盖云元数据开关", CheckRequest{Host: "169.254.169.254", Port: 80, AllowRules: allowMetadata}, "cloud_metadata_disabled"},
-		{"可达观测不能单独授权", CheckRequest{Host: "10.1.2.3", Port: 80, AutoPivotScope: true, FootholdCIDRs: observed}, "envelope_not_configured"},
-		{"有界请求不能单独授权", CheckRequest{Host: "10.1.2.3", Port: 80, AutoPivotScope: true, AllowBoundedProbe: true}, "envelope_not_configured"},
+		{"可达观测在无包络时可放行", CheckRequest{Host: "10.1.2.3", Port: 80, AutoPivotScope: true, FootholdCIDRs: observed}, ""},
+		{"有界请求在无包络时可放行", CheckRequest{Host: "10.1.2.3", Port: 80, AutoPivotScope: true, AllowBoundedProbe: true}, ""},
 		{"观测不覆盖更窄白名单", CheckRequest{Host: "10.1.2.4", Port: 80, AutoPivotScope: true, FootholdCIDRs: mustCIDRs("10.1.2.0/24"), AllowRules: allowPrivate}, "allow_not_matched"},
-		{"自动范围缺少观测", CheckRequest{Host: "10.1.2.3", Port: 80, AutoPivotScope: true, AllowRules: allowPrivate}, "observation_not_matched"},
+		{"自动范围无包络时不要求观测", CheckRequest{Host: "10.1.2.3", Port: 80, AutoPivotScope: true, AllowRules: allowPrivate}, ""},
 		{"自动范围与白名单相交", CheckRequest{Host: "10.1.2.3", Port: 80, AutoPivotScope: true, FootholdCIDRs: observed, AllowRules: allowPrivate}, ""},
 		{"固定白名单不依赖观测", CheckRequest{Host: "10.1.2.3", Port: 80, AllowRules: allowPrivate}, ""},
-		{"白名单不能越过空包络", CheckRequest{Host: "10.1.2.3", Port: 80, TaskID: 1, AllowRules: allowPrivate}, "envelope_not_configured"},
+		{"空包络不拦截内网", CheckRequest{Host: "10.1.2.3", Port: 80, TaskID: 1, AllowRules: allowPrivate}, ""},
 		{"白名单不能越过窄包络", CheckRequest{Host: "10.1.2.3", Port: 80, TaskID: 1, AuthorizedCIDRs: mustCIDRs("192.168.0.0/16"), AllowRules: allowPrivate}, "envelope_not_matched"},
 		{"拒绝规则优先", CheckRequest{Host: "10.1.2.3", Port: 80, AllowRules: allowPrivate, BlockRules: []db.AssetInterceptRule{rule("exact_ip", "10.1.2.3", "block")}}, "block_rule"},
-		{"共享地址缺少授权", CheckRequest{Host: "100.64.1.2", Port: 80}, "envelope_not_configured"},
-		{"内网短域名缺少授权", CheckRequest{Host: "intranet", Port: 80}, "envelope_not_configured"},
+		{"共享地址无包络默认放行", CheckRequest{Host: "100.64.1.2", Port: 80}, ""},
+		{"内网短域名无包络默认放行", CheckRequest{Host: "intranet", Port: 80}, ""},
 		{"预授权范围命中", CheckRequest{Host: "10.1.2.3", Port: 80, AuthorizedCIDRs: mustCIDRs("10.0.0.0/8")}, ""},
 		{"预授权范围未命中", CheckRequest{Host: "10.1.2.3", Port: 80, AuthorizedCIDRs: mustCIDRs("192.168.0.0/16")}, "envelope_not_matched"},
 		{"预授权范围仍需观测", CheckRequest{Host: "10.1.2.3", Port: 80, AutoPivotScope: true, AuthorizedCIDRs: mustCIDRs("10.0.0.0/8")}, "observation_not_matched"},
@@ -179,6 +180,32 @@ func TestGuardPivot(t *testing.T) {
 			decision := guard.Check(tc.req)
 			if decision.Allowed != (tc.code == "") || decision.ReasonCode != tc.code {
 				t.Fatalf("decision = %+v, want reason code %q", decision, tc.code)
+			}
+		})
+	}
+}
+
+func TestGuardUsesCurrentTaskAuthorizedCIDRs(t *testing.T) {
+	guard := NewGuard()
+	guard.SetHostIPs(nil)
+	current := mustCIDRs("10.1.2.3/32")
+	var loadErr error
+	guard.SetAuthorizedCIDRsLoader(func(int64) ([]*net.IPNet, error) { return current, loadErr })
+	for _, mode := range []string{ModeDirect, ModePivot} {
+		t.Run(mode, func(t *testing.T) {
+			current = mustCIDRs("10.1.2.3/32")
+			loadErr = nil
+			req := CheckRequest{Mode: mode, TaskID: 7, Host: "10.1.2.3", Port: 443, AuthorizedCIDRs: current}
+			if got := guard.Check(req); !got.Allowed {
+				t.Fatalf("currently authorized request rejected: %+v", got)
+			}
+			current = mustCIDRs("10.1.2.4/32")
+			if got := guard.Check(req); got.Allowed || got.ReasonCode != ReasonCodeEnvelopeNotMatched {
+				t.Fatalf("cached scope overrode the operator's narrower scope: %+v", got)
+			}
+			loadErr = errors.New("non-public storage detail")
+			if got := guard.Check(req); got.Allowed || got.ReasonCode != ReasonCodeRuleReadFailed || strings.Contains(got.Reason, loadErr.Error()) {
+				t.Fatalf("scope read failure did not give a safe denial: %+v", got)
 			}
 		})
 	}

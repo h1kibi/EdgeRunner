@@ -35,7 +35,7 @@ func TestNormalizeEffortBackwardCompatible(t *testing.T) {
 }
 
 func TestHighValueProgressEventSet(t *testing.T) {
-	for _, event := range []string{"validated_weakness", "credential_obtained", "privilege_change",
+	for _, event := range []string{"validated_weakness", "credential_obtained", "auth_ok", "privilege_change",
 		"lateral_progress", "objective_milestone", "finding_written"} {
 		if !IsHighValueProgressEvent(event) {
 			t.Fatalf("%s must count as high value", event)

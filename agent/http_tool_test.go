@@ -16,6 +16,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/internal/pivot"
 )
 
 // callHTTPTool invokes http_request and returns the flattened result plus the
@@ -275,6 +278,21 @@ func TestHTTPRequestProxy(t *testing.T) {
 	}
 	if gotAbsURL != target.URL+"/via-proxy" {
 		t.Fatalf("proxy did not receive absolute target URL: %q", gotAbsURL)
+	}
+}
+
+func TestHTTPRequestRejectsNamedSessionWithoutProxy(t *testing.T) {
+	manager := pivot.NewManager(pivot.Config{})
+	t.Cleanup(manager.Shutdown)
+	openTestFootholdSession(t, manager, "p1")
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("request bypassed its selected forwarding session")
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(target.Close)
+	text, isErr, err := callHTTPTool(t, HTTPRequestConfig{Pivots: manager}, fmt.Sprintf(`{"url":%q,"pivot":"p1"}`, target.URL))
+	if err != nil || !isErr || !strings.Contains(text, "已拒绝转发请求") {
+		t.Fatalf("missing proxy: is_error=%t err=%v output=%q", isErr, err, text)
 	}
 }
 
@@ -626,5 +644,54 @@ func TestHTTPRequestHostIdentityExfilHook(t *testing.T) {
 				t.Fatalf("expected hostname exfil hit, got %+v", hits)
 			}
 		}
+	}
+}
+
+func TestHTTPRequestInjectsCredentialHeaderWithoutLeaking(t *testing.T) {
+	const secret = "bench-token-abc123456"
+	var gotHeader string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotHeader = r.Header.Get("X-Custom-Token")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	creds := newFakeCredentialService()
+	cred, err := creds.StoreCandidate(1, db.TaskCredential{
+		Role: "custom_token", HeaderName: "X-Custom-Token", Kind: "token",
+	}, secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := HTTPRequestConfig{TaskID: 1, Credentials: creds}
+	input, _ := json.Marshal(map[string]any{"url": srv.URL, "credential_id": cred.ID})
+	text, isErr, err := callHTTPTool(t, cfg, string(input))
+	if err != nil || isErr {
+		t.Fatalf("credential request failed: err=%v isErr=%v text=%s", err, isErr, text)
+	}
+	if gotHeader != secret {
+		t.Fatalf("header = %q, want injected secret", gotHeader)
+	}
+	if strings.Contains(text, secret) {
+		t.Fatalf("tool output leaked credential: %s", text)
+	}
+
+	redirectInput, _ := json.Marshal(map[string]any{
+		"url": srv.URL + "/redirect", "credential_id": cred.ID, "follow_redirects": true,
+	})
+	if text, isErr, err := callHTTPTool(t, cfg, string(redirectInput)); err != nil || !isErr || !strings.Contains(text, "不能跟随重定向") {
+		t.Fatalf("credential redirect guard = %q isErr=%v err=%v", text, isErr, err)
+	}
+}
+
+func TestResolvedHTTPConfigCarriesTaskCredentials(t *testing.T) {
+	ts := NewToolSet(nil, "")
+	ts.SetTaskID(7)
+	creds := newFakeCredentialService()
+	ts.SetCredentialService(creds)
+	cfg := ts.resolvedHTTPConfig(context.Background())
+	if cfg.Credentials == nil || cfg.TaskID != 7 {
+		t.Fatalf("resolved config = TaskID %d Credentials %v", cfg.TaskID, cfg.Credentials)
 	}
 }

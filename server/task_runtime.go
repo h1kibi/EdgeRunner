@@ -19,13 +19,17 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/config"
 	pgdb "github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/internal/pivot"
 	"github.com/Autumn-27/artex/traffic"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
-const pausedByProxyCode = "paused_by_proxy"
+const (
+	pausedByProxyCode   = "paused_by_proxy"
+	pausedByDefenseCode = "paused_by_defense"
+)
 
 var hostNameOnce = sync.OnceValues(os.Hostname)
 
@@ -124,7 +128,11 @@ func parseProxyAuthTag(h http.Header) (taskID int64, pivotIndex int) {
 }
 
 var descriptionSecretPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`(?i)(BENCHMARK_TOKEN|api[_-]?key|access[_-]?token|secret|password|passwd|token)\s*[:=：]\s*["']?([A-Za-z0-9][A-Za-z0-9._-]{7,})`),
+	// Known credential field names plus explicit HTTP-style custom headers
+	// (X-Auth-Token, X-CUSTOM_TOKEN, ...). The custom-header branch is
+	// case-sensitive so ordinary lowercase metadata such as task_id is not
+	// mistaken for a credential.
+	regexp.MustCompile(`(?i)((?:authorization|bearer|cookie|api[_-]?key|access[_-]?token|secret|password|passwd|token)|(?-i:[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+|X-[A-Za-z0-9_-]+))\s*[:=：]\s*["']?([A-Za-z0-9][A-Za-z0-9._-]{7,})`),
 	regexp.MustCompile(`凭据\s*[:：]?\s*([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})`),
 }
 
@@ -180,7 +188,13 @@ func (m *Manager) rememberDescriptionSecrets(taskID int64, description string) {
 		}
 	}
 	m.descriptionSecrets[taskID] = existing
+	m.invalidateSecretReplacerLocked()
 	m.secretMu.Unlock()
+	for _, value := range found {
+		m.scheduleActivityRedaction(taskID, "desc:"+value, []pgdb.SecretReplacement{{
+			Find: value, Replace: "[REDACTED]",
+		}})
+	}
 }
 
 func (m *Manager) rememberTaskSecret(taskID, credID int64, secret string) {
@@ -199,7 +213,95 @@ func (m *Manager) rememberTaskSecret(taskID, credID int64, secret string) {
 		m.knownSecrets[taskID] = make(map[int64]string)
 	}
 	m.knownSecrets[taskID][credID] = trimmed
+	m.invalidateSecretReplacerLocked()
 	m.secretMu.Unlock()
+	m.scheduleActivityRedaction(taskID, fmt.Sprintf("cred:%d", credID), []pgdb.SecretReplacement{{
+		Find: trimmed, Replace: fmt.Sprintf("credential:%d", credID),
+	}})
+}
+
+type activityRedactionJob struct {
+	taskID       int64
+	key          string
+	replacements []pgdb.SecretReplacement
+	attempts     int
+}
+
+const (
+	activityRedactionQueueSize = 128
+	activityRedactionMaxRetry  = 5
+)
+
+func (m *Manager) ensureRedactionWorker() {
+	m.redactionOnce.Do(func() {
+		m.redactionQueue = make(chan activityRedactionJob, activityRedactionQueueSize)
+		go m.redactionWorker()
+	})
+}
+
+func (m *Manager) redactionWorker() {
+	for job := range m.redactionQueue {
+		if m.pg == nil {
+			m.activityRedaction.Delete(job.key)
+			continue
+		}
+		activityUpdated, activityErr := m.pg.RedactActivitySecrets(job.taskID, job.replacements)
+		llmUpdated, llmErr := m.pg.RedactLLMRecordSecrets(job.taskID, job.replacements)
+		if activityErr != nil || llmErr != nil {
+			if activityErr != nil {
+				log.Printf("[redaction] task %d 历史步骤清洗失败（第 %d 次）: %v", job.taskID, job.attempts+1, activityErr)
+			}
+			if llmErr != nil {
+				log.Printf("[redaction] task %d LLM 记录清洗失败（第 %d 次）: %v", job.taskID, job.attempts+1, llmErr)
+			}
+			job.attempts++
+			delay := time.Duration(1<<min(job.attempts, 5)) * time.Second
+			if job.attempts > activityRedactionMaxRetry {
+				delay = time.Minute
+			}
+			time.AfterFunc(delay, func() { m.enqueueRedactionJob(job) })
+			continue
+		}
+		if activityUpdated > 0 || llmUpdated > 0 {
+			log.Printf("[redaction] task %d 已清洗 %d 条历史步骤、%d 条 LLM 记录", job.taskID, activityUpdated, llmUpdated)
+		}
+	}
+}
+
+// enqueueRedactionJob keeps a job alive when the bounded queue is saturated.
+// The dedupe key remains set until the job is accepted or retries are exhausted,
+// so a queue spike can no longer silently drop a secret scrub.
+func (m *Manager) enqueueRedactionJob(job activityRedactionJob) {
+	m.ensureRedactionWorker()
+	select {
+	case m.redactionQueue <- job:
+		return
+	default:
+	}
+	if job.attempts >= activityRedactionMaxRetry {
+		job.attempts++
+		log.Printf("[redaction] task %d 历史步骤清洗队列持续拥塞，继续退避等待", job.taskID)
+		time.AfterFunc(time.Minute, func() { m.enqueueRedactionJob(job) })
+		return
+	}
+	log.Printf("[redaction] task %d 历史步骤清洗队列已满，第 %d 次重试入队", job.taskID, job.attempts+1)
+	job.attempts++
+	delay := time.Duration(job.attempts) * time.Second
+	time.AfterFunc(delay, func() { m.enqueueRedactionJob(job) })
+}
+
+// scheduleActivityRedaction queues one bounded, idempotent scrub of a task's
+// historical activity rows for a newly registered secret. The write path already
+// redacts new rows; this catches rows written before the secret was known.
+func (m *Manager) scheduleActivityRedaction(taskID int64, key string, replacements []pgdb.SecretReplacement) {
+	if m == nil || m.pg == nil || taskID <= 0 || len(replacements) == 0 {
+		return
+	}
+	dedupe := fmt.Sprintf("%d:%s", taskID, key)
+	if _, loaded := m.activityRedaction.LoadOrStore(dedupe, true); loaded {
+		return
+	}
+	m.enqueueRedactionJob(activityRedactionJob{taskID: taskID, key: dedupe, replacements: replacements})
 }
 
 func (m *Manager) forgetTaskSecret(taskID, credID int64) {
@@ -210,6 +312,7 @@ func (m *Manager) forgetTaskSecret(taskID, credID int64) {
 	if byCred := m.knownSecrets[taskID]; byCred != nil {
 		delete(byCred, credID)
 	}
+	m.invalidateSecretReplacerLocked()
 	m.secretMu.Unlock()
 }
 
@@ -221,32 +324,37 @@ func (m *Manager) forgetTaskSecrets(taskID int64) {
 	delete(m.knownSecrets, taskID)
 	delete(m.secretsLoaded, taskID)
 	delete(m.descriptionSecrets, taskID)
+	m.invalidateSecretReplacerLocked()
 	m.secretMu.Unlock()
 }
 
-func (m *Manager) ensureTaskSecretsLoaded(taskID int64) {
+func (m *Manager) ensureTaskSecretsLoaded(taskID int64) error {
 	if m == nil || m.pg == nil || m.vault == nil || taskID <= 0 {
-		return
+		return errors.New("脱敏所需的任务凭据存储不可用")
 	}
 	m.secretMu.RLock()
 	loaded := m.secretsLoaded[taskID]
 	m.secretMu.RUnlock()
 	if loaded {
-		return
+		return nil
 	}
-	items, err := m.pg.ListTaskCredentials(taskID)
+	return m.loadTaskSecrets(taskID)
+}
+
+// Archives always validate persisted credentials before publishing a copy.
+func (m *Manager) loadTaskSecrets(taskID int64) error {
+	if m == nil || m.pg == nil || m.vault == nil || taskID <= 0 {
+		return errors.New("脱敏所需的任务凭据存储不可用")
+	}
+	items, err := m.pg.TaskCredentialCiphertexts(taskID)
 	if err != nil {
-		return
+		return errors.New("脱敏所需的任务凭据读取失败")
 	}
 	found := make(map[int64]string, len(items))
 	for _, item := range items {
-		full, gerr := m.pg.GetTaskCredential(taskID, item.ID)
-		if gerr != nil || full == nil || len(full.SecretCipher) == 0 {
-			continue
-		}
-		plain, derr := m.vault.Decrypt(taskID, full.SecretCipher)
-		if derr != nil {
-			continue
+		plain, err := m.vault.Decrypt(taskID, item.Ciphertext)
+		if err != nil {
+			return fmt.Errorf("脱敏所需的任务凭据 #%d 无法解密", item.ID)
 		}
 		s := strings.TrimSpace(string(plain))
 		if len(s) >= 4 {
@@ -267,56 +375,105 @@ func (m *Manager) ensureTaskSecretsLoaded(taskID int64) {
 		m.knownSecrets[taskID][id] = val
 	}
 	m.secretsLoaded[taskID] = true
+	m.invalidateSecretReplacerLocked()
 	m.secretMu.Unlock()
+	for id, value := range found {
+		m.scheduleActivityRedaction(taskID, fmt.Sprintf("cred:%d", id), []pgdb.SecretReplacement{{
+			Find: value, Replace: fmt.Sprintf("credential:%d", id),
+		}})
+	}
+	return nil
+}
+
+func (m *Manager) invalidateSecretReplacerLocked() {
+	m.secretReplacer = nil
+	m.secretReplacerReady = false
+}
+
+// buildSecretReplacerLocked merges credentials and description tokens into one
+// longest-match replacer. Callers must hold secretMu for writing.
+//
+// Identical values prefer the description mask over a credential reference, and
+// repeated credential values keep the smallest credential ID. Longer secrets
+// come first so a credential that is a prefix of a description token cannot
+// consume the token and leave its tail behind.
+func (m *Manager) buildSecretReplacerLocked() *strings.Replacer {
+	type entry struct {
+		secret      string
+		replacement string
+	}
+	descriptions := make(map[string]bool)
+	for _, values := range m.descriptionSecrets {
+		for _, value := range values {
+			if value != "" {
+				descriptions[value] = true
+			}
+		}
+	}
+	credentials := make(map[string]int64)
+	for _, byCred := range m.knownSecrets {
+		for credID, secret := range byCred {
+			if secret == "" || descriptions[secret] {
+				continue
+			}
+			if current, ok := credentials[secret]; !ok || credID < current {
+				credentials[secret] = credID
+			}
+		}
+	}
+	entries := make([]entry, 0, len(descriptions)+len(credentials))
+	for secret := range descriptions {
+		entries = append(entries, entry{secret: secret, replacement: "[REDACTED]"})
+	}
+	for secret, credID := range credentials {
+		entries = append(entries, entry{secret: secret, replacement: fmt.Sprintf("credential:%d", credID)})
+	}
+	if len(entries) == 0 {
+		return nil
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if len(entries[i].secret) != len(entries[j].secret) {
+			return len(entries[i].secret) > len(entries[j].secret)
+		}
+		return entries[i].secret < entries[j].secret
+	})
+	pairs := make([]string, 0, len(entries)*2)
+	for _, e := range entries {
+		pairs = append(pairs, e.secret, e.replacement)
+	}
+	return strings.NewReplacer(pairs...)
 }
 
 func (m *Manager) redactKnownSecrets(text string) string {
 	if m == nil || text == "" {
 		return text
 	}
-	type pair struct {
-		credID int64
-		secret string
-	}
 	m.secretMu.RLock()
-	var pairs []pair
-	for _, byCred := range m.knownSecrets {
-		for cid, sec := range byCred {
-			if sec != "" {
-				pairs = append(pairs, pair{credID: cid, secret: sec})
-			}
-		}
-	}
-	descriptionValues := make([]string, 0)
-	for _, values := range m.descriptionSecrets {
-		descriptionValues = append(descriptionValues, values...)
-	}
+	ready, replacer := m.secretReplacerReady, m.secretReplacer
 	m.secretMu.RUnlock()
-	if len(pairs) == 0 && len(descriptionValues) == 0 {
+	if !ready {
+		m.secretMu.Lock()
+		if !m.secretReplacerReady {
+			m.secretReplacer = m.buildSecretReplacerLocked()
+			m.secretReplacerReady = true
+		}
+		replacer = m.secretReplacer
+		m.secretMu.Unlock()
+	}
+	if replacer == nil {
 		return text
 	}
-	sort.Slice(pairs, func(i, j int) bool {
-		if len(pairs[i].secret) != len(pairs[j].secret) {
-			return len(pairs[i].secret) > len(pairs[j].secret)
-		}
-		return pairs[i].credID < pairs[j].credID
-	})
-	out := text
-	for _, p := range pairs {
-		if strings.Contains(out, p.secret) {
-			out = strings.ReplaceAll(out, p.secret, fmt.Sprintf("credential:%d", p.credID))
-		}
-	}
-	sort.Slice(descriptionValues, func(i, j int) bool { return len(descriptionValues[i]) > len(descriptionValues[j]) })
-	for _, secret := range descriptionValues {
-		if strings.Contains(out, secret) {
-			out = strings.ReplaceAll(out, secret, "[REDACTED]")
-		}
-	}
-	return out
+	return replacer.Replace(text)
 }
 
 func (m *Manager) rawTrafficRecorder() agent.RawTrafficRecorder {
+	if m == nil || m.traffic == nil {
+		return nil
+	}
+	return m.traffic
+}
+
+func (m *Manager) trafficEvidenceReader() agent.TrafficEvidenceReader {
 	if m == nil || m.traffic == nil {
 		return nil
 	}
@@ -335,7 +492,6 @@ func (m *Manager) buildPivotConfig(t *Task, taskID int64) pivot.Config {
 		autoPivotScope = snap.AutoPivotScope
 		pivotCloudMeta = snap.PivotCloudMetadata
 	}
-	var footholdCIDRs, authorizedCIDRs []*net.IPNet
 	if m != nil && m.pg != nil && taskID > 0 {
 		// A newly-created manager has no live sessions. Active ledger rows are
 		// therefore leftovers from a previous process or a closed task and must
@@ -343,17 +499,15 @@ func (m *Manager) buildPivotConfig(t *Task, taskID int64) pivot.Config {
 		if _, err := m.pg.MarkTaskFootholdsLostExcept(taskID, nil, "跳板管理器未恢复对应会话"); err != nil {
 			log.Printf("[egress] 清理僵尸立足点失败 task_id=%d: %v", taskID, err)
 		}
-		footholdCIDRs, _ = m.pg.ListActiveFootholdCIDRs(taskID, "")
-		authorizedCIDRs, _ = m.pg.ListTaskAuthorizedCIDRs(taskID)
 	}
 	creds := m.credService()
+	idleTimeout := config.Load().PivotIdleTimeout()
 	return pivot.Config{
 		TaskID:             taskID,
 		Guard:              m.egressGuard,
 		AutoPivotScope:     autoPivotScope,
 		PivotCloudMetadata: pivotCloudMeta,
-		FootholdCIDRs:      footholdCIDRs,
-		AuthorizedCIDRs:    authorizedCIDRs,
+		IdleTimeout:        idleTimeout,
 		HostKeys:           m.pivotHostKeys,
 		CredentialLoader: func(_ context.Context, credID int64) (pivot.Auth, error) {
 			if creds == nil {
@@ -378,10 +532,18 @@ func (m *Manager) buildPivotConfig(t *Task, taskID int64) pivot.Config {
 		OnDegraded: func(sess pivot.Session) {
 			m.notifyPivotDegraded(taskID, sess)
 		},
-		OnClosed: func(name, reason string) {
-			if m.pg != nil && taskID > 0 {
-				_ = m.pg.UpdateTaskFootholdState(taskID, name, "lost", "会话已关闭："+reason)
+		OnClosed: func(name string, epoch int64, reason string) error {
+			if m.pg == nil || taskID <= 0 {
+				return nil
 			}
+			state := "lost"
+			if reason == pivot.CloseReasonIdleTimeout {
+				state = "expired"
+			}
+			if _, err := m.pg.UpdateTaskFootholdState(taskID, name, epoch, state, "会话已关闭："+reason); err != nil {
+				return errors.New("转发会话已关闭，但立足点状态写入失败")
+			}
+			return nil
 		},
 	}
 }
@@ -390,8 +552,10 @@ func (m *Manager) notifyPivotDegraded(taskID int64, sess pivot.Session) {
 	if m == nil {
 		return
 	}
-	if m.pg != nil && taskID > 0 && sess.Name != "" {
-		_ = m.pg.UpdateTaskFootholdState(taskID, sess.Name, "degraded", "连续传输故障达到阈值")
+	if m.pg != nil && taskID > 0 && sess.Name != "" && !sess.StartedAt.IsZero() {
+		if _, err := m.pg.UpdateTaskFootholdState(taskID, sess.Name, sess.StartedAt.UnixNano(), "degraded", "连续传输故障达到阈值"); err != nil {
+			log.Printf("[pivot] task_id=%d session_id=%d: 立足点降级状态写入失败", taskID, sess.ID)
+		}
 	}
 	m.degradedMu.RLock()
 	fn := m.onPivotDegraded
@@ -414,12 +578,7 @@ func (m *Manager) refreshTaskPivotPolicy(taskID int64) {
 		return
 	}
 	snap := t.lifecycleSnapshot()
-	var footholdCIDRs, authorizedCIDRs []*net.IPNet
-	if m.pg != nil {
-		footholdCIDRs, _ = m.pg.ListActiveFootholdCIDRs(taskID, "")
-		authorizedCIDRs, _ = m.pg.ListTaskAuthorizedCIDRs(taskID)
-	}
-	pm.UpdateScope(snap.AutoPivotScope, snap.PivotCloudMetadata, footholdCIDRs, authorizedCIDRs)
+	pm.UpdateScope(snap.AutoPivotScope, snap.PivotCloudMetadata)
 }
 
 func (m *Manager) attachTaskRuntime(t *Task) {
@@ -439,16 +598,22 @@ func (m *Manager) taskRuntimeFor(_ context.Context, taskID int64) agent.TaskRunt
 		return agent.TaskRuntimeServices{}
 	}
 	if taskID > 0 {
-		m.ensureTaskSecretsLoaded(taskID)
+		if err := m.ensureTaskSecretsLoaded(taskID); err != nil {
+			log.Printf("[redaction] task %d: %v", taskID, err)
+		}
 	}
 	svc := agent.TaskRuntimeServices{
-		Credentials: m.credService(),
-		Footholds:   m.footholdStore(),
-		Egress:      m.egressGuard,
-		AuthLimiter: m.authLimiter,
-		RawTraffic:  m.rawTrafficRecorder(),
-		Listeners:   m.listeners,
-		OnHTTPExfil: m.httpExfilRecorder(taskID),
+		Credentials:            m.credService(),
+		Footholds:              m.footholdStore(),
+		Egress:                 m.egressGuard,
+		AuthLimiter:            m.authLimiter,
+		RawTraffic:             m.rawTrafficRecorder(),
+		TrafficEvidence:        m.trafficEvidenceReader(),
+		Listeners:              m.listeners,
+		OnHTTPExfil:            m.httpExfilRecorder(taskID),
+		CredentialAttemptLimit: m.credentialPolicy.MaxAttemptsPerTarget,
+		OpenIntentCap:          2 * m.Workers(),
+		ServiceDefenses:        m.serviceDefenses,
 	}
 	if t, ok := m.Task(strconv.FormatInt(taskID, 10)); ok && t != nil && t.Guard != nil {
 		svc.GuardAttributions = t.Guard.Attributions
@@ -457,20 +622,9 @@ func (m *Manager) taskRuntimeFor(_ context.Context, taskID int64) agent.TaskRunt
 		return svc
 	}
 	if t, ok := m.Task(strconv.FormatInt(taskID, 10)); ok && t != nil {
-		m.refreshTaskPivotPolicy(taskID)
 		snap := t.lifecycleSnapshot()
 		svc.AutoPivotScope = snap.AutoPivotScope
 		svc.PivotCloudMetadata = snap.PivotCloudMetadata
-		if snap.AutoPivotScope && m.pg != nil {
-			if _, warned := m.authorizedCIDRWarned.Load(taskID); !warned {
-				if cidrs, err := m.pg.ListTaskAuthorizedCIDRs(taskID); err == nil {
-					m.authorizedCIDRWarned.Store(taskID, true)
-					if len(cidrs) == 0 {
-						log.Printf("[egress] WARN task %d auto_pivot_scope 已开启但未配置预授权内网范围，请在任务详情设置", taskID)
-					}
-				}
-			}
-		}
 		svc.Pivots = t.PivotManager()
 		if t.TimeoutSeconds > 0 {
 			total := float64(t.TimeoutSeconds)
@@ -502,20 +656,14 @@ func (m *Manager) resolvePivotUpstream(taskID, _ int64, pivotIndex int) (*url.UR
 	if pm == nil {
 		return nil, fmt.Errorf("任务 %d 未启用跳板管理器", taskID)
 	}
-	for _, snap := range pm.List() {
-		if snap.Index != pivotIndex {
-			continue
-		}
-		if !snap.Healthy {
-			return nil, fmt.Errorf("跳板 %s 当前不健康", snap.Name)
-		}
-		live, exists := pm.Get(snap.Name)
-		if !exists || live == nil {
-			return nil, fmt.Errorf("跳板 %s 已关闭", snap.Name)
-		}
-		return url.Parse(live.InternalProxyURL())
+	session := pm.GetByIndex(pivotIndex)
+	if session == nil {
+		return nil, fmt.Errorf("任务 %d 的跳板 #%d 不存在", taskID, pivotIndex)
 	}
-	return nil, fmt.Errorf("任务 %d 的跳板 #%d 不存在", taskID, pivotIndex)
+	if !session.IsHealthy() {
+		return nil, fmt.Errorf("跳板 %s 当前不健康", session.Name)
+	}
+	return url.Parse(session.InternalProxyURL())
 }
 
 func (m *Manager) activePivotIndexForIntent(t *Task, intentID int64) int {
@@ -763,6 +911,10 @@ ORDER BY id DESC LIMIT 20`, explorationID, ref)
 	return out
 }
 
+func defensePolicyFromConfig(p config.DefensePolicy) agent.ServiceDefensePolicy {
+	return agent.ServiceDefensePolicy{RequestInterval: p.RequestInterval, PreflightTTL: p.PreflightTTL}
+}
+
 func newPausedByProxyCause(pivotName string) error {
 	return agent.Causef(pausedByProxyCode, "跳板通道连续故障，暂停意图",
 		"跳板 %s 连续传输故障达到阈值，暂停绑定该跳板的意图并保留检查点", pivotName)
@@ -771,6 +923,43 @@ func newPausedByProxyCause(pivotName string) error {
 func isPausedByProxyCause(err error) bool {
 	var ac *agent.AbortCause
 	return errors.As(err, &ac) && ac.Code == pausedByProxyCode
+}
+
+func isPausedByDefenseCause(err error) bool {
+	var ac *agent.AbortCause
+	return errors.As(err, &ac) && ac.Code == pausedByDefenseCode
+}
+
+// pauseIntentByDefense cancels only the current intent's run. The engine's
+// settlement branch persists the paused state and the reason, so other intents
+// on the same task keep running.
+func (e *Engine) pauseIntentByDefense(taskID, intentID int64, reason string) error {
+	if e == nil || intentID <= 0 {
+		return nil
+	}
+	taskStr := strconv.FormatInt(taskID, 10)
+	e.workMu.Lock()
+	run := e.work[intentID]
+	e.workMu.Unlock()
+	if run == nil || (taskID > 0 && run.taskID != taskStr) {
+		return nil
+	}
+	run.cancel(agent.Causef(pausedByDefenseCode, "目标持续封禁，暂停意图", "%s", reason))
+	return nil
+}
+
+func pauseIntentForDefense(store *pgdb.ExplorationStore, intentID int64, reason string) error {
+	if store == nil {
+		return errors.New("exploration store unavailable")
+	}
+	changed, err := store.PauseIntentByDefense(intentID, reason)
+	if err != nil {
+		return err
+	}
+	if !changed {
+		return fmt.Errorf("%w: intent %d is no longer running", pgdb.ErrIntentStateConflict, intentID)
+	}
+	return nil
 }
 
 func pauseIntentByProxy(store *pgdb.ExplorationStore, intentID int64) error {

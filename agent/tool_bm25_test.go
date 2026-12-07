@@ -2,7 +2,6 @@ package agent
 
 import (
 	"encoding/json"
-	"net"
 	"strings"
 	"testing"
 
@@ -110,15 +109,14 @@ type stubFootholds struct {
 func (s stubFootholds) UpsertTaskFoothold(in db.TaskFoothold) (db.TaskFoothold, error) {
 	return in, nil
 }
-func (s stubFootholds) ListTaskFootholds(int64) ([]db.TaskFoothold, error)          { return s.rows, nil }
-func (s stubFootholds) UpdateTaskFootholdState(int64, string, string, string) error { return nil }
+func (s stubFootholds) ListTaskFootholds(int64) ([]db.TaskFoothold, error) { return s.rows, nil }
+func (s stubFootholds) UpdateTaskFootholdState(int64, string, int64, string, string) (bool, error) {
+	return false, nil
+}
 func (s stubFootholds) SupersedeTaskFootholdsForAsset(int64, int64, string, string) (int64, error) {
 	return 0, nil
 }
-func (s stubFootholds) AppendFootholdProbedCIDR(int64, string, string) error        { return nil }
-func (s stubFootholds) ListActiveFootholdCIDRs(int64, string) ([]*net.IPNet, error) {
-	return nil, nil
-}
+func (s stubFootholds) AppendFootholdProbedCIDR(int64, string, int64, string) error { return nil }
 
 func TestWorkerIntranetMountingFollowsTaskState(t *testing.T) {
 	web := &db.Node{ID: 201, Kind: db.KindIntent, Payload: json.RawMessage(`{"summary":"检查评论页反射型 XSS"}`)}

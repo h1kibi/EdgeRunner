@@ -24,9 +24,9 @@ func newFootholdCredentialTestTask(t *testing.T, d *DB, label string) (*Task, in
 	return task, assetID
 }
 
-func activeCIDRStrings(t *testing.T, d *DB, taskID int64, pivot string) []string {
+func verifiedCIDRStrings(t *testing.T, d *DB, taskID int64, pivot string, epoch int64) []string {
 	t.Helper()
-	networks, err := d.ListActiveFootholdCIDRs(taskID, pivot)
+	networks, err := d.ListVerifiedFootholdCIDRs(taskID, pivot, epoch)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -48,10 +48,16 @@ func TestMarkTaskFootholdsLostExcept(t *testing.T) {
 	for _, name := range []string{"live-pivot", "stale-pivot"} {
 		if _, err := d.UpsertTaskFoothold(TaskFoothold{
 			TaskID: task.ID, AssetID: assetID, Kind: "ssh", Privilege: "user", PivotName: name,
-			InternalNICs: []InternalNIC{{CIDR: "10.1.0.7/32", Source: "probed"}},
+			InstanceEpoch: 1,
 		}); err != nil {
 			t.Fatal(err)
 		}
+		if err := d.AppendFootholdProbedCIDR(task.ID, name, 1, "10.1.0.7/32"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if changed, err := d.UpdateTaskFootholdState(task.ID, "stale-pivot", 1, "degraded", "unstable"); err != nil || !changed {
+		t.Fatalf("degrade stale session: changed=%v err=%v", changed, err)
 	}
 	n, err := d.MarkTaskFootholdsLostExcept(task.ID, []string{"live-pivot"}, "process restart")
 	if err != nil || n != 1 {
@@ -68,12 +74,11 @@ func TestMarkTaskFootholdsLostExcept(t *testing.T) {
 	if state["live-pivot"] != "active" || state["stale-pivot"] != "lost" {
 		t.Fatalf("unexpected states: %+v", state)
 	}
-	active, err := d.ListActiveFootholdCIDRs(task.ID, "")
-	if err != nil {
-		t.Fatal(err)
+	if got := verifiedCIDRStrings(t, d, task.ID, "live-pivot", 1); len(got) != 1 || got[0] != "10.1.0.7/32" {
+		t.Fatalf("live session lost its observation: %v", got)
 	}
-	if len(active) != 1 || active[0].String() != "10.1.0.7/32" {
-		t.Fatalf("stale CIDR still active: %v", active)
+	if got := verifiedCIDRStrings(t, d, task.ID, "stale-pivot", 1); len(got) != 0 {
+		t.Fatalf("stale session still contributes observations: %v", got)
 	}
 }
 
@@ -92,8 +97,8 @@ func TestUpsertTaskFootholdReactivatesSameName(t *testing.T) {
 	if _, err := d.UpsertTaskFoothold(in); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.UpdateTaskFootholdState(task.ID, "same", "lost", "test"); err != nil {
-		t.Fatal(err)
+	if changed, err := d.UpdateTaskFootholdState(task.ID, "same", 0, "lost", "test"); err != nil || !changed {
+		t.Fatalf("revoke legacy session: changed=%v err=%v", changed, err)
 	}
 	in.State = "active"
 	got, err := d.UpsertTaskFoothold(in)
@@ -115,20 +120,46 @@ func TestSamePivotNameKeepsSupersededInstance(t *testing.T) {
 	defer d.DeleteTask(task.ID)
 	base := TaskFoothold{
 		TaskID: task.ID, AssetID: assetID, Kind: "ssh", Privilege: "user", PivotName: "same",
-		InternalNICs: []InternalNIC{{CIDR: "10.1.0.7/32", Source: "probed"}},
-		State:        "active", InstanceEpoch: 1, EntryFingerprint: "old",
+		State: "active", InstanceEpoch: 1, EntryFingerprint: "old",
 	}
-	if _, err := d.UpsertTaskFoothold(base); err != nil {
+	previous, err := d.UpsertTaskFoothold(base)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.SupersedeTaskFootholdsForAsset(task.ID, assetID, "same", "new"); err != nil {
+	if err := d.AppendFootholdProbedCIDR(task.ID, "same", 1, "10.1.0.7/32"); err != nil {
 		t.Fatal(err)
 	}
 	next := base
 	next.InstanceEpoch = 2
-	next.EntryFingerprint = "new"
 	if _, err := d.UpsertTaskFoothold(next); err != nil {
 		t.Fatal(err)
+	}
+	for _, epoch := range []int64{1, 2} {
+		if got := verifiedCIDRStrings(t, d, task.ID, "same", epoch); len(got) != 0 {
+			t.Fatalf("epoch %d inherited the old observation: %v", epoch, got)
+		}
+	}
+	if err := d.AppendFootholdProbedCIDR(task.ID, "same", 1, "10.1.0.8/32"); err == nil {
+		t.Fatal("a completed probe from the previous session was accepted")
+	}
+	base.ID = previous.ID
+	if _, err := d.UpsertTaskFoothold(base); err == nil {
+		t.Fatal("a report from the previous session was accepted")
+	}
+	const currentCIDR = "10.1.0.9/32"
+	if err := d.AppendFootholdProbedCIDR(task.ID, "same", 2, currentCIDR); err != nil {
+		t.Fatal(err)
+	}
+	for _, stale := range []struct {
+		epoch int64
+		state string
+	}{{1, "lost"}, {1, "degraded"}, {0, "lost"}} {
+		if changed, err := d.UpdateTaskFootholdState(task.ID, "same", stale.epoch, stale.state, "stale event"); err != nil || changed {
+			t.Fatalf("stale %s for epoch %d: changed=%v err=%v", stale.state, stale.epoch, changed, err)
+		}
+	}
+	if got := verifiedCIDRStrings(t, d, task.ID, "same", 2); len(got) != 1 || got[0] != currentCIDR {
+		t.Fatalf("stale notifications revoked the current session: %v", got)
 	}
 	rows, err := d.ListTaskFootholds(task.ID)
 	if err != nil {
@@ -140,6 +171,24 @@ func TestSamePivotNameKeepsSupersededInstance(t *testing.T) {
 	}
 	if states["superseded"] != 1 || states["active"] != 1 {
 		t.Fatalf("same-name history = %+v rows=%+v", states, rows)
+	}
+	if changed, err := d.UpdateTaskFootholdState(task.ID, "same", 2, "expired", "idle timeout"); err != nil || !changed {
+		t.Fatalf("expire current session: changed=%v err=%v", changed, err)
+	}
+	if changed, err := d.UpdateTaskFootholdState(task.ID, "same", 2, "expired", "idle timeout"); err != nil || changed {
+		t.Fatalf("repeat expiration: changed=%v err=%v", changed, err)
+	}
+	rows, err = d.ListTaskFootholds(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range rows {
+		if row.InstanceEpoch == 2 && (row.State != "expired" || len(row.InternalNICs) != 1 || row.InternalNICs[0].CIDR != currentCIDR) {
+			t.Fatalf("expiration did not preserve history: %+v", row)
+		}
+	}
+	if got := verifiedCIDRStrings(t, d, task.ID, "same", 2); len(got) != 0 {
+		t.Fatalf("expired session retained verified scope: %v", got)
 	}
 }
 
@@ -154,6 +203,7 @@ func TestTaskFootholdLifecycle(t *testing.T) {
 
 	f, err := d.UpsertTaskFoothold(TaskFoothold{
 		TaskID: task.ID, AssetID: assetID, Kind: "ssh", Privilege: "user", PivotName: "pivot-a",
+		InstanceEpoch: 1,
 		InternalNICs: []InternalNIC{
 			{Iface: "eth0", CIDR: "172.18.0.0/16", IP: "172.18.0.4", Source: "direct"},
 		},
@@ -202,8 +252,8 @@ func TestTaskFootholdLifecycle(t *testing.T) {
 		`[{"cidr":"10.1.0.0/16","source":"probed"},{"cidr":"10.1.0.8/32"}]`, f.ID); err != nil {
 		t.Fatal(err)
 	}
-	if got := activeCIDRStrings(t, d, task.ID, "pivot-a"); len(got) != 1 || got[0] != "10.1.0.7/32" {
-		t.Fatalf("only a host observation with provenance may contribute: %v", got)
+	if got := verifiedCIDRStrings(t, d, task.ID, "pivot-a", 1); len(got) != 0 {
+		t.Fatalf("unverified observations contributed to authorization: %v", got)
 	}
 
 	for _, nic := range []InternalNIC{
@@ -235,37 +285,38 @@ func TestTaskFootholdLifecycle(t *testing.T) {
 		}
 	}
 
-	if err := d.AppendFootholdProbedCIDR(task.ID, "pivot-a", "192.168.50.0/24"); err == nil {
+	if err := d.AppendFootholdProbedCIDR(task.ID, "pivot-a", 1, "192.168.50.0/24"); err == nil {
 		t.Fatal("accepted a subnet as one observed host")
 	}
 
-	if err := d.AppendFootholdProbedCIDR(task.ID, "pivot-a", "192.168.50.7/32"); err != nil {
+	if err := d.AppendFootholdProbedCIDR(task.ID, "pivot-a", 1, "192.168.50.7/32"); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.AppendFootholdProbedCIDR(task.ID, "pivot-a", "192.168.50.7/32"); err != nil {
+	if err := d.AppendFootholdProbedCIDR(task.ID, "pivot-a", 1, "192.168.50.7/32"); err != nil {
 		t.Fatal(err)
 	}
-	if got := activeCIDRStrings(t, d, task.ID, "pivot-a"); len(got) != 2 || got[0] != "10.1.0.7/32" || got[1] != "192.168.50.7/32" {
-		t.Fatalf("want two distinct host observations, got %v", got)
+	if got := verifiedCIDRStrings(t, d, task.ID, "pivot-a", 1); len(got) != 1 || got[0] != "192.168.50.7/32" {
+		t.Fatalf("expected a single verified observation, got %v", got)
 	}
-	if err := d.UpdateTaskFootholdState(task.ID, "pivot-a", "degraded", "unstable"); err != nil {
-		t.Fatal(err)
+	if changed, err := d.UpdateTaskFootholdState(task.ID, "pivot-a", 1, "degraded", "unstable"); err != nil || !changed {
+		t.Fatalf("degrade current session: changed=%v err=%v", changed, err)
 	}
-	if got := activeCIDRStrings(t, d, task.ID, "pivot-a"); len(got) != 0 {
+	if got := verifiedCIDRStrings(t, d, task.ID, "pivot-a", 1); len(got) != 0 {
 		t.Fatalf("degraded foothold still contributes cidrs: %v", got)
 	}
-	if err := d.UpdateTaskFootholdState(task.ID, "pivot-a", "bogus", ""); err == nil {
+	if _, err := d.UpdateTaskFootholdState(task.ID, "pivot-a", 1, "bogus", ""); err == nil {
 		t.Fatal("accepted unknown foothold state")
 	}
-	if err := d.UpdateTaskFootholdState(task.ID, "missing", "active", ""); err == nil {
-		t.Fatal("updated a missing foothold")
+	if changed, err := d.UpdateTaskFootholdState(task.ID, "missing", 1, "active", ""); err != nil || changed {
+		t.Fatalf("missing session: changed=%v err=%v", changed, err)
 	}
-	if err := d.AppendFootholdProbedCIDR(task.ID, "missing", "192.168.1.8/32"); err == nil {
+	if err := d.AppendFootholdProbedCIDR(task.ID, "missing", 1, "192.168.1.8/32"); err == nil {
 		t.Fatal("appended a cidr to a missing foothold")
 	}
 
 	list, err := d.ListTaskFootholds(task.ID)
-	if err != nil || len(list) != 1 || list[0].HealthNote != "unstable" {
+	if err != nil || len(list) != 1 || list[0].HealthNote != "unstable" ||
+		list[0].LastVerifiedAt == nil || f.LastVerifiedAt == nil || !list[0].LastVerifiedAt.Equal(*f.LastVerifiedAt) {
 		t.Fatalf("list = %+v, %v", list, err)
 	}
 }
@@ -424,22 +475,45 @@ func TestFootholdCredentialArchiveRestore(t *testing.T) {
 	if err := d.EnsureLLMUsageTable(); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"current", "legacy", "legacy-columns"} {
+	for _, name := range []string{"current", "legacy", "legacy-columns", "legacy-orphan", "shared", "foreign-ledger"} {
 		legacy := name == "legacy"
 		legacyColumns := name == "legacy-columns"
+		foreign := name == "foreign-ledger"
+		orphan := name == "legacy-orphan"
+		shared := name == "shared"
 		t.Run(name, func(t *testing.T) {
 			task, assetID := newFootholdCredentialTestTask(t, d, "archive-"+name)
 			defer func() {
 				_, _ = d.Exec(`DELETE FROM task_archives WHERE task_id=$1`, task.ID)
 				_ = d.DeleteTask(task.ID)
 			}()
-			if _, err := d.UpsertTaskFoothold(TaskFoothold{
+			foothold, err := d.UpsertTaskFoothold(TaskFoothold{
 				TaskID: task.ID, AssetID: assetID, Kind: "ssh", Privilege: "user", PivotName: "pivot-a",
 				InternalNICs: []InternalNIC{{CIDR: "172.20.0.0/16", Source: "direct"}},
 				SelfIPs:      []string{"172.20.0.5"},
 				GatewayIPs:   []string{"172.20.0.1"},
-			}); err != nil {
+			})
+			if err != nil {
 				t.Fatal(err)
+			}
+			const savedIP = "10.20.0.5"
+			savedZone := fmt.Sprintf("task:%d:via:fh:%d", task.ID, foothold.ID)
+			savedAssetID, err := d.Assets().UpsertIP(UpsertIPReq{
+				IP: savedIP, TaskID: task.ID, NetworkZone: savedZone,
+				ViaAssetID: assetID, ViaFootholdID: foothold.ID,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if shared {
+				other, err := d.CreateTask("shared-archive-asset", "fixture", nil, 0, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer d.DeleteTask(other.ID)
+				if _, err := d.Assets().AttachAssetsToTask(other.ID, []int64{savedAssetID}, "shared inventory"); err != nil {
+					t.Fatal(err)
+				}
 			}
 			secret := []byte("archive-cipher-" + name)
 			cred, err := d.UpsertTaskCredential(TaskCredential{
@@ -453,7 +527,7 @@ func TestFootholdCredentialArchiveRestore(t *testing.T) {
 			if err := d.SetPaused(task.ID, true); err != nil {
 				t.Fatal(err)
 			}
-			job, err := d.QueueTaskArchive(task.ID)
+			job, err := d.QueueTaskArchive(task.ID, testArchiveLabels)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -469,11 +543,47 @@ func TestFootholdCredentialArchiveRestore(t *testing.T) {
 				snapshot.DataCounts["task_footholds"] != 1 || snapshot.DataCounts["task_credentials"] != 1 {
 				t.Fatalf("snapshot missing ledger rows: counts=%v", snapshot.DataCounts)
 			}
-			if legacy {
+			if legacy || orphan {
 				delete(snapshot.Tables, "task_footholds")
 				delete(snapshot.Tables, "task_credentials")
 				delete(snapshot.DataCounts, "task_footholds")
 				delete(snapshot.DataCounts, "task_credentials")
+			}
+			if orphan {
+				other, otherAssetID := newFootholdCredentialTestTask(t, d, "unrelated-archive-ledger")
+				defer d.DeleteTask(other.ID)
+				otherFoothold, err := d.UpsertTaskFoothold(TaskFoothold{
+					TaskID: other.ID, AssetID: otherAssetID, Kind: "ssh", PivotName: "unrelated",
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				rows, err := decodeArchiveRows(snapshot.Tables["assets"])
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, row := range rows {
+					if row["ip"] == savedIP {
+						row["via_foothold_id"] = otherFoothold.ID
+					}
+				}
+				snapshot.Tables["assets"], err = json.Marshal(rows)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if foreign {
+				other, _ := newFootholdCredentialTestTask(t, d, "foreign-archive-owner")
+				defer d.DeleteTask(other.ID)
+				rows, err := decodeArchiveRows(snapshot.Tables["task_footholds"])
+				if err != nil {
+					t.Fatal(err)
+				}
+				rows[0]["task_id"] = other.ID
+				snapshot.Tables["task_footholds"], err = json.Marshal(rows)
+				if err != nil {
+					t.Fatal(err)
+				}
 			}
 			if legacyColumns {
 				rows, err := decodeArchiveRows(snapshot.Tables["task_footholds"])
@@ -489,7 +599,20 @@ func TestFootholdCredentialArchiveRestore(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if err := d.CompleteTaskArchive(job.ID, snapshot, "/tmp/ledger-test.tar.zst", "fixture", 1, 1); err != nil {
+			if legacy || legacyColumns {
+				rows, err := decodeArchiveRows(snapshot.Tables["assets"])
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, row := range rows {
+					delete(row, "via_foothold_id")
+				}
+				snapshot.Tables["assets"], err = json.Marshal(rows)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := d.CompleteTaskArchive(job.ID, snapshot, "ledger-test.tar.zst", "fixture", 1, 1); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := d.QueueTaskArchiveRestore(job.ID); err != nil {
@@ -498,7 +621,14 @@ func TestFootholdCredentialArchiveRestore(t *testing.T) {
 			if _, err := d.ClaimTaskArchiveJob(t.Context()); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := d.RestoreTaskArchive(job.ID, snapshot, 0); err != nil {
+			warnings, err := d.RestoreTaskArchive(job.ID, snapshot, 0)
+			if foreign {
+				if err == nil {
+					t.Fatal("archive restored a ledger row into an unrelated task")
+				}
+				return
+			}
+			if err != nil {
 				t.Fatal(err)
 			}
 			footholds, err := d.ListTaskFootholds(task.ID)
@@ -509,9 +639,21 @@ func TestFootholdCredentialArchiveRestore(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if legacy {
+			if legacy || orphan {
 				if len(footholds) != 0 || len(credentials) != 0 {
 					t.Fatalf("legacy archive fabricated ledger rows: %+v %+v", footholds, credentials)
+				}
+				var restoredVia *int64
+				var restoredZone string
+				if err := d.QueryRow(`SELECT via_foothold_id, network_zone FROM assets
+WHERE type='ip' AND ip=$1 AND network_zone=$2`, savedIP, savedZone).Scan(&restoredVia, &restoredZone); err != nil {
+					t.Fatalf("legacy archive lost saved asset: %v", err)
+				}
+				if restoredZone != savedZone || restoredVia != nil {
+					t.Fatalf("legacy archive claimed a removed reference: zone=%q via_foothold_id=%v", restoredZone, restoredVia)
+				}
+				if orphan && len(warnings) == 0 {
+					t.Fatal("an archive reference to an unrelated live row did not produce a warning")
 				}
 				return
 			}
@@ -525,6 +667,28 @@ func TestFootholdCredentialArchiveRestore(t *testing.T) {
 			} else if strings.Join(footholds[0].SelfIPs, ",") != "172.20.0.5" ||
 				strings.Join(footholds[0].GatewayIPs, ",") != "172.20.0.1" {
 				t.Fatalf("restored foothold ips = %+v", footholds[0])
+			}
+			var restoredVia *int64
+			var restoredZone string
+			if err := d.QueryRow(`SELECT via_foothold_id, network_zone FROM assets
+WHERE type='ip' AND ip=$1 AND network_zone=$2`, savedIP, savedZone).Scan(&restoredVia, &restoredZone); err != nil {
+				t.Fatalf("restored saved asset missing: %v", err)
+			}
+			if restoredZone != savedZone {
+				t.Fatalf("restored saved asset zone = %q, want %q", restoredZone, savedZone)
+			}
+			if shared {
+				var actualID int64
+				if err := d.QueryRow(`SELECT id FROM assets WHERE type='ip' AND ip=$1 AND network_zone=$2`, savedIP, savedZone).Scan(&actualID); err != nil || actualID != savedAssetID {
+					t.Fatalf("shared asset was replaced: id=%d, err=%v", actualID, err)
+				}
+			}
+			if legacyColumns {
+				if restoredVia != nil {
+					t.Fatalf("legacy archive claimed removed reference: %v", *restoredVia)
+				}
+			} else if restoredVia == nil || *restoredVia != foothold.ID {
+				t.Fatalf("restored saved asset via_foothold_id = %v, want %d", restoredVia, foothold.ID)
 			}
 			var footAsset int
 			if err := d.QueryRow(`SELECT count(*) FROM assets WHERE id=$1`, footholds[0].AssetID).Scan(&footAsset); err != nil || footAsset != 1 {

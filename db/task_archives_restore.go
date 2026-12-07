@@ -93,11 +93,15 @@ WHERE relation.source_task_id=$1 LIMIT 1`, taskID).Scan(&dependent)
 	}{
 		{`DELETE FROM task_relations WHERE task_id=$1 OR source_task_id=$1`, []any{taskID}},
 		{`DELETE FROM task_asset_links WHERE task_id=$1`, []any{taskID}},
+		{`DELETE FROM task_asset_dimensions WHERE task_id=$1`, []any{taskID}},
 		{`DELETE FROM task_llm_profiles WHERE task_id=$1`, []any{taskID}},
 		{`DELETE FROM task_scope WHERE task_id=$1`, []any{taskID}},
 		{`DELETE FROM task_footholds WHERE task_id=$1`, []any{taskID}},
 		{`DELETE FROM target_closures WHERE task_id=$1`, []any{taskID}},
 		{`DELETE FROM task_authorized_cidrs WHERE task_id=$1`, []any{taskID}},
+		{`DELETE FROM task_cyberspace_candidates WHERE task_id=$1`, []any{taskID}},
+		{`DELETE FROM task_cyberspace_queries WHERE task_id=$1`, []any{taskID}},
+		{`DELETE FROM task_service_defenses WHERE task_id=$1`, []any{taskID}},
 		{`DELETE FROM task_credentials WHERE task_id=$1`, []any{taskID}},
 		{`DELETE FROM task_constraints WHERE exploration_id=$1`, []any{expID}},
 		{`DELETE FROM activity WHERE exploration_id=$1`, []any{expID}},
@@ -191,6 +195,10 @@ func (d *DB) restoreTaskArchive(
 	if err := coordinateWithSchemaMigration(tx); err != nil {
 		return nil, err
 	}
+	// 资产先于台账恢复，来源引用在台账行插入前写入；只在本事务内延迟校验。
+	if _, err := tx.Exec(`SET CONSTRAINTS assets_via_foothold_id_fkey DEFERRED`); err != nil {
+		return nil, err
+	}
 	var taskID, expID int64
 	var state string
 	if err := tx.QueryRow(`SELECT archive.task_id,task.exploration_id,archive.state
@@ -202,7 +210,11 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 		return nil, fmt.Errorf("%w: restore snapshot identity/state mismatch", ErrTaskArchiveState)
 	}
 	warnings := []string{}
-	assetMap, assetWarnings, err := restoreArchiveAssets(tx, taskID, snapshot.Tables["assets"])
+	validFootholds, err := archivedTaskFootholdIDs(snapshot.Tables["task_footholds"], taskID)
+	if err != nil {
+		return nil, err
+	}
+	assetMap, assetWarnings, err := restoreArchiveAssets(tx, taskID, snapshot.Tables["assets"], validFootholds)
 	if err != nil {
 		return nil, err
 	}
@@ -289,13 +301,19 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 	} else {
 		warnings = append(warnings, warning...)
 	}
-	for _, table := range []string{"task_asset_links", "task_footholds", "target_closures", "task_authorized_cidrs", "task_credentials", "findings"} {
+	for _, table := range []string{"task_asset_links", "task_asset_dimensions", "task_footholds", "target_closures", "task_authorized_cidrs", "task_cyberspace_candidates", "task_cyberspace_queries", "task_service_defenses", "task_credentials", "findings"} {
 		if err := insertArchiveRows(tx, table, remappedTables[table]); err != nil {
 			return nil, fmt.Errorf("restore %s: %w", table, err)
 		}
 	}
+	if err := insertArchiveRows(tx, "finding_followups", remappedTables["finding_followups"]); err != nil {
+		return nil, fmt.Errorf("restore finding_followups: %w", err)
+	}
 	if err := restoreFindingTrafficTx(tx, snapshot); err != nil {
 		return nil, fmt.Errorf("restore finding traffic: %w", err)
+	}
+	if err := restoreFindingEvidenceQuotesTx(tx, snapshot); err != nil {
+		return nil, fmt.Errorf("restore finding evidence quotes: %w", err)
 	}
 	if streamedLLMRecords != "" {
 		count, err := insertArchiveJSONSequenceRows(tx, "llm_records", llmRecords)
@@ -406,8 +424,7 @@ func rowExists(tx *sql.Tx, table string, id int64) bool {
 
 func insertArchiveRows(tx *sql.Tx, table string, raw json.RawMessage) error {
 	// json_populate_recordset inserts NULL for absent columns, bypassing SQL
-	// defaults. Preserve compatibility with archives predating side memory and
-	// llm_usage.error_code.
+	// defaults; fill required historical fields before restoring rows.
 	if table == "llm_usage" && len(raw) > 0 {
 		var rows []map[string]json.RawMessage
 		if err := json.Unmarshal(raw, &rows); err != nil {
@@ -417,9 +434,31 @@ func insertArchiveRows(tx *sql.Tx, table string, raw json.RawMessage) error {
 			if len(row["error_code"]) == 0 || string(row["error_code"]) == "null" {
 				row["error_code"] = json.RawMessage(`""`)
 			}
-			if len(row["queue_ms"]) == 0 || string(row["queue_ms"]) == "null" {
-				row["queue_ms"] = json.RawMessage(`0`)
+			if legacy := row["queue_ms"]; len(row["first_event_ms"]) == 0 && len(legacy) != 0 {
+				var ms int
+				if err := json.Unmarshal(legacy, &ms); err != nil {
+					return fmt.Errorf("restore legacy LLM first event latency: %w", err)
+				}
+				// Zero in the old column could mean either unmeasured or immediate.
+				if ms != 0 {
+					row["first_event_ms"] = legacy
+				}
 			}
+			delete(row, "queue_ms")
+			legacyContent, totalLatency := row["ttft_ms"], row["latency_ms"]
+			if len(row["first_content_ms"]) == 0 && len(legacyContent) != 0 && string(legacyContent) != "null" && len(totalLatency) != 0 && string(totalLatency) != "null" {
+				var first, total int
+				if err := json.Unmarshal(legacyContent, &first); err != nil {
+					return fmt.Errorf("restore legacy LLM first content latency: %w", err)
+				}
+				if err := json.Unmarshal(totalLatency, &total); err != nil {
+					return fmt.Errorf("restore legacy LLM total latency: %w", err)
+				}
+				if first < total {
+					row["first_content_ms"] = legacyContent
+				}
+			}
+			delete(row, "ttft_ms")
 		}
 		var err error
 		raw, err = json.Marshal(rows)
@@ -449,10 +488,11 @@ func insertArchiveRows(tx *sql.Tx, table string, raw json.RawMessage) error {
 	}
 	allowed := map[string]bool{
 		"exploration_nodes": true, "exploration_edges": true, "exploration_anchors": true,
-		"task_constraints": true, "activity": true, "task_asset_links": true, "findings": true,
+		"task_constraints": true, "activity": true, "task_asset_links": true, "task_asset_dimensions": true, "findings": true,
 		"llm_records": true, "llm_usage": true, "skill_usage": true, "tool_usage": true,
 		"side_question_sessions": true, "side_question_requests": true,
-		"task_footholds": true, "target_closures": true, "task_authorized_cidrs": true, "task_credentials": true,
+		"task_footholds": true, "target_closures": true, "task_authorized_cidrs": true, "task_cyberspace_candidates": true, "task_cyberspace_queries": true, "task_service_defenses": true, "task_credentials": true,
+		"finding_followups": true,
 	}
 	if !allowed[table] {
 		return fmt.Errorf("archive restore table %q is not allowed", table)
@@ -494,7 +534,31 @@ func insertArchiveJSONSequenceRows(tx *sql.Tx, table string, reader io.Reader) (
 	return count, nil
 }
 
-func restoreArchiveAssets(tx *sql.Tx, taskID int64, raw json.RawMessage) (map[int64]int64, []string, error) {
+// archivedTaskFootholdIDs validates the restored task's ledger before any
+// archived asset can reference it.
+func archivedTaskFootholdIDs(raw json.RawMessage, taskID int64) (map[int64]bool, error) {
+	rows, err := decodeArchiveRows(raw)
+	if err != nil {
+		return nil, err
+	}
+	ids := make(map[int64]bool, len(rows))
+	for _, row := range rows {
+		id, ok := jsonInt64(row["id"])
+		if !ok || id <= 0 {
+			return nil, errors.New("archived foothold has invalid id")
+		}
+		if owner, ok := jsonInt64(row["task_id"]); !ok || owner != taskID {
+			return nil, errors.New("archived foothold belongs to a different task")
+		}
+		if ids[id] {
+			return nil, errors.New("archived foothold id is duplicated")
+		}
+		ids[id] = true
+	}
+	return ids, nil
+}
+
+func restoreArchiveAssets(tx *sql.Tx, taskID int64, raw json.RawMessage, validFootholds map[int64]bool) (map[int64]int64, []string, error) {
 	rows, err := decodeArchiveRows(raw)
 	if err != nil {
 		return nil, nil, err
@@ -506,18 +570,30 @@ func restoreArchiveAssets(tx *sql.Tx, taskID int64, raw json.RawMessage) (map[in
 		viaOld  int64
 	}
 	viaLinks := make([]viaLink, 0)
+	type viaFootholdLink struct {
+		assetID    int64
+		footholdID int64
+	}
+	viaFootholdLinks := make([]viaFootholdLink, 0)
 	for _, row := range rows {
 		oldID, ok := jsonInt64(row["id"])
 		if !ok || oldID <= 0 {
 			return nil, nil, errors.New("archived asset has invalid id")
 		}
 		// 旧归档没有 network_zone；json_populate_record 会把缺失字段写成 NULL，
-		// 绕过 NOT NULL 默认值。via_asset_id 先置空，全部资产映射完成后再回填。
+		// 绕过 NOT NULL 默认值。via_asset_id 与 via_foothold_id 先置空，全部
+		// 资产映射完成后再回填，避免中间态触发外键。
 		if zone, _ := row["network_zone"].(string); strings.TrimSpace(zone) == "" {
 			row["network_zone"] = "global"
 		}
 		viaOld, _ := jsonInt64(row["via_asset_id"])
 		row["via_asset_id"] = nil
+		viaFootholdOld, hasViaFoothold := jsonInt64(row["via_foothold_id"])
+		row["via_foothold_id"] = nil
+		restoreViaFoothold := hasViaFoothold && viaFootholdOld > 0 && validFootholds[viaFootholdOld]
+		if hasViaFoothold && viaFootholdOld > 0 && !restoreViaFoothold {
+			warnings = append(warnings, fmt.Sprintf("资产 %d 的来源立足点 %d 不在本次归档快照中，来源引用已清空", oldID, viaFootholdOld))
+		}
 		if companyID, ok := jsonInt64(row["company_id"]); ok && companyID > 0 && !rowExists(tx, "companies", companyID) {
 			row["company_id"] = nil
 			row["company_source"] = "explicit"
@@ -529,6 +605,9 @@ func restoreArchiveAssets(tx *sql.Tx, taskID int64, raw json.RawMessage) (map[in
 			mapping[oldID] = existing
 			if viaOld > 0 {
 				viaLinks = append(viaLinks, viaLink{assetID: existing, viaOld: viaOld})
+			}
+			if restoreViaFoothold {
+				viaFootholdLinks = append(viaFootholdLinks, viaFootholdLink{assetID: existing, footholdID: viaFootholdOld})
 			}
 			if _, err := tx.Exec(`UPDATE assets SET task_ids=CASE WHEN $1=ANY(task_ids) THEN task_ids ELSE array_append(task_ids,$1) END WHERE id=$2`, taskID, existing); err != nil {
 				return nil, nil, err
@@ -564,6 +643,9 @@ func restoreArchiveAssets(tx *sql.Tx, taskID int64, raw json.RawMessage) (map[in
 		if viaOld > 0 {
 			viaLinks = append(viaLinks, viaLink{assetID: candidate, viaOld: viaOld})
 		}
+		if restoreViaFoothold {
+			viaFootholdLinks = append(viaFootholdLinks, viaFootholdLink{assetID: candidate, footholdID: viaFootholdOld})
+		}
 	}
 	for _, link := range viaLinks {
 		viaID, ok := mapping[link.viaOld]
@@ -571,6 +653,22 @@ func restoreArchiveAssets(tx *sql.Tx, taskID int64, raw json.RawMessage) (map[in
 			continue
 		}
 		if _, err := tx.Exec(`UPDATE assets SET via_asset_id=$1 WHERE id=$2`, viaID, link.assetID); err != nil {
+			return nil, nil, err
+		}
+	}
+	if len(viaFootholdLinks) > 0 {
+		assetIDs := make([]int64, len(viaFootholdLinks))
+		footholdIDs := make([]int64, len(viaFootholdLinks))
+		for i, link := range viaFootholdLinks {
+			assetIDs[i] = link.assetID
+			footholdIDs[i] = link.footholdID
+		}
+		// 外键延迟到提交时校验，台账行在后续步骤写入。复用同一自然键资产时只
+		// 填充空引用，不覆盖其他任务仍持有的真实来源关系。
+		if _, err := tx.Exec(`UPDATE assets asset SET via_foothold_id=link.foothold_id
+FROM unnest($1::bigint[],$2::bigint[]) AS link(asset_id,foothold_id)
+WHERE asset.id=link.asset_id AND (asset.via_foothold_id IS NULL OR asset.via_foothold_id=link.foothold_id)`,
+			assetIDs, footholdIDs); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -644,7 +742,7 @@ func remapArchiveAssetReferences(tables map[string]json.RawMessage, mapping map[
 	for name, raw := range tables {
 		out[name] = raw
 	}
-	for _, table := range []string{"exploration_anchors", "task_asset_links", "task_footholds"} {
+	for _, table := range []string{"exploration_anchors", "task_asset_links", "task_asset_dimensions", "task_footholds"} {
 		rows, err := decodeArchiveRows(tables[table])
 		if err != nil {
 			return nil, err
@@ -686,6 +784,11 @@ func remapArchiveAssetReferences(tables map[string]json.RawMessage, mapping map[
 				if replacement, exists := mapping[old]; exists {
 					row["source_asset_id"] = replacement
 				}
+			}
+			// Older archives predate header_name; json_populate_recordset writes
+			// absent keys as NULL, which would violate the NOT NULL column.
+			if value, exists := row["header_name"]; !exists || value == nil {
+				row["header_name"] = ""
 			}
 		}
 		out["task_credentials"], _ = json.Marshal(rows)

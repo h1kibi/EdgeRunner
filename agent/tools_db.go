@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net"
 	"strconv"
 	"strings"
@@ -94,7 +95,8 @@ func (t *ToolSet) dbInspect() actool.CoreTool {
 				password = secret
 			}
 			pivotName := strings.TrimSpace(a.Pivot)
-			if err := t.checkEgress(ctx, pivotName, host, port, kind+"://"+host+":"+strconv.Itoa(port), true); err != nil {
+			pivotEpoch := t.pivotInstanceEpoch(pivotName)
+			if err := t.checkEgress(pivotName, host, port, kind+"://"+host+":"+strconv.Itoa(port)); err != nil {
 				t.recordCredentialOutcome(a.CredentialID, host, port, kind, db.AttemptNetErr, err.Error())
 				return actool.Errorf("db_inspect 被出站检查拒绝：" + err.Error()), nil
 			}
@@ -148,9 +150,37 @@ func (t *ToolSet) dbInspect() actool.CoreTool {
 				result.IsError = true
 				return result, err
 			}
+			if _, regErr := t.registerDBInspectTarget(kind, host, port, pivotName, pivotEpoch); regErr != nil {
+				log.Printf("[db_inspect] 登记目标资产失败 task_id=%d pivot=%q host=%s port=%d: %v",
+					t.taskID, pivotName, host, port, regErr)
+			}
 			out["ref"] = ref
 			return jsonResult(out)
 		})
+}
+
+// registerDBInspectTarget records a target that answered through a pivot. The
+// asset binding uses the live session epoch so a same-name older foothold row
+// cannot claim it. Registration errors are returned for logging only.
+func (t *ToolSet) registerDBInspectTarget(kind, host string, port int, pivotName string, pivotEpoch int64) (int64, error) {
+	pivotName = strings.TrimSpace(pivotName)
+	if pivotName == "" || t.as == nil || t.taskID <= 0 {
+		return 0, nil
+	}
+	zone, viaAssetID, viaFootholdID := t.footholdZone(pivotName, pivotEpoch)
+	host = strings.TrimSpace(host)
+	if ip := net.ParseIP(host); ip != nil {
+		return t.as.UpsertIP(db.UpsertIPReq{
+			IP: ip.String(), OpenPorts: []db.PortService{{Port: port, Service: kind}},
+			TaskID: t.taskID, NetworkZone: zone,
+			ViaAssetID: viaAssetID, ViaFootholdID: viaFootholdID,
+		})
+	}
+	return t.as.UpsertOtherService(db.UpsertOtherServiceReq{
+		Domain: host, Port: port, ServiceName: kind,
+		TaskID: t.taskID, NetworkZone: zone,
+		ViaAssetID: viaAssetID, ViaFootholdID: viaFootholdID,
+	})
 }
 
 func dbInspectRef(kind, host string, port int, database string) string {

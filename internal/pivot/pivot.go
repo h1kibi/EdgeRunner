@@ -41,6 +41,12 @@ const (
 	HealthDegraded = "degraded"
 )
 
+// ErrSessionNotFound identifies a close with no currently registered session.
+var ErrSessionNotFound = errors.New("跳板不存在")
+
+// CloseReasonIdleTimeout identifies an idle session reclaimed by the manager.
+const CloseReasonIdleTimeout = "idle_timeout"
+
 // DriverCapabilities 描述通道驱动报告的运行能力。SupportsStreaming 为 nil 表示
 // 尚未验证；false 表示已验证不支持流式长连接。
 type DriverCapabilities struct {
@@ -167,6 +173,11 @@ func (s *Session) Stats() Stats {
 	return s.rt.snapshot()
 }
 
+// IsHealthy reports the session's current transport state.
+func (s *Session) IsHealthy() bool {
+	return s != nil && s.rt != nil && s.rt.healthyState()
+}
+
 // Driver 返回会话底层驱动，用于健康检查或批量探测扩展。
 func (s *Session) Driver() Driver {
 	if s == nil || s.rt == nil {
@@ -183,9 +194,6 @@ type Config struct {
 	AllowRules         []db.AssetInterceptRule
 	AutoPivotScope     bool
 	PivotCloudMetadata bool
-	FootholdCIDRs      []*net.IPNet
-	AuthorizedCIDRs    []*net.IPNet
-	AllowBoundedProbe  bool
 
 	// CredentialLoader 按任务凭据编号解出认证信息。
 	CredentialLoader func(ctx context.Context, id int64) (Auth, error)
@@ -195,8 +203,8 @@ type Config struct {
 	InsecureHostKeys bool
 	// OnDegraded 在连续传输故障达到阈值时调用一次。
 	OnDegraded func(Session)
-	// OnClosed 在会话被 Close 或空闲回收后调用；停机清理不触发。
-	OnClosed func(name, reason string)
+	// OnClosed records revocation after the transport has been closed.
+	OnClosed func(name string, epoch int64, reason string) error
 	// IdleTimeout 覆盖默认空闲回收时间。
 	IdleTimeout time.Duration
 	// Now 供测试替换时钟。
@@ -405,6 +413,7 @@ func (m *Manager) OpenWithAuth(ctx context.Context, spec Spec, auth Auth) (*Sess
 	}
 	rt.session = sess
 	rt.manager = m
+	rt.listener = listener
 
 	m.mu.Lock()
 	if m.closed {
@@ -422,8 +431,6 @@ func (m *Manager) OpenWithAuth(ctx context.Context, spec Spec, auth Auth) (*Sess
 	m.sessions[spec.Name] = sess
 	m.order = append(m.order, sess)
 	m.mu.Unlock()
-
-	rt.listener = listener
 	go rt.serve()
 
 	return sess, nil
@@ -489,6 +496,18 @@ func (m *Manager) Get(name string) (*Session, bool) {
 	return s, ok
 }
 
+// GetByIndex returns the live session addressed by a proxy tag.
+func (m *Manager) GetByIndex(index int) *Session {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, s := range m.order {
+		if s.Index == index {
+			return s
+		}
+	}
+	return nil
+}
+
 // List 返回当前全部会话快照。
 func (m *Manager) List() []Session {
 	m.mu.Lock()
@@ -515,54 +534,66 @@ func (m *Manager) List() []Session {
 
 // Close 关闭指定会话并返回其统计。
 func (m *Manager) Close(name string) (Stats, error) {
-	return m.closeWithReason(name, "manual")
-}
-
-// closeWithReason removes and closes one session, then reports it outside the
-// manager lock so a callback may call List/Get without deadlocking.
-func (m *Manager) closeWithReason(name, reason string) (Stats, error) {
 	m.mu.Lock()
 	s, ok := m.sessions[name]
 	if !ok {
 		m.mu.Unlock()
-		return Stats{}, fmt.Errorf("跳板不存在：%s", name)
+		return Stats{}, fmt.Errorf("%w：%s", ErrSessionNotFound, name)
 	}
 	delete(m.sessions, name)
 	for i, item := range m.order {
 		if item == s {
-			m.order = append(m.order[:i], m.order[i+1:]...)
+			copy(m.order[i:], m.order[i+1:])
+			m.order[len(m.order)-1] = nil
+			m.order = m.order[:len(m.order)-1]
 			break
 		}
 	}
-	onClosed := m.cfg.OnClosed
 	m.mu.Unlock()
-	stats := s.rt.close()
-	if onClosed != nil {
-		onClosed(name, reason)
-	}
-	return stats, nil
+	s.rt.close()
+	err := m.notifyClosed(s, "manual")
+	return s.Stats(), err
 }
 
-// UpdateScope refreshes observed networks and task switches for active sessions.
-func (m *Manager) UpdateScope(autoPivotScope, pivotCloudMetadata bool, footholdCIDRs, authorizedCIDRs []*net.IPNet) {
+func (m *Manager) notifyClosed(s *Session, reason string) error {
+	if m.cfg.OnClosed != nil {
+		return m.cfg.OnClosed(s.Name, s.StartedAt.UnixNano(), reason)
+	}
+	return nil
+}
+
+func (m *Manager) closeSessions(sessions []*Session, reason string) {
+	// Release every transport even if the first ledger write stalls.
+	for _, s := range sessions {
+		s.rt.close()
+	}
+	for _, s := range sessions {
+		if err := m.notifyClosed(s, reason); err != nil {
+			log.Printf("[pivot] task_id=%d session_id=%d reason=%s: %v", m.cfg.TaskID, s.ID, reason, err)
+		}
+	}
+}
+
+// UpdateScope refreshes the task switches for active sessions.
+func (m *Manager) UpdateScope(autoPivotScope, pivotCloudMetadata bool) {
 	m.mu.Lock()
 	m.cfg.AutoPivotScope = autoPivotScope
 	m.cfg.PivotCloudMetadata = pivotCloudMetadata
-	m.cfg.FootholdCIDRs = append([]*net.IPNet(nil), footholdCIDRs...)
-	m.cfg.AuthorizedCIDRs = append([]*net.IPNet(nil), authorizedCIDRs...)
 	m.mu.Unlock()
 }
 
-// CloseAll 关闭全部会话。
+// CloseAll closes and revokes all sessions without shutting down the manager.
 func (m *Manager) CloseAll() {
+	m.closeAll("task_suspended")
+}
+
+func (m *Manager) closeAll(reason string) {
 	m.mu.Lock()
-	items := append([]*Session(nil), m.order...)
+	items := m.order
 	m.order = nil
-	m.sessions = make(map[string]*Session)
+	clear(m.sessions)
 	m.mu.Unlock()
-	for _, s := range items {
-		s.rt.close()
-	}
+	m.closeSessions(items, reason)
 }
 
 // Shutdown 停止回收协程并关闭全部会话。
@@ -575,7 +606,7 @@ func (m *Manager) Shutdown() {
 	m.closed = true
 	m.mu.Unlock()
 	m.stopOnce.Do(func() { close(m.done) })
-	m.CloseAll()
+	m.closeAll("shutdown")
 	m.wg.Wait()
 }
 
@@ -603,38 +634,41 @@ func (m *Manager) reapLoop() {
 func (m *Manager) reapIdle() {
 	cutoff := m.now().Add(-m.cfg.IdleTimeout).UnixNano()
 	m.mu.Lock()
-	var idle []string
-	for name, s := range m.sessions {
+	var idle []*Session
+	live := m.order[:0]
+	for _, s := range m.order {
 		if s.rt.activeCount() == 0 && s.rt.lastUsed() < cutoff {
-			idle = append(idle, name)
+			idle = append(idle, s)
+			delete(m.sessions, s.Name)
+		} else {
+			live = append(live, s)
 		}
 	}
+	clear(m.order[len(live):])
+	m.order = live
 	m.mu.Unlock()
-	for _, name := range idle {
-		_, _ = m.closeWithReason(name, "idle_timeout")
-	}
+	m.closeSessions(idle, CloseReasonIdleTimeout)
 }
 
-func (m *Manager) checkTarget(host string, port int) egress.Decision {
+func (m *Manager) checkTarget(session *Session, host string, port int) egress.Decision {
 	m.mu.Lock()
+	if m.sessions[session.Name] != session {
+		m.mu.Unlock()
+		return egress.Decision{ReasonCode: egress.ReasonCodeObservationNotMatched, Reason: "转发会话已失效"}
+	}
 	cfg := m.cfg
-	blockRules := append([]db.AssetInterceptRule(nil), cfg.BlockRules...)
-	allowRules := append([]db.AssetInterceptRule(nil), cfg.AllowRules...)
-	footholds := append([]*net.IPNet(nil), cfg.FootholdCIDRs...)
-	authorized := append([]*net.IPNet(nil), cfg.AuthorizedCIDRs...)
 	m.mu.Unlock()
 	return cfg.Guard.Check(egress.CheckRequest{
 		Mode:               egress.ModePivot,
 		TaskID:             cfg.TaskID,
 		Host:               host,
 		Port:               port,
-		BlockRules:         blockRules,
-		AllowRules:         allowRules,
+		BlockRules:         cfg.BlockRules,
+		AllowRules:         cfg.AllowRules,
 		AutoPivotScope:     cfg.AutoPivotScope,
 		PivotCloudMetadata: cfg.PivotCloudMetadata,
-		FootholdCIDRs:      footholds,
-		AuthorizedCIDRs:    authorized,
-		AllowBoundedProbe:  cfg.AllowBoundedProbe,
+		PivotName:          session.Name,
+		PivotEpoch:         session.StartedAt.UnixNano(),
 	})
 }
 
@@ -715,7 +749,7 @@ func (rt *sessionRuntime) handleConn(conn net.Conn) {
 		return
 	}
 	target := net.JoinHostPort(host, strconv.Itoa(port))
-	if decision := rt.manager.checkTarget(host, port); !decision.Allowed {
+	if decision := rt.manager.checkTarget(rt.session, host, port); !decision.Allowed {
 		rt.recordDenial(decision)
 		_ = writeSocksReply(conn, socksReplyNotAllowed)
 		return
@@ -777,7 +811,7 @@ func (rt *sessionRuntime) release(target string) {
 	rt.touch()
 }
 
-func (rt *sessionRuntime) close() Stats {
+func (rt *sessionRuntime) close() {
 	rt.once.Do(func() {
 		close(rt.done)
 		if rt.listener != nil {
@@ -785,7 +819,6 @@ func (rt *sessionRuntime) close() Stats {
 		}
 		_ = rt.driver.Close()
 	})
-	return rt.snapshot()
 }
 
 func (rt *sessionRuntime) snapshot() Stats {

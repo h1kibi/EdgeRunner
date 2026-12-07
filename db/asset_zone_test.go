@@ -226,7 +226,7 @@ func TestLegacyArchiveRestoreFillsNetworkZone(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	job, err := d.QueueTaskArchive(task)
+	job, err := d.QueueTaskArchive(task, testArchiveLabels)
 	if err != nil {
 		t.Fatal(err)
 	}

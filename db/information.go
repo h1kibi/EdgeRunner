@@ -175,6 +175,15 @@ type FactPayload struct {
 	CreatedByRun      string          `json:"created_by_run,omitempty"`
 	SettlementReason  string          `json:"settlement_reason,omitempty"`
 	RouteStartedAt    string          `json:"route_started_at,omitempty"`
+
+	// Long-chain run health. Missing on historical checkpoints → zero values.
+	ConsecutiveUnproductiveRuns int    `json:"consecutive_unproductive_runs,omitempty"`
+	LastProductiveAt            string `json:"last_productive_at,omitempty"`
+	RunProductive               bool   `json:"run_productive,omitempty"`
+	ChannelFailureCount         int    `json:"channel_failure_count,omitempty"`
+	LastChannelFailure          string `json:"last_channel_failure,omitempty"`
+	AutoContinuationCount       int    `json:"auto_continuation_count,omitempty"`
+	HandoffNote                 string `json:"handoff_note,omitempty"`
 }
 
 // ParseFactPayload reads the typed portion of a fact payload. Missing

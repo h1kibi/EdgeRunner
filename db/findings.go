@@ -35,9 +35,15 @@ type DBFinding struct {
 	// separate from the human disposition in Status: prove_goal reads this one.
 	TriageState string
 	// TriageRefs 是核验命中的结构化证据引用；TriageReason 是脱敏后的判定原因。
-	TriageRefs      []string `json:"triage_refs"`
-	TriageReason    string   `json:"triage_reason"`
-	Report          string   // 详细报告(Markdown);仅 GetFinding 填充,列表查询不带
+	TriageRefs   []string `json:"triage_refs"`
+	TriageReason string   `json:"triage_reason"`
+	// Dimension 是 report_finding 写入节点 payload 的手法维度；旧记录为空，
+	// 由调用方读成 other。
+	Dimension string
+	// Reproduction 是 report_finding 写入的结构化复现对象；旧数据为空对象，
+	// 由 Reproduction.Status() 统一读成 incomplete。
+	Reproduction    Reproduction `json:"reproduction"`
+	Report          string       // 详细报告(Markdown);仅 GetFinding 填充,列表查询不带
 	CreatedAt       time.Time
 	TaskDescription string // populated via LEFT JOIN on tasks
 }
@@ -112,7 +118,9 @@ const findingSelectCols = `f.id, f.task_id, f.node_id, f.vulnclass, COALESCE(f.n
 	       f.evidence, f.worker, f.asset_ids, COALESCE(f.status, 'pending'), f.created_at,
 	       COALESCE(t.description, '') AS task_description, f.evidence_version, f.report_evidence_version,
  (SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=f.id), COALESCE(f.triage_state, ''),
-	       COALESCE(array_to_json(f.triage_refs),'[]')::text, COALESCE(f.triage_reason, '')`
+	       COALESCE(array_to_json(f.triage_refs),'[]')::text, COALESCE(f.triage_reason, ''),
+	       COALESCE(f.reproduction, '{}'::jsonb)::text,
+	       COALESCE((SELECT en.payload->>'dimension' FROM exploration_nodes en WHERE en.id=f.node_id), '')`
 
 // scanFindings materializes rows selected via findingSelectCols.
 func scanFindings(rows interface {
@@ -123,14 +131,15 @@ func scanFindings(rows interface {
 	var out []*DBFinding
 	for rows.Next() {
 		f := &DBFinding{}
-		var aidsJSON, refsJSON string
+		var aidsJSON, refsJSON, reproductionJSON string
 		if err := rows.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
-			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt, &f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &f.TriageState, &refsJSON, &f.TriageReason); err != nil {
+			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt, &f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &f.TriageState, &refsJSON, &f.TriageReason, &reproductionJSON, &f.Dimension); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
 		f.TriageRefs = []string{}
 		_ = json.Unmarshal([]byte(refsJSON), &f.TriageRefs)
+		_ = json.Unmarshal([]byte(reproductionJSON), &f.Reproduction)
 		out = append(out, f)
 	}
 	return out, rows.Err()
@@ -533,15 +542,16 @@ func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) ([]*DBFinding, 
 	var out []*DBFinding
 	for rows.Next() {
 		f := &DBFinding{}
-		var aidsJSON, refsJSON string
+		var aidsJSON, refsJSON, reproductionJSON string
 		if err := rows.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
 			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt,
-			&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &f.TriageState, &refsJSON, &f.TriageReason, &f.Report); err != nil {
+			&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &f.TriageState, &refsJSON, &f.TriageReason, &reproductionJSON, &f.Dimension, &f.Report); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
 		f.TriageRefs = []string{}
 		_ = json.Unmarshal([]byte(refsJSON), &f.TriageRefs)
+		_ = json.Unmarshal([]byte(reproductionJSON), &f.Reproduction)
 		out = append(out, f)
 	}
 	return out, rows.Err()
@@ -659,14 +669,14 @@ func (d *DB) FindingStats() (*FindingStats, error) {
 // it also selects `report` — that column is only needed on the detail page.
 func (d *DB) GetFinding(id int64) (*DBFinding, error) {
 	f := &DBFinding{}
-	var aidsJSON, refsJSON string
+	var aidsJSON, refsJSON, reproductionJSON string
 	err := d.QueryRow(`SELECT `+findingSelectCols+`, COALESCE(f.report, '')
 		FROM findings f
 		LEFT JOIN tasks t ON f.task_id = t.id
 		WHERE f.id = $1`, id).Scan(
 		&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
 		&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt,
-		&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &f.TriageState, &refsJSON, &f.TriageReason, &f.Report)
+		&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &f.TriageState, &refsJSON, &f.TriageReason, &reproductionJSON, &f.Dimension, &f.Report)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -676,6 +686,7 @@ func (d *DB) GetFinding(id int64) (*DBFinding, error) {
 	_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
 	f.TriageRefs = []string{}
 	_ = json.Unmarshal([]byte(refsJSON), &f.TriageRefs)
+	_ = json.Unmarshal([]byte(reproductionJSON), &f.Reproduction)
 	return f, nil
 }
 

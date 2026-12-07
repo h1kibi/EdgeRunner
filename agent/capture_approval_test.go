@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/Autumn-27/artex/db"
@@ -40,6 +41,18 @@ func TestCaptureApprovalLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	const secret = "approval-canary\"with\\escape"
+	const reason = "probe review"
+	const prompt = "record this review"
+	intercept.RegisterSecretRedactor(func(text string) string {
+		return strings.ReplaceAll(text, secret, "[REDACTED]")
+	})
+	t.Cleanup(func() { intercept.RegisterSecretRedactor(nil) })
+	input, err := json.Marshal(map[string]string{"note": "operator note " + secret})
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	for _, tc := range []struct {
 		name, action, status, execution string
 		manual, approve, toolError      bool
@@ -53,7 +66,7 @@ func TestCaptureApprovalLifecycle(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ic.SetReviewer(func(context.Context, int64, string, intercept.ReviewInput) (intercept.Decision, error) {
-				return intercept.Decision{Action: tc.action, Message: "probe review", ProfileID: 7}, nil
+				return intercept.Decision{Action: tc.action, Message: reason + " " + secret, ProfileID: 7}, nil
 			})
 			g := guard.NewWithInterceptor(ic)
 			taskID := "approval-lifecycle-" + tc.name
@@ -63,11 +76,15 @@ func TestCaptureApprovalLifecycle(t *testing.T) {
 					return
 				}
 				var detail struct {
-					ID int64 `json:"pending_id"`
+					ID    int64             `json:"pending_id"`
+					Input map[string]string `json:"input"`
 				}
 				if err := json.Unmarshal([]byte(a.Detail), &detail); err != nil {
 					t.Error(err)
 					return
+				}
+				if detail.Input["note"] != "operator note [REDACTED]" {
+					t.Error("approval card did not mask the registered secret")
 				}
 				if err := ic.Decide(detail.ID, tc.approve); err != nil {
 					t.Error(err)
@@ -80,7 +97,7 @@ func TestCaptureApprovalLifecycle(t *testing.T) {
 				if turn == 1 {
 					events = []llm.StreamEvent{
 						{Type: llm.SEToolUseStart, ToolID: "probe-call", ToolName: "ApprovalAuditProbe"},
-						{Type: llm.SEToolInputJSON, Text: `{}`}, {Type: llm.SEMessageDelta, StopReason: "tool_use"},
+						{Type: llm.SEToolInputJSON, Text: string(input)}, {Type: llm.SEMessageDelta, StopReason: "tool_use"},
 					}
 				}
 				for _, event := range events {
@@ -90,8 +107,12 @@ func TestCaptureApprovalLifecycle(t *testing.T) {
 				}
 			}}
 			probe := tool.Build(tool.Spec{Name: "ApprovalAuditProbe", Schema: map[string]any{"type": "object"},
-				Run: func(context.Context, json.RawMessage, *tool.ToolContext) (tool.Result, error) {
+				Run: func(_ context.Context, raw json.RawMessage, _ *tool.ToolContext) (tool.Result, error) {
 					executions++
+					var args map[string]string
+					if err := json.Unmarshal(raw, &args); err != nil || args["note"] != "operator note "+secret {
+						t.Error("approved tool did not receive its original arguments")
+					}
 					if tc.toolError {
 						return tool.Errorf("probe failed"), nil
 					}
@@ -99,7 +120,7 @@ func TestCaptureApprovalLifecycle(t *testing.T) {
 				},
 			})
 			_, _, err := captureRun(ctx, agentcore.Options{Provider: provider, Tools: []tool.CoreTool{probe}, Hooks: g.Hooks(),
-				PermissionMode: permission.ModeBypass, WorkingDir: t.TempDir(), MaxTurns: 2}, "record this review", nil)
+				PermissionMode: permission.ModeBypass, WorkingDir: t.TempDir(), MaxTurns: 2}, prompt+" "+secret, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -116,14 +137,21 @@ func TestCaptureApprovalLifecycle(t *testing.T) {
 			if tc.action == "invalid" {
 				initialAction = "allow"
 			}
-			wantUserMessage := "record this review"
+			wantUserMessage := prompt + " [REDACTED]"
 			if initialAction == "allow" {
 				// Routine automatic allows keep decision/execution metadata but
 				// intentionally omit the bulky replay context from the audit row.
 				wantUserMessage = ""
 			}
 			if detail.Status != tc.status || detail.DecisionSource != "model" || a == nil || a.ExecutionStatus != tc.execution || a.ToolUseID != "probe-call" || a.UserMessage != wantUserMessage || a.InitialAction != initialAction || a.ModelFallback != (tc.action == "invalid") || a.ProfileID != 7 {
-				t.Fatalf("unexpected review: row=%+v audit=%+v", detail.InterceptApprovalRow, a)
+				t.Fatalf("unexpected review status=%q source=%q audit=%t", detail.Status, detail.DecisionSource, a != nil)
+			}
+			var displayed map[string]string
+			if err := json.Unmarshal(detail.ToolInput, &displayed); err != nil || displayed["note"] != "operator note [REDACTED]" {
+				t.Error("saved approval arguments were not redacted")
+			}
+			if strings.Contains(detail.Reason, secret) || strings.Contains(a.InitialReason, secret) {
+				t.Error("saved approval reason retained the registered secret")
 			}
 			if initialAction == "allow" && (len(a.Context) != 0 || a.UserTruncated || a.ContextTruncated) {
 				t.Fatalf("routine allow retained replay context: %+v", a)

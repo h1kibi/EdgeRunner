@@ -28,8 +28,10 @@ type CheckRequest struct {
 	RulesLoaded        bool
 	AutoPivotScope     bool
 	PivotCloudMetadata bool
+	PivotName          string
+	PivotEpoch         int64
 	FootholdCIDRs      []*net.IPNet
-	// AuthorizedCIDRs 是任务级预授权内网上限；仅在没有 allow 规则时作为跳板内网授权。
+	// AuthorizedCIDRs 是任务级预授权上限；配置读取器时以当前存储为准。
 	AuthorizedCIDRs   []*net.IPNet
 	AllowBoundedProbe bool
 }
@@ -40,6 +42,7 @@ const (
 	ReasonCodeAllowNotMatched       = "allow_not_matched"
 	ReasonCodeRuleReadFailed        = "rule_read_failed"
 	ReasonCodeHostControlPort       = "host_control_port"
+	ReasonCodeHostInterface         = "host_interface"
 	ReasonCodeCloudMetadataDisabled = "cloud_metadata_disabled"
 	ReasonCodeObservationNotMatched = "observation_not_matched"
 	ReasonCodeEnvelopeNotConfigured = "envelope_not_configured"
@@ -62,6 +65,7 @@ type Guard struct {
 	loadTaskRules func(taskID int64) (block, allow []db.AssetInterceptRule, err error)
 	// loadAuthorizedCIDRs 由 server 注入，让工具层不必直接读任务预授权范围表。
 	loadAuthorizedCIDRs func(taskID int64) ([]*net.IPNet, error)
+	loadFootholdCIDRs   func(taskID int64, pivotName string, epoch int64) ([]*net.IPNet, error)
 }
 
 // NewGuard 采集宿主机全部网卡地址，并记录需要始终拒绝的控制端口。
@@ -100,6 +104,11 @@ func NewTaskGuard(loadRules func(int64) ([]db.AssetInterceptRule, []db.AssetInte
 // SetAuthorizedCIDRsLoader 注入任务预授权内网范围读取器；直连与跳板共用。
 func (g *Guard) SetAuthorizedCIDRsLoader(fn func(taskID int64) ([]*net.IPNet, error)) {
 	g.loadAuthorizedCIDRs = fn
+}
+
+// SetFootholdCIDRsLoader supplies verified observations for one live session epoch.
+func (g *Guard) SetFootholdCIDRsLoader(fn func(taskID int64, pivotName string, epoch int64) ([]*net.IPNet, error)) {
+	g.loadFootholdCIDRs = fn
 }
 
 // SetHostIPs 替换宿主机网卡地址集合，供单元测试注入固定地址。
@@ -144,10 +153,12 @@ func (g *Guard) Check(req CheckRequest) Decision {
 	if req.RuleErr != nil {
 		return Decision{ReasonCode: ReasonCodeRuleReadFailed, Reason: "任务拦截规则读取失败，已拒绝出站请求"}
 	}
-	if len(req.AuthorizedCIDRs) == 0 && req.TaskID > 0 && g.loadAuthorizedCIDRs != nil {
-		if cidrs, err := g.loadAuthorizedCIDRs(req.TaskID); err == nil {
-			req.AuthorizedCIDRs = cidrs
+	if req.TaskID > 0 && g.loadAuthorizedCIDRs != nil {
+		cidrs, err := g.loadAuthorizedCIDRs(req.TaskID)
+		if err != nil {
+			return Decision{ReasonCode: ReasonCodeRuleReadFailed, Reason: "任务预授权内网范围读取失败，已拒绝出站请求"}
 		}
+		req.AuthorizedCIDRs = cidrs
 	}
 	host := trimHost(req.Host)
 	port := req.Port
@@ -210,17 +221,11 @@ func (g *Guard) checkDirect(req CheckRequest, port int, ip net.IP, ipOK bool, do
 	if rule, _, ok := db.MatchAssetInterceptRules(req.BlockRules, domains, ips, urls); ok {
 		return Decision{ReasonCode: ReasonCodeBlockRule, Reason: rule.Reason(), RuleID: rule.ID}
 	}
-	// Direct and pivot share one authorization contract: an internal target without
-	// an enabled allow rule must fall inside the task's pre-authorized envelope.
-	// This closes the "direct wide, pivot strict" asymmetry that pushed workers
-	// into hand-rolled port forwards.
+	// An empty envelope means no pre-authorization restriction. When the operator
+	// provides CIDRs, they are an upper bound: internal targets outside the
+	// envelope are refused, while public addresses remain unaffected.
 	internalTarget := (ipOK && IsPrivateOrSharedIP(ip)) || isInternalHostname(strings.TrimSpace(req.Host))
-	// The task envelope is an upper bound, not a fallback for an empty allow
-	// table. An explicit allow rule may narrow this range, but can never widen it.
-	if internalTarget && (req.TaskID > 0 || len(req.AuthorizedCIDRs) > 0) {
-		if len(req.AuthorizedCIDRs) == 0 {
-			return Decision{ReasonCode: ReasonCodeEnvelopeNotConfigured, Reason: "任务未配置预授权内网范围，已拒绝访问内部地址"}
-		}
+	if internalTarget && len(req.AuthorizedCIDRs) > 0 {
 		if !ipOK {
 			return Decision{ReasonCode: ReasonCodeEnvelopeNotMatched, Reason: "目标主机名无法与预授权内网 CIDR 匹配；请改用 IP 或配置 allow 规则"}
 		}
@@ -238,50 +243,52 @@ func (g *Guard) checkPivot(req CheckRequest, host string, port int, ip net.IP, i
 	if rule, _, ok := db.MatchAssetInterceptRules(req.BlockRules, domains, ips, urls); ok {
 		return Decision{ReasonCode: ReasonCodeBlockRule, Reason: rule.Reason(), RuleID: rule.ID}
 	}
-	if ipOK && (ip.IsLoopback() || g.isHostIP(ip)) && g.isControlPort(port) {
-		return Decision{ReasonCode: ReasonCodeHostControlPort, Reason: "目标地址是 ARTEX 控制面自身网卡地址且端口为控制端口，跳板请求已拒绝"}
+	hostIP := ipOK && g.isHostIP(ip)
+	if ipOK && g.isControlPort(port) && (hostIP || IsLoopbackOrLinkLocal(ip)) {
+		return Decision{ReasonCode: ReasonCodeHostControlPort, Reason: "目标是本地控制端口，已拒绝转发请求"}
+	}
+	if hostIP && !ip.IsLoopback() {
+		return Decision{ReasonCode: ReasonCodeHostInterface, Reason: "目标是 ARTEX 宿主机网卡地址，已拒绝转发请求"}
 	}
 	metadata := ipOK && IsCloudMetadataIP(ip)
 	if metadata && !req.PivotCloudMetadata {
 		return Decision{ReasonCode: ReasonCodeCloudMetadataDisabled, Reason: "目标地址是云元数据服务地址，需要开启任务云元数据开关后才允许经跳板访问"}
 	}
 
-	protectedAddress := ipOK && IsLoopbackOrLinkLocal(ip)
 	internalTarget := (ipOK && IsPrivateOrSharedIP(ip)) || isInternalHostname(host)
-	allowConfigured := db.HasEnabledAssetRule(req.AllowRules)
-	// Pivot requests use the same hard envelope. Reachability and allow rules
-	// may narrow it, never bypass it.
-	if internalTarget && (req.TaskID > 0 || len(req.AuthorizedCIDRs) > 0) {
-		if len(req.AuthorizedCIDRs) == 0 {
-			return Decision{ReasonCode: ReasonCodeEnvelopeNotConfigured, Reason: "任务未配置预授权内网范围，已拒绝访问内部地址"}
-		}
+	// Empty envelope = no pre-authorization restriction. A provided envelope is
+	// enforced for internal targets; hard metadata/host/control blocks above are
+	// independent of it.
+	if internalTarget && len(req.AuthorizedCIDRs) > 0 {
 		if !ipOK {
 			return Decision{ReasonCode: ReasonCodeEnvelopeNotMatched, Reason: "目标主机名无法与预授权内网 CIDR 匹配；请改用 IP 或配置 allow 规则"}
 		}
 		if !containsCIDR(req.AuthorizedCIDRs, ip) {
 			return Decision{ReasonCode: ReasonCodeEnvelopeNotMatched, Reason: "目标地址不在任务预授权内网范围内，已拒绝访问"}
 		}
-	} else if internalTarget && !allowConfigured {
-		if len(req.AuthorizedCIDRs) == 0 {
-			return Decision{ReasonCode: ReasonCodeEnvelopeNotConfigured, Reason: "任务未配置预授权内网范围，已拒绝访问内部地址"}
-		}
-		if !ipOK {
-			return Decision{ReasonCode: ReasonCodeEnvelopeNotMatched, Reason: "目标主机名无法与预授权内网 CIDR 匹配；请改用 IP 或配置 allow 规则"}
-		}
-		if !containsCIDR(req.AuthorizedCIDRs, ip) {
-			return Decision{ReasonCode: ReasonCodeEnvelopeNotMatched, Reason: "目标地址不在任务预授权内网范围内，已拒绝访问"}
-		}
-	} else if (protectedAddress || metadata || internalTarget) && !allowConfigured {
-		return Decision{ReasonCode: ReasonCodeAllowNotConfigured, Reason: "任务未配置启用的 allow 规则，已拒绝访问内部地址"}
 	}
 	if gate := db.EvaluateAssetGate(nil, req.AllowRules, domains, ips, urls); !gate.Allowed {
 		return Decision{ReasonCode: ReasonCodeAllowNotMatched, Reason: gate.Reason}
 	}
 
-	// Reachability can narrow an existing authorization, never grant one.
-	if internalTarget && !(ipOK && ip.IsLoopback()) && !metadata && req.AutoPivotScope &&
-		!req.AllowBoundedProbe && !(ipOK && containsCIDR(req.FootholdCIDRs, ip)) {
-		return Decision{ReasonCode: ReasonCodeObservationNotMatched, Reason: "任务已授权，但目标未命中当前通道的可达地址记录"}
+	// Reachability can narrow a provided authorization. An empty envelope means
+	// the operator chose no pre-authorization restriction, so auto scope does not
+	// impose an observation-only block.
+	if internalTarget && len(req.AuthorizedCIDRs) > 0 && !(ipOK && ip.IsLoopback()) && !metadata && req.AutoPivotScope && !req.AllowBoundedProbe {
+		cidrs := req.FootholdCIDRs
+		if g.loadFootholdCIDRs != nil && req.TaskID > 0 {
+			cidrs = nil
+			if req.PivotName != "" && req.PivotEpoch > 0 {
+				var err error
+				cidrs, err = g.loadFootholdCIDRs(req.TaskID, req.PivotName, req.PivotEpoch)
+				if err != nil {
+					return Decision{ReasonCode: ReasonCodeRuleReadFailed, Reason: "当前通道的可达地址读取失败，已拒绝出站请求"}
+				}
+			}
+		}
+		if !ipOK || !containsCIDR(cidrs, ip) {
+			return Decision{ReasonCode: ReasonCodeObservationNotMatched, Reason: "任务已授权，但目标未命中当前通道的可达地址记录"}
+		}
 	}
 	return Decision{Allowed: true}
 }

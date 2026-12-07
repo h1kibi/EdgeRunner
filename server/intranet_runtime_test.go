@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -384,6 +385,65 @@ func TestSuspendExtensionExfilAuditAndSharedExecCleanup(t *testing.T) {
 	}
 }
 
+func TestTaskSuspendRevokesPivotLedger(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	task, err := m.CreateTask("session cleanup", "session revocation fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskID, err := strconv.ParseInt(task.ID, 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.pg.DeleteTask(taskID) })
+	session := openLifecycleFixture(t, task.PivotManager(), "suspend-fixture")
+	epoch := session.StartedAt.UnixNano()
+	assetID, err := m.pg.Assets().UpsertIP(pgdb.UpsertIPReq{IP: "192.0.2.10", TaskID: taskID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.pg.UpsertTaskFoothold(pgdb.TaskFoothold{
+		TaskID: taskID, AssetID: assetID, Kind: "rce_shell", PivotName: session.Name, InstanceEpoch: epoch,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.pg.AppendFootholdProbedCIDR(taskID, session.Name, epoch, "192.0.2.11/32"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.SetTaskPaused(task.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := m.pg.ListTaskFootholds(taskID)
+	if err != nil || len(rows) != 1 || rows[0].State != "lost" {
+		t.Fatalf("suspended session was not marked lost: rows=%+v err=%v", rows, err)
+	}
+	verified, err := m.pg.ListVerifiedFootholdCIDRs(taskID, session.Name, epoch)
+	if err != nil || len(verified) != 0 {
+		t.Fatalf("suspended session retained verified scope: %v, %v", verified, err)
+	}
+}
+
+func openLifecycleFixture(t *testing.T, manager *pivot.Manager, name string) *pivot.Session {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = l.Close() })
+	addr := l.Addr().(*net.TCPAddr)
+	session, err := manager.OpenWithAuth(t.Context(), pivot.Spec{
+		Name: name, Mode: pivot.ModePortForward, Host: addr.IP.String(), Port: addr.Port,
+	}, pivot.Auth{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return session
+}
+
 func TestCanarySecretRedactionAndCrossTaskArchiveIsolation(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
@@ -457,7 +517,9 @@ func TestCanarySecretRedactionAndCrossTaskArchiveIsolation(t *testing.T) {
 	}
 
 	// Known-secret redactor must scrub plaintext before reaching review logs/prompts.
-	m.ensureTaskSecretsLoaded(ownerID)
+	if err := m.ensureTaskSecretsLoaded(ownerID); err != nil {
+		t.Fatal(err)
+	}
 	if scrubbed := m.redactKnownSecrets("DSN password=" + canary + " end"); strings.Contains(scrubbed, canary) || !strings.Contains(scrubbed, "credential:") {
 		t.Fatalf("known secret not scrubbed: %q", scrubbed)
 	}

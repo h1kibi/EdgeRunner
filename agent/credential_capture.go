@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -15,11 +17,12 @@ import (
 // credentialCaptureFields is the caller-provided metadata used to pick the right
 // secret out of recent output.
 type credentialCaptureFields struct {
-	Role     string
-	Kind     string
-	Username string
-	Endpoint string
-	Protocol string
+	Role       string
+	HeaderName string
+	Kind       string
+	Username   string
+	Endpoint   string
+	Protocol   string
 }
 
 var (
@@ -151,39 +154,121 @@ func unquoteSQLValue(value string) string {
 	return strings.TrimSpace(v)
 }
 
-// autoCaptureCredential searches the current intent's recent steps, then its
-// artifact directory, for a verbatim secret matching the caller's metadata.
+// credentialSourceAsset resolves the asset a captured credential came from.
+// The activity's node is authoritative; the run's owner intent is the fallback
+// for task-wide windows. When the caller supplied an endpoint, prefer the
+// anchored asset whose host matches it instead of the first of several targets.
+func (t *ToolSet) credentialSourceAsset(activity db.Activity, endpoint string) *int64 {
+	if t == nil || t.ts == nil {
+		return nil
+	}
+	nodes := make([]int64, 0, 2)
+	if activity.NodeID != nil && *activity.NodeID > 0 {
+		nodes = append(nodes, *activity.NodeID)
+	}
+	if t.ownerNode > 0 && (len(nodes) == 0 || nodes[0] != t.ownerNode) {
+		nodes = append(nodes, t.ownerNode)
+	}
+	for _, node := range nodes {
+		byNode, err := t.ts.AssetIDsForNodes([]int64{node})
+		if err != nil {
+			continue
+		}
+		ids := byNode[node]
+		if len(ids) == 0 {
+			continue
+		}
+		if host := endpointHost(endpoint); host != "" && t.as != nil {
+			if assets, aerr := t.as.GetByIDs(ids); aerr == nil {
+				for _, asset := range assets {
+					if assetMatchesHosts(asset, map[string]bool{host: true}) {
+						id := asset.ID
+						return &id
+					}
+				}
+			}
+		}
+		id := ids[0]
+		return &id
+	}
+	return nil
+}
+
+func endpointHost(endpoint string) string {
+	value := strings.TrimSpace(endpoint)
+	if value == "" {
+		return ""
+	}
+	if u, err := url.Parse(value); err == nil && u.Hostname() != "" {
+		return strings.ToLower(u.Hostname())
+	}
+	if host, _, err := net.SplitHostPort(value); err == nil && host != "" {
+		return strings.ToLower(strings.Trim(host, "[]"))
+	}
+	if i := strings.IndexAny(value, "/?#"); i >= 0 {
+		value = value[:i]
+	}
+	if host, _, err := net.SplitHostPort(value); err == nil && host != "" {
+		return strings.ToLower(strings.Trim(host, "[]"))
+	}
+	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(value), "."))
+}
+
+// autoCaptureCredential searches the current intent's recent steps, then the
+// whole task's recent tool output, then its artifact directory, for a verbatim
+// secret matching the caller's metadata.
 func (t *ToolSet) autoCaptureCredential(fields credentialCaptureFields) (db.TaskCredential, string, error) {
 	if t == nil || t.creds == nil || t.taskID <= 0 {
 		return db.TaskCredential{}, "", errors.New("凭据服务未配置")
 	}
 	if t.ts != nil {
-		activities, err := t.ts.RecentActivities(t.ownerNode, 20)
-		if err != nil {
-			return db.TaskCredential{}, "", fmt.Errorf("读取最近执行步骤失败：%w", err)
+		windows := []struct {
+			node  int64
+			limit int
+		}{{t.ownerNode, 20}}
+		if t.ownerNode > 0 {
+			// A secret may surface in an earlier work and only be referenced in the
+			// current one; fall back to a bounded task-wide window instead of forcing
+			// the worker to page history manually.
+			windows = append(windows, struct {
+				node  int64
+				limit int
+			}{0, 200})
 		}
-		for _, activity := range activities {
-			// Only tool output is evidence of a real secret; model text, usage
-			// rows and summaries can repeat fabricated or quoted values.
-			if activity.Kind != "tool_result" {
-				continue
-			}
-			text := activity.Summary + "\n" + activity.Detail
-			if fields.Username != "" && !db.VerifyCredentialInSourceText(text, fields.Username) {
-				continue
-			}
-			secret, kind := extractCredentialCandidate(text, fields)
-			if secret == "" {
-				continue
-			}
-			in := captureCredentialRecord(fields, kind)
-			source := activity.ID
-			in.SourceActivityID = &source
-			saved, err := t.creds.StoreCandidate(t.taskID, in, secret)
+		seen := map[int64]bool{}
+		for _, window := range windows {
+			activities, err := t.ts.RecentActivities(window.node, window.limit)
 			if err != nil {
-				return db.TaskCredential{}, "", fmt.Errorf("加密写入凭据失败：%w", err)
+				return db.TaskCredential{}, "", fmt.Errorf("读取最近执行步骤失败：%w", err)
 			}
-			return saved, fmt.Sprintf("activity:%d", activity.ID), nil
+			for _, activity := range activities {
+				if seen[activity.ID] {
+					continue
+				}
+				seen[activity.ID] = true
+				// Only tool output is evidence of a real secret; model text, usage
+				// rows and summaries can repeat fabricated or quoted values.
+				if activity.Kind != "tool_result" {
+					continue
+				}
+				text := activity.Summary + "\n" + activity.Detail
+				if fields.Username != "" && !db.VerifyCredentialInSourceText(text, fields.Username) {
+					continue
+				}
+				secret, kind := extractCredentialCandidate(text, fields)
+				if secret == "" {
+					continue
+				}
+				in := captureCredentialRecord(fields, kind)
+				source := activity.ID
+				in.SourceActivityID = &source
+				in.SourceAssetID = t.credentialSourceAsset(activity, fields.Endpoint)
+				saved, err := t.creds.StoreCandidate(t.taskID, in, secret)
+				if err != nil {
+					return db.TaskCredential{}, "", fmt.Errorf("加密写入凭据失败：%w", err)
+				}
+				return saved, fmt.Sprintf("activity:%d", activity.ID), nil
+			}
 		}
 	}
 	if secret, kind, rel := t.captureFromArtifacts(fields); secret != "" {
@@ -193,17 +278,18 @@ func (t *ToolSet) autoCaptureCredential(fields credentialCaptureFields) (db.Task
 		}
 		return saved, "artifact:" + rel, nil
 	}
-	return db.TaskCredential{}, "", errors.New("未在最近 20 条步骤或本意图产物中找到逐字凭据；请用 record_fact 的 credential_candidates 显式提交")
+	return db.TaskCredential{}, "", errors.New("未在最近步骤或本意图产物中找到逐字凭据；请用 record_fact 的 credential_candidates 显式提交")
 }
 
 func captureCredentialRecord(fields credentialCaptureFields, kind string) db.TaskCredential {
 	return db.TaskCredential{
-		Role:     strings.TrimSpace(fields.Role),
-		Kind:     captureKind(fields.Kind, kind),
-		Username: strings.TrimSpace(fields.Username),
-		Endpoint: strings.TrimSpace(fields.Endpoint),
-		Protocol: strings.TrimSpace(fields.Protocol),
-		Health:   "unknown",
+		Role:       strings.TrimSpace(fields.Role),
+		HeaderName: strings.TrimSpace(fields.HeaderName),
+		Kind:       captureKind(fields.Kind, kind),
+		Username:   strings.TrimSpace(fields.Username),
+		Endpoint:   strings.TrimSpace(fields.Endpoint),
+		Protocol:   strings.TrimSpace(fields.Protocol),
+		Health:     "unknown",
 	}
 }
 

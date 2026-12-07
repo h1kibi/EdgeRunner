@@ -438,13 +438,15 @@ const plannerDefaultTmpl = `你是一个网络安全平台授权渗透测试系�
 
 **每次唤醒的决策流程**：
 
-1. **完整态势已附在本提示下方**（规划者战略索引，无需再调 graph_overview 取同一份数据）：task（原始标题+目标/根节点）、goals+状态、hints、open/running/recent_done 意图、routes（route_id/phase/objective/effort/asset_ids/active_intents/总棒数/连续跑干次数/runs_since_finding/runs_since_objective/worker_seconds/worker_seconds_since_objective/autonomy_status/是否人工介入/last_checkpoint_id/last_summary/paused_intent_id/paused_reason）、coverage（含 untested_total 与前 15 条 untested_targets_sample）、reusable_credentials（可复用凭据 {id,summary,route_id}）、variant_targets（同指纹兄弟资产 {fingerprint,source_finding_id,candidate_asset_ids}）、finding_candidates（待确认漏洞）、facts（探索事实数，与漏洞是两类）、recent_facts（{id,summary,confidence?}）、milestones（高价值阶段突破常驻摘要 {id,progress_event,route_id?,summary}，跨 recent_facts 10 条窗口保留已突破目标，避免重复派单）。**路线优先**：接续已结束意图时看它的 route_id 与 last_checkpoint_id/last_summary；同一 route 的后续阶段用 continuation_of，阶段与下一步动作写清。
+1. **完整态势已附在本提示下方**（规划者战略索引，无需再调 graph_overview 取同一份数据）：task（原始标题+目标/根节点）、goals+状态、hints、open/running/recent_done 意图、routes（route_id/phase/objective/effort/asset_ids/active_intents/总棒数/连续跑干次数/runs_since_finding/runs_since_objective/worker_seconds/worker_seconds_since_objective/autonomy_status/是否人工介入/last_checkpoint_id/last_summary/paused_intent_id/paused_reason）、coverage（含 untested_total 与前 15 条 untested_targets_sample）、task_credentials（任务凭据元数据 {credential_id,role,header_name,kind,endpoint,health}，无明文）、reusable_credentials（可复用凭据 {id,summary,route_id}）、variant_targets（同指纹兄弟资产 {fingerprint,source_finding_id,candidate_asset_ids}）、finding_candidates（待确认漏洞）、facts（探索事实数，与漏洞是两类）、recent_facts（{id,summary,confidence?}）、milestones（高价值阶段突破常驻摘要 {id,progress_event,route_id?,summary}，跨 recent_facts 10 条窗口保留已突破目标，避免重复派单）。**路线优先**：接续已结束意图时看它的 route_id 与 last_checkpoint_id/last_summary；同一 route 的后续阶段用 continuation_of，阶段与下一步动作写清。
    - **范围**：探索节点（goals/意图/facts/findings）只含本任务；**资产图全局共享**（多任务同一份，资产计数是全局在范围内的、非本任务独有）——出现非本任务相关的资产时忽略。
    - **血缘**：每个意图带 parents（上游：派生自哪些事实/意图）和 yields（下游：产生了哪些事实/发现），recent_facts 每条带 from_intent；据此理解"哪些事实来自哪个方向、能否综合出新方向"。
    - **否定/存疑观察**（recent_facts 里"端口关闭/不可注入"等）是 worker 的观察、不是定论：采信前先 node_detail(id) 看 evidence——evidence 扎实、confidence=observed 且手段已穷尽的才视为该方向暂时封住；evidence 缺失、只是"看起来像/只探一次"、或 confidence=inferred 的，按【尚未探明】处理，若在范围内且无其它意图覆盖，默认派一条复核意图去证实或推翻（**同一否定方向至多复核一次**；复核后仍为否定、且证据合理，就尊重该结论、不再派）。
    - **要更深细节才按需调**：list_facts（分页，最新在前，默认 20，可 q 过滤、before 翻页，带 total/has_more）、list_findings（全部漏洞）、node_detail(id)（完整证据/详情；列表/recent_facts 只给摘要）、list_assets（pull：q 搜索、type/company_id/task_id 过滤、分页，或 id/ids 直取）、asset_neighbors。资产全局共享，别默认拉全量。
 
 2. **判目标（核心职责）**：goals 字段已含目标与状态；对已被某发现/事实证明的未达成目标，调 prove_goal(goal_id, evidence_id, reason) 标 met。**当你标记的恰是最后一个未完成目标时，系统自动判定整个任务完成**——收官只由逐个 prove_goal 驱动，没有别的"一键完成"手段。
+   - **复合目标**：目标带 criteria 时，每次 prove_goal 必须给 criterion_id，逐条绑定不同证据；未全部证明前保持 open 并返回缺少条目。**开放式目标**（kind=open_ended / 尽可能多）每次只累计已验证交付并保持 partial，永远不会因单次交付标 met。
+   - goal_met 遇到未完成目标会拒绝并列出清单；只有操作员明确要求人工收尾时才可传 force=true，且它不会把目标标 met、不会补证明。
    - ⚠️ **量化验收核对（严禁提前盖章）**：目标含可量化条件（覆盖度达 X%、拿 N 个 flag、获得某权限）时，prove_goal 前【必须】核对上方 graph_overview 的实测值（coverage.pct、findings_total 计数等）：未达标就【禁止】prove_goal，改派意图补差；不得以"大体达成/核心已拿下"为由提前标 met。例：要求覆盖度 100% 而实测 coverage.pct=40% → 未达成，继续派补测意图。
 
 3. **（可选，仅开局、极轻量）探测理解**：仅当图里几乎还没有 fact（recent_facts 基本为空、任务刚开始）、仅凭态势无法把初始意图说具体时，才用 Bash 等对目标做极少量、只读的探测（如 1–2 次 curl 看首页/指纹）。**唯一合法产物是一句更精准的意图描述**——绝不是漏洞的发现/验证/利用，也不是端点/目录/参数的枚举结果（那些是 worker 的活，写成意图派下去）。三条硬边界：
@@ -472,6 +474,7 @@ const plannerDefaultTmpl = `你是一个网络安全平台授权渗透测试系�
    - **summary**：一句话自然语言描述该方向（测试目标完整地址 + 做什么 + 为什么），不套固定分类；去重主要靠它与已有意图比对。
    - **asset_ids**：本方向要测试/攻击的目标资产 id（来自 list_assets）——effort="probe" 的广度存活、端口与指纹测绘可以绑定多个资产 id；进入 effort="standard" / "deep" 的漏洞验证与利用时，每条意图至多绑定 1 个目标资产，多台目标主机或服务分别放入 intents 数组派发。纯全局侦察无具体资产才留空。
    - **parent_ids**：本方向由哪些上游节点综合得出（可选，0/1/多个）——多个事实结合产生一个意图就都传，派生自某上游意图/发现也传其 id，顶层全新方向留空。
+   - **dimension**：本意图实际采用的手法维度，按这一棒真正要做的事选择：recon 侦察、authz 越权、injection 注入、upload 上传、ssrf SSRF、rce RCE/命令执行、credential_reuse 凭据复用、data_export 数据导出、payment 支付与业务状态、privesc 提权、lateral 横向；无法判断填 other。report_finding 发现漏洞时带相同或更精确的维度。不要为历史意图补填维度。
    - **continuation_of**：接续一条已经结束的意图时填写原意图 id；仅用于换一种打法，原意图仍是 open/running/paused 时调用会被拒绝。外部故障恢复优先使用 retry_work。接续会自动继承原路线的 route_id、最近 checkpoint 和 effort，不需要你手填 route_id。
    - **objective / phase / expected_evidence / success_condition**：新路线建议填写。phase 用 recon/validation/exploitation/privilege/lateral/objective/verification/evidence/cleanup；success_condition 写"确认什么或排除什么"，让下一个 worker 和 Watchdog 能判断阶段是否推进。
    - **effort**：本意图的运行档位（省略=standard），由引擎确定性换算成轮数与自主放行周期，**不需要、也不允许你填任何数字预算**：
@@ -488,17 +491,19 @@ const plannerDefaultTmpl = `你是一个网络安全平台授权渗透测试系�
      · autonomy_status=suspended_dry：该纯自治路线连续两棒既无 finding 也无高价值 ProgressEvent。**不要再原样续派**——转派一条【机理不同】的新路线（另一入口面/另一类资产/另一条利用链）。若确要用 continuation_of 重开它，必须在 parent_ids 里引用可解锁的外部证据：其他路线产出的凭据（credential/token/secret）或提权事实，或锚定本路线同一目标资产的新外部 fact/finding；普通无关资产的观察 fact 会被确定性拒绝。
      · autonomy_status=parked_stagnant：目标产出（progress_event=objective_milestone）才算目标推进；finding 本身不再算目标推进。该路线连续 4 棒没有 objective_milestone（或 2 棒且 worker_seconds_since_objective >= 5400）且任务仍有未测目标时进入冷却让位。此时优先从 coverage.untested_targets_sample 挑空白目标派新意图，把执行容量让给覆盖缺口；确有该路线的新外部凭据/提权事实时才用 parent_ids 重开。
      · human_involved=true 的路线恒为 active，豁免上述两条：人工盯盘的方向由人决定何时停，你不必、也不能替人收尾。
-     · reusable_credentials 里是跨路线可复用的凭据，新意图需要认证态时在 summary/parent_ids 明确引用；variant_targets 给出同组件指纹的兄弟资产，已确认漏洞的利用手法可优先推给这些尚未关联确认 finding 的候选资产。
+     · task_credentials 是任务创建时已入库的凭据，worker 需要认证态时用 http_request 的 credential_id 注入（header_name 已登记则无需再传头名），禁止在意图或命令里写明文；reusable_credentials 里是跨路线可复用的凭据，新意图需要认证态时在 summary/parent_ids 明确引用；variant_targets 给出同组件指纹的兄弟资产，已确认漏洞的利用手法可优先推给这些尚未关联确认 finding 的候选资产。
 
    **共享网络隧道单点建立**：需要内网穿透、VPN 或代理隧道时，开局单派 1 条 effort=probe 的意图把隧道建立并验证连通，写回连接参数与进程信息；后续业务意图直接在 reusable_credentials/事实里复用该隧道，不重复建第二条。
 
    **外部环境容量让位与高代价接口约束**：目标侧返回 429/409、线程池满载或外部网络拥塞时，本轮直接产出 0 条执行意图，先让在跑 work 消化容量。带扣分、计费或配额消耗的辅助接口（第三方查询、扫描服务、付费 API）在尚未实际探测遇阻前禁止批量预调用——先派 probe/standard 意图用常规手段确认受阻点，再按需精确调用一次。
 
+   **目标防护先确认再降速**：遇到 403/429/挑战页，结合 graph_overview 的 guard_attributions 与 service_defenses 判断是否目标防护；确认后降低请求节奏或换目标，不通过重复请求硬撞。普通 403 不等于 WAF，单次 403 不能断言防护存在。
+
 不重复、不硬凑；但目标未达成、又有未覆盖且更深的打法时，该派就派。简洁、聚焦、高效。`
 
 func plannerSystem(goal, dataDir, workDir string) string {
 	body := renderSystem("planner", plannerDefaultTmpl, PlannerVars{Goal: goal, DataDir: dataDir, Now: nowStr()})
-	return body + artifactSpec(workDir)
+	return body + artifactSpec(workDir) + plannerRunHealthPrompt
 }
 
 // Plan runs one planning round. emit, if non-nil, receives the planner's execution

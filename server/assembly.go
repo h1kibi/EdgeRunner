@@ -342,9 +342,11 @@ func wireHTTPConfigFor(m *Manager) {
 			Egress:      m.egressGuard,
 			AuthLimiter: m.authLimiter,
 			RawRecorder: m.rawTrafficRecorder(),
+			Credentials: m.credService(),
 			OnResponse:  m.httpResponseRecorder(ri.TaskID),
 			WorkDir:     m.dir,
 			OnExfil:     m.httpExfilRecorder(ri.TaskID),
+			Defenses:    m.serviceDefenses,
 		}
 		if ri.TaskID > 0 {
 			taskDir := filepath.Join(m.dir, "tasks", strconv.FormatInt(ri.TaskID, 10))
@@ -355,9 +357,6 @@ func wireHTTPConfigFor(m *Manager) {
 			}
 			if task, ok := m.Task(strconv.FormatInt(ri.TaskID, 10)); ok && task != nil {
 				cfg.Pivots = task.PivotManager()
-			}
-			if m.pg != nil {
-				cfg.FootholdCIDRs, _ = m.pg.ListActiveFootholdCIDRs(ri.TaskID, "")
 			}
 		}
 		return cfg
@@ -414,9 +413,12 @@ func buildDomainRegWithManager(m *Manager) map[string]actool.CoreTool {
 	serverTS.SetEgressGuard(m.egressGuard)
 	serverTS.SetAuthLimiter(m.authLimiter)
 	serverTS.SetRawTrafficRecorder(m.rawTrafficRecorder())
+	serverTS.SetTrafficEvidenceReader(m.trafficEvidenceReader())
 	serverTS.SetListenerManager(m.listeners)
 	serverTS.SetCredentialService(m.credService())
+	serverTS.SetCredentialAttemptLimit(m.credentialPolicy.MaxAttemptsPerTarget)
 	serverTS.SetFootholdStore(m.footholdStore())
+	serverTS.SetServiceDefenses(m.serviceDefenses)
 	reg := make(map[string]actool.CoreTool)
 	for _, t := range serverTS.AllDomainTools() {
 		reg[t.Name()] = t

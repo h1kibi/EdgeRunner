@@ -533,7 +533,7 @@ func stageTaskArchivePackageDelete(archivePath string, archiveID int64) (string,
 	return staged, false, nil
 }
 
-func writeTaskArchivePackage(path, payloadDir string, snapshot *pgdb.TaskArchiveSnapshot) (originalSize, compressedSize int64, checksum string, err error) {
+func (m *Manager) writeTaskArchivePackage(path, payloadDir string, snapshot *pgdb.TaskArchiveSnapshot) (originalSize, compressedSize int64, checksum string, err error) {
 	if snapshot == nil {
 		return 0, 0, "", errors.New("nil task archive snapshot")
 	}
@@ -580,12 +580,20 @@ func writeTaskArchivePackage(path, payloadDir string, snapshot *pgdb.TaskArchive
 	}
 	tarWriter := tar.NewWriter(encoder)
 	walkErr := filepath.WalkDir(payloadDir, func(current string, entry fs.DirEntry, walkErr error) error {
+		relative, err := filepath.Rel(payloadDir, current)
+		if err != nil {
+			return err
+		}
+		name := filepath.ToSlash(relative)
+		// Member names are part of the archive even when there is no body to scrub.
+		if m.archiveRedactedText(name) != name {
+			return errors.New("归档文件名或目录名含需脱敏内容，无法发布归档")
+		}
 		if walkErr != nil {
 			return walkErr
 		}
-		relative, err := filepath.Rel(payloadDir, current)
-		if err != nil || relative == "." {
-			return err
+		if relative == "." {
+			return nil
 		}
 		info, err := entry.Info()
 		if err != nil {
@@ -595,28 +603,46 @@ func writeTaskArchivePackage(path, payloadDir string, snapshot *pgdb.TaskArchive
 			// 归档格式端到端只支持普通文件与目录（解包端对其它类型直接报错），
 			// 无法还原符号链接。跳过而非整包失败：不读取链接目标(lstat，不越出目录树)，
 			// 也不写入 symlink 条目；链接指向树内时目标文件本身仍会被单独遍历归档。
-			log.Printf("[task-archive] 跳过符号链接（归档不支持，不影响其它文件）：%s", current)
+			log.Printf("[task-archive] 跳过符号链接（归档不支持，不影响其它文件）：%s", name)
 			return nil
 		}
 		header, err := tar.FileInfoHeader(info, "")
 		if err != nil {
 			return err
 		}
-		header.Name = filepath.ToSlash(relative)
-		if err := tarWriter.WriteHeader(header); err != nil {
-			return err
-		}
+		header.Name = name
 		if entry.IsDir() {
-			return nil
+			return tarWriter.WriteHeader(header)
 		}
-		originalSize += info.Size()
-		input, err := os.Open(current)
+		// LLM records were scrubbed line by line. Preserve streaming for this table.
+		if header.Size == 0 || name == pgdb.TaskArchiveLLMRecordsPath {
+			if err := tarWriter.WriteHeader(header); err != nil {
+				return err
+			}
+			originalSize += info.Size()
+			input, err := os.Open(current)
+			if err != nil {
+				return err
+			}
+			_, copyErr := io.Copy(tarWriter, input)
+			closeErr := input.Close()
+			return errors.Join(copyErr, closeErr)
+		}
+		data, err := os.ReadFile(current)
 		if err != nil {
 			return err
 		}
-		_, copyErr := io.Copy(tarWriter, input)
-		closeErr := input.Close()
-		return errors.Join(copyErr, closeErr)
+		data, err = m.redactArchiveMember(name, data)
+		if err != nil {
+			return err
+		}
+		header.Size = int64(len(data))
+		if err := tarWriter.WriteHeader(header); err != nil {
+			return err
+		}
+		originalSize += int64(len(data))
+		_, err = tarWriter.Write(data)
+		return err
 	})
 	if walkErr != nil {
 		_ = tarWriter.Close()
@@ -628,6 +654,9 @@ func writeTaskArchivePackage(path, payloadDir string, snapshot *pgdb.TaskArchive
 		return 0, 0, "", err
 	}
 	if err := encoder.Close(); err != nil {
+		return 0, 0, "", err
+	}
+	if err := os.Chmod(temporary, archiveFileMode); err != nil {
 		return 0, 0, "", err
 	}
 	if err := file.Sync(); err != nil {
@@ -643,9 +672,6 @@ func writeTaskArchivePackage(path, payloadDir string, snapshot *pgdb.TaskArchive
 	compressedSize = stat.Size()
 	checksum = hex.EncodeToString(hasher.Sum(nil))
 	if err := os.Rename(temporary, path); err != nil {
-		return 0, 0, "", err
-	}
-	if err := os.Chmod(path, archiveFileMode); err != nil {
 		return 0, 0, "", err
 	}
 	committed = true

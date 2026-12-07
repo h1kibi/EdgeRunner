@@ -6,10 +6,17 @@ import "database/sql"
 // exploration and its direct source tasks. Anything else returns no row, which
 // keeps a proof check from reading another task's trace by guessing ids.
 func (s *ExplorationStore) ActivitiesByIDs(ids []int64) ([]Activity, error) {
-	if s == nil || len(ids) == 0 {
+	if s == nil {
 		return nil, nil
 	}
-	rows, err := s.db.Query(`SELECT a.id, COALESCE(a.worker,''), COALESCE(a.kind,''),
+	return scopedActivitiesByIDs(s.db, s.expID, ids)
+}
+
+func scopedActivitiesByIDs(q rowsQuerier, explorationID int64, ids []int64) ([]Activity, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	rows, err := q.Query(`SELECT a.id, COALESCE(a.worker,''), COALESCE(a.kind,''),
        COALESCE(a.tool,''), COALESCE(a.tool_use_id,''), a.is_error,
        COALESCE(a.summary,''), COALESCE(a.detail,''), a.metadata, a.created_at
 FROM activity a
@@ -24,7 +31,7 @@ WHERE a.id = ANY($1)
       WHERE owner.exploration_id = $2 AND owner.deleted_at IS NULL
     )
   )
-ORDER BY a.id`, ids, s.expID)
+ORDER BY a.id`, ids, explorationID)
 	if err != nil {
 		return nil, err
 	}
@@ -48,7 +55,7 @@ func (s *ExplorationStore) RecentActivities(nodeID int64, limit int) ([]Activity
 	if s == nil {
 		return nil, nil
 	}
-	if limit <= 0 || limit > 50 {
+	if limit <= 0 || limit > 500 {
 		limit = 20
 	}
 	const cols = `id, COALESCE(node_id,0), COALESCE(worker,''), COALESCE(kind,''), COALESCE(tool,''),

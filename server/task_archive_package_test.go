@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	pgdb "github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/traffic"
 	"github.com/klauspost/compress/zstd"
 )
 
@@ -19,9 +21,10 @@ func TestTaskArchivePackageFilesRoundTrip(t *testing.T) {
 	taskFile := filepath.Join(dataDir, "tasks", taskID, "uploads", "evidence.txt")
 	transcriptFile := filepath.Join(dataDir, "transcripts", "exp73-worker-1.jsonl")
 	unrelatedTranscript := filepath.Join(dataDir, "transcripts", "exp74-worker-1.jsonl")
+	const transcriptBody = `{"body":"transcript"}` + "\n"
 	for path, body := range map[string]string{
 		taskFile:            "task evidence",
-		transcriptFile:      "transcript",
+		transcriptFile:      transcriptBody,
 		unrelatedTranscript: "leave me hot",
 	} {
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -59,7 +62,7 @@ func TestTaskArchivePackageFilesRoundTrip(t *testing.T) {
 		FormatVersion: pgdb.TaskArchiveFormatVersion, TaskID: 42, ExplorationID: explorationID,
 		StreamedTables: map[string]string{"llm_records": pgdb.TaskArchiveLLMRecordsPath},
 	}
-	original, compressed, checksum, err := writeTaskArchivePackage(archivePath, stage.payload, snapshot)
+	original, compressed, checksum, err := (&Manager{}).writeTaskArchivePackage(archivePath, stage.payload, snapshot)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +88,7 @@ func TestTaskArchivePackageFilesRoundTrip(t *testing.T) {
 	if err := installed.commit(); err != nil {
 		t.Fatal(err)
 	}
-	for path, want := range map[string]string{taskFile: "task evidence", transcriptFile: "transcript"} {
+	for path, want := range map[string]string{taskFile: "task evidence", transcriptFile: transcriptBody} {
 		got, err := os.ReadFile(path)
 		if err != nil || string(got) != want {
 			t.Fatalf("restored %s = %q, %v; want %q", path, got, err, want)
@@ -93,6 +96,134 @@ func TestTaskArchivePackageFilesRoundTrip(t *testing.T) {
 	}
 	if err := extractTaskArchivePackage(archivePath, "deadbeef", filepath.Join(dataDir, "bad-checksum")); err == nil {
 		t.Fatal("checksum mismatch was accepted")
+	}
+}
+
+// The package gets redacted workspace/transcript bytes while the staged
+// originals remain untouched, so a later failure can roll the hot files back
+// without losing or rewriting their content.
+func TestTaskArchivePackageRedactsWithoutTouchingStagedOriginals(t *testing.T) {
+	dataDir := t.TempDir()
+	const canary = "canary-token-7f4c"
+	const escapedCanary = "canary<transcript>8b2"
+	taskID := "42"
+	explorationID := int64(73)
+	taskFile := filepath.Join(dataDir, "tasks", taskID, "uploads", "notes.txt")
+	binaryFile := filepath.Join(dataDir, "tasks", taskID, "uploads", "evidence.bin")
+	transcriptFile := filepath.Join(dataDir, "transcripts", "exp73-worker-1.jsonl")
+	originals := map[string]string{
+		taskFile:       "env token=" + canary + "\n",
+		binaryFile:     "head\x00" + canary + "\x00tail",
+		transcriptFile: `{"body":"canary\u003ctranscript\u003e8b2"}` + "\r\n" + `{"body":"canary-token-7f4c","body":"last value"}`,
+	}
+	for path, body := range originals {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	stage, err := stageTaskArchiveFiles(dataDir, 1, taskID, explorationID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	archivePath := taskArchivePath(dataDir, 1, taskID)
+	snapshot := &pgdb.TaskArchiveSnapshot{
+		FormatVersion: pgdb.TaskArchiveFormatVersion, TaskID: 42, ExplorationID: explorationID,
+	}
+	m := &Manager{descriptionSecrets: map[int64][]string{42: {canary, escapedCanary}}}
+	originalSize, _, checksum, err := m.writeTaskArchivePackage(archivePath, stage.payload, snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	extracted := filepath.Join(dataDir, "extract")
+	if err := extractTaskArchivePackage(archivePath, checksum, extracted); err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := os.Stat(filepath.Join(extracted, "manifest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	extractedSize := manifest.Size()
+	for name, want := range map[string]string{
+		filepath.Join("files", "tasks", taskID, "uploads", "notes.txt"):    "env token=[REDACTED]\n",
+		filepath.Join("files", "tasks", taskID, "uploads", "evidence.bin"): "head\x00[REDACTED]\x00tail",
+		filepath.Join("files", "transcripts", "exp73-worker-1.jsonl"):      `{"body":"[REDACTED]"}` + "\r\n" + `{"body":"last value"}`,
+	} {
+		got, err := os.ReadFile(filepath.Join(extracted, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != want {
+			t.Fatalf("package member %s = %q, want %q", name, got, want)
+		}
+		extractedSize += int64(len(got))
+	}
+	if originalSize != extractedSize {
+		t.Fatalf("package original size=%d, extracted payload size=%d", originalSize, extractedSize)
+	}
+
+	// Simulate a failure after package preparation: rollback must restore the
+	// original hot bytes, not the redacted copy.
+	if err := stage.rollback(); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range originals {
+		got, err := os.ReadFile(path)
+		if err != nil || string(got) != want {
+			t.Fatalf("rollback changed %s: got=%q err=%v want=%q", path, got, err, want)
+		}
+	}
+}
+
+func TestTaskArchivePackageRejectsSensitiveMembers(t *testing.T) {
+	const canary = "canary-token-7f4c"
+	m := &Manager{descriptionSecrets: map[int64][]string{42: {canary}}}
+	for _, tc := range []struct{ name, member, body string }{
+		{"empty file name", "files/tasks/42/" + canary + ".txt", ""},
+		{"directory name", "files/tasks/42/" + canary + "/notes.txt", "ordinary notes"},
+		{"malformed transcript", "files/transcripts/exp1-worker.jsonl", `{"body":`},
+		{"secret in transcript key", "files/transcripts/exp1-worker.jsonl", `{"canary-token\u002d7f4c":"value"}`},
+		{"evidence body", "evidence/blobs/evidence.bin", "prefix\x00" + canary},
+		{"inline traffic body", "traffic/traffic.json", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			payload := filepath.Join(dir, "payload")
+			member := filepath.Join(payload, filepath.FromSlash(tc.member))
+			body := []byte(tc.body)
+			if tc.member == "traffic/traffic.json" {
+				var err error
+				body, err = json.Marshal(traffic.ArchiveSnapshot{
+					Version: 1, Exchanges: []traffic.ArchiveExchange{{RespBody: []byte(canary)}},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.MkdirAll(filepath.Dir(member), archiveDirMode); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(member, body, archiveFileMode); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, "task.tar.zst")
+			snapshot := &pgdb.TaskArchiveSnapshot{FormatVersion: pgdb.TaskArchiveFormatVersion, TaskID: 42}
+			if _, _, _, err := m.writeTaskArchivePackage(path, payload, snapshot); err == nil || strings.Contains(err.Error(), canary) {
+				t.Fatalf("expected a secret-free rejection, got %v", err)
+			}
+			for _, output := range []string{path, path + ".partial"} {
+				if _, err := os.Stat(output); !os.IsNotExist(err) {
+					t.Fatalf("rejected archive left %s: %v", output, err)
+				}
+			}
+			if got, err := os.ReadFile(member); err != nil || !bytes.Equal(got, body) {
+				t.Fatalf("source member changed: %v", err)
+			}
+		})
 	}
 }
 
@@ -113,7 +244,7 @@ func TestTaskArchivePackageSkipsSymlink(t *testing.T) {
 
 	archivePath := filepath.Join(dataDir, "archive.tar.zst")
 	snapshot := &pgdb.TaskArchiveSnapshot{FormatVersion: pgdb.TaskArchiveFormatVersion, TaskID: 42}
-	_, _, checksum, err := writeTaskArchivePackage(archivePath, payload, snapshot)
+	_, _, checksum, err := (&Manager{}).writeTaskArchivePackage(archivePath, payload, snapshot)
 	if err != nil {
 		t.Fatalf("archive should skip symlink, not fail: %v", err)
 	}

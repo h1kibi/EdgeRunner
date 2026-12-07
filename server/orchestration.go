@@ -330,7 +330,7 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 			// 共享的建后流程,与 HTTP 建任务(server.go createTask)复用同一段 launchTask:
 			// seed + 后台可见地做目标分解(第0轮/LLM步骤/逐条goal) + engine.Run。
 			// seed_first_intent 默认 false(标准先规划再执行);简单任务可开启直接下发一 work 测试。
-			s.launchTask(t, a.Description+" "+a.Goal, a.SeedFirstIntent)
+			s.launchTask(t, t.Description+" "+t.Goal, a.SeedFirstIntent)
 			return actool.Text(fmt.Sprintf("task created: %s", t.ID)), nil
 		})
 }
@@ -439,10 +439,15 @@ func (s *Server) toolUpdateFindingReport() actool.CoreTool {
 			"finding_node_id":  intParam("探索节点编号（exploration_nodes.id，report_finding 返回的 finding_node_id）"),
 			"report":           strParam("详细报告全文,Markdown 格式"),
 			"evidence_version": intParam("get_finding_traffic 返回的证据 version；用于防止报告覆盖新的证据变更"),
+			"evidence_quotes": map[string]any{
+				"type":        "array",
+				"description": "可选：报告引用的证据原文，元素为 {\"ref\":\"activity:123\",\"excerpt\":\"读取到 10 条订单记录\"} 或字符串 \"activity:123\"。字符串形式缺少原文，只能核验为 not_assessed。支持 traffic/activity/artifact/node/finding/oast/listener/db。",
+			},
 		}, "report"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
 				EvidenceVersion *int64          `json:"evidence_version"`
+				EvidenceQuotes  json.RawMessage `json:"evidence_quotes"`
 				FindingID       json.RawMessage `json:"finding_id"`
 				FindingNodeID   json.RawMessage `json:"finding_node_id"`
 				Report          string          `json:"report"`
@@ -456,14 +461,43 @@ func (s *Server) toolUpdateFindingReport() actool.CoreTool {
 			if accessErr != nil {
 				return actool.Errorf(accessErr.Error()), nil
 			}
-			n, err := s.m.pg.SetFindingReportVersionByID(ctx, id, a.Report, a.EvidenceVersion)
-			if err != nil {
-				return actool.Errorf(err.Error()), nil
+			quotesPresent := len(a.EvidenceQuotes) > 0 && string(a.EvidenceQuotes) != "null"
+			var quotes []db.FindingEvidenceQuote
+			var n int64
+			if quotesPresent {
+				quoteReqs, err := parseEvidenceQuotesArg(a.EvidenceQuotes)
+				if err != nil {
+					return actool.Errorf(err.Error()), nil
+				}
+				quotes, err = s.assessEvidenceQuotes(ctx, quoteReqs)
+				if err != nil {
+					return actool.Errorf(err.Error()), nil
+				}
+				n, err = s.m.pg.SetFindingReportAndEvidenceQuotes(ctx, id, a.Report, a.EvidenceVersion, quotes)
+				if err != nil {
+					return actool.Errorf(err.Error()), nil
+				}
+			} else {
+				var err error
+				n, err = s.m.pg.SetFindingReportVersionByID(ctx, id, a.Report, a.EvidenceVersion)
+				if err != nil {
+					return actool.Errorf(err.Error()), nil
+				}
 			}
 			if n == 0 {
 				return actool.Errorf(fmt.Sprintf("未找到 finding_id=%d 对应的漏洞记录(先用 report_finding 登记)", id)), nil
 			}
-			return actool.Text(fmt.Sprintf("finding %d report updated (%d chars)", id, len(a.Report))), nil
+			msg := fmt.Sprintf("finding %d report updated (%d chars)", id, len(a.Report))
+			if quotesPresent {
+				msg += "\n" + s.evidenceQuoteSummary(quotes)
+				for _, q := range quotes {
+					if q.MatchStatus == db.EvidenceQuoteUnmatched {
+						msg += "\n引用未命中：漏洞已转为待复核，不能进入已确认结论。"
+						break
+					}
+				}
+			}
+			return actool.Text(msg), nil
 		})
 }
 
@@ -521,15 +555,16 @@ func (s *Server) seedOrchestrationTools() {
 	s.seedTrafficToolSchemas()
 	s.seedAutoReportFindingBinding()
 	s.unbindGoalMetDefault()
-	s.reseedGoalsPrompt()             // goals 提示词加入「抽操作约束」步 → 旧库追加一版新默认(一次性)
-	s.reseedMainAgentPrompt()         // mainagent 提示词加入「目标达成后 add_intent 反问是否建目标」(一次性)
-	s.reseedPlannerPrompt()           // planner 提示词:重写「0 意图」正当理由 + 加量化验收核对(一次性)
-	s.reseedWorkerPrompt()            // worker 提示词:fact_type/证据引用/finding 证据门槛(一次性)
-	s.reseedWatchdogPrompt()          // watchdog 提示词:路线/checkpoint/预算/进度事件(一次性)
-	s.seedReporterAgent()             // 预置「报告撰写」agent + 工具绑定 + finding 触发器(一次性)
-	s.reseedReporterPrompt()          // 老库 reporter 提示词仍教「把节点编号填进 finding_id」时追加新默认(一次性)
-	s.upgradeReporterTriggerMessage() // 老库补迁移:让 reporter 回传 evidence_version(一次性)
-	s.seedFindingTrafficTools()       // 增加可选证据参数及只读证据工具，保留用户配置
+	s.reseedGoalsPrompt()              // goals 提示词加入「抽操作约束」步 → 旧库追加一版新默认(一次性)
+	s.reseedMainAgentPrompt()          // mainagent 提示词加入「目标达成后 add_intent 反问是否建目标」(一次性)
+	s.reseedPlannerPrompt()            // planner 提示词:重写「0 意图」正当理由 + 加量化验收核对(一次性)
+	s.reseedWorkerPrompt()             // worker 提示词:fact_type/证据引用/finding 证据门槛(一次性)
+	s.reseedWatchdogPrompt()           // watchdog 提示词:路线/checkpoint/预算/进度事件(一次性)
+	s.seedReporterAgent()              // 预置「报告撰写」agent + 工具绑定 + finding 触发器(一次性)
+	s.reseedReporterPrompt()           // 老库 reporter 提示词仍教「把节点编号填进 finding_id」时追加新默认(一次性)
+	s.upgradeReporterTriggerMessage()  // 老库补迁移:让 reporter 回传 evidence_version(一次性)
+	s.seedFindingTrafficTools()        // 增加可选证据参数及只读证据工具，保留用户配置
+	s.seedFindingEvidenceQuoteSchema() // 增加报告引用核验可选参数（一次性）
 	s.seedFindingWorkflowTools()
 	s.seedOASTTools()
 	s.seedDeferredInterceptTool()
@@ -689,7 +724,7 @@ func (s *Server) seedHTTPRequestBindingsAndIntercept() {
 // SeedTool is first-insert-only, so a new param (e.g. spawn_task 的 llm_profile) never
 // reaches an old DB otherwise. Preserves each tool's agent binding + enabled flag.
 // Bump the flag whenever these tools' schemas/descriptions change in code.
-const toolSchemaRefreshFlag = "tool_schema_refresh_v21_1129"
+const toolSchemaRefreshFlag = "tool_schema_refresh_v22_proof_scope"
 
 func (s *Server) refreshBuiltinToolSchemas() {
 	const flag = toolSchemaRefreshFlag
@@ -734,6 +769,7 @@ func (s *Server) refreshBuiltinToolSchemas() {
 		"goal_met": true, "insert_assets": true, "list_facts": true,
 		"record_fact": true, "add_intent": true, "report_finding": true,
 		"http_request": true, "get_worker_output": true,
+		"foothold_report": true, "prove_goal": true,
 	}
 	for _, sd := range agent.BuiltinToolSeeds() {
 		if !refreshBuiltin[sd.Key] {

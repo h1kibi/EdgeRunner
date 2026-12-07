@@ -1,6 +1,7 @@
 package server
 
 import (
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -157,5 +158,14 @@ func (s *Server) pgGetLLMRecord(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "not found")
 		return
 	}
+	if taskID, err := strconv.ParseInt(strings.TrimSpace(rec.TaskID), 10, 64); err == nil && taskID > 0 {
+		if err := s.m.ensureTaskSecretsLoaded(taskID); err != nil {
+			log.Printf("[llmrec] task %d 脱敏凭据加载失败: %v", taskID, err)
+		}
+	}
+	rec.RequestBody = s.m.redactKnownSecrets(rec.RequestBody)
+	rec.ResponseBody = s.m.redactKnownSecrets(rec.ResponseBody)
+	rec.RawRequest = s.m.redactKnownSecrets(rec.RawRequest)
+	rec.RawResponse = s.m.redactKnownSecrets(rec.RawResponse)
 	writeJSON(w, 200, rec)
 }

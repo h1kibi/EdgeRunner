@@ -183,12 +183,14 @@ func (t *ToolSet) netProbe() actool.CoreTool {
 			}
 			pivotName := strings.TrimSpace(a.Pivot)
 			var driver netprobe.Driver
+			var pivotEpoch int64
 			if pivotName != "" {
 				sess, err := t.pivotSession(pivotName)
 				if err != nil {
 					return actool.Errorf(err.Error()), nil
 				}
 				driver = sess.Driver()
+				pivotEpoch = sess.StartedAt.UnixNano()
 				if driver == nil {
 					return actool.Errorf(fmt.Sprintf("跳板 %q 没有可用通道", pivotName)), nil
 				}
@@ -201,11 +203,6 @@ func (t *ToolSet) netProbe() actool.CoreTool {
 				AutoPivotScope: t.autoPivotScope, PivotCloudMetadata: t.pivotCloudMetadata,
 				AllowBoundedProbe: true,
 			}
-			if pivotName != "" && t.footholds != nil && t.taskID > 0 {
-				if cidrs, err := t.footholds.ListActiveFootholdCIDRs(t.taskID, pivotName); err == nil {
-					req.FootholdCIDRs = cidrs
-				}
-			}
 			timeout := time.Duration(a.TimeoutMS) * time.Millisecond
 			if timeout <= 0 {
 				timeout = 3 * time.Second
@@ -217,27 +214,28 @@ func (t *ToolSet) netProbe() actool.CoreTool {
 			if err != nil {
 				return actool.Errorf("探测失败：" + err.Error()), nil
 			}
-			return t.netProbeResult(results, pivotName)
+			return t.netProbeResult(results, pivotName, pivotEpoch)
 		})
 }
 
 // netProbeResult reports probe outcomes. A run where every port was refused by
 // the outbound policy did not execute any probe and must not look like "all
 // ports closed".
-func (t *ToolSet) netProbeResult(results []netprobe.Result, pivotName string) (actool.Result, error) {
-	open := make([]netprobe.Result, 0, len(results))
-	denied := 0
+func (t *ToolSet) netProbeResult(results []netprobe.Result, pivotName string, pivotEpoch int64) (actool.Result, error) {
+	var open []netprobe.Result
+	var firstDenial string
+	denied, closed, timedOut := 0, 0, 0
 	for _, r := range results {
+		if r.Denied {
+			denied++
+			if firstDenial == "" {
+				firstDenial = r.Error
+			}
+			continue
+		}
 		if r.Open {
 			open = append(open, r)
 		}
-		if r.Denied {
-			denied++
-		}
-	}
-	probed := len(results)
-	closed, timedOut := 0, 0
-	for _, r := range results {
 		switch r.State {
 		case netprobe.StateClosed:
 			closed++
@@ -245,22 +243,15 @@ func (t *ToolSet) netProbeResult(results []netprobe.Result, pivotName string) (a
 			timedOut++
 		}
 	}
-	if probed > 0 && denied > 0 && len(open) == 0 && denied == probed {
-		reason := ""
-		for _, r := range results {
-			if r.Denied && r.Error != "" {
-				reason = r.Error
-				break
-			}
-		}
-		message := fmt.Sprintf("探测未执行：全部 %d 个目标/端口被出站策略拒绝（denied_count=%d，probed_count=%d）",
-			probed, denied, probed)
-		if reason != "" {
-			message += "；首个原因：" + reason
+	probed := len(results) - denied
+	if probed == 0 && denied > 0 {
+		message := fmt.Sprintf("探测未执行：全部 %d 个目标/端口被出站策略拒绝（denied_count=%d，probed_count=0，open_count=0）", denied, denied)
+		if firstDenial != "" {
+			message += "；首个原因：" + firstDenial
 		}
 		return actool.Errorf(message), nil
 	}
-	registered, err := t.registerProbedTargets(pivotName, open)
+	registered, err := t.registerProbedTargets(pivotName, pivotEpoch, open)
 	if err != nil {
 		log.Printf("[egress] 可达地址记录写入失败 task_id=%d", t.taskID)
 		return actool.Errorf("可达地址记录写入失败"), nil
@@ -279,12 +270,12 @@ func (t *ToolSet) netProbeResult(results []netprobe.Result, pivotName string) (a
 
 // registerProbedTargets records live targets as task assets and stores each
 // observed IPv4 address without inferring reachability for its subnet.
-func (t *ToolSet) registerProbedTargets(pivotName string, results []netprobe.Result) (map[string]int64, error) {
+func (t *ToolSet) registerProbedTargets(pivotName string, pivotEpoch int64, results []netprobe.Result) (map[string]int64, error) {
 	out := map[string]int64{}
 	if len(results) == 0 {
 		return out, nil
 	}
-	zone, viaAssetID, viaFootholdID := t.footholdZone(pivotName)
+	zone, viaAssetID, viaFootholdID := t.footholdZone(pivotName, pivotEpoch)
 	seenCIDR := map[string]bool{}
 	for _, r := range results {
 		host := strings.TrimSpace(r.Target)
@@ -320,7 +311,7 @@ func (t *ToolSet) registerProbedTargets(pivotName string, results []netprobe.Res
 				}
 			}
 		}
-		if ip == nil || !ip.IsPrivate() || pivotName == "" || t.footholds == nil || t.taskID <= 0 {
+		if ip == nil || !ip.IsPrivate() || pivotEpoch <= 0 || t.footholds == nil || t.taskID <= 0 {
 			continue
 		}
 		if ip.To4() == nil {
@@ -331,7 +322,7 @@ func (t *ToolSet) registerProbedTargets(pivotName string, results []netprobe.Res
 			continue
 		}
 		seenCIDR[cidr] = true
-		if err := t.footholds.AppendFootholdProbedCIDR(t.taskID, pivotName, cidr); err != nil {
+		if err := t.footholds.AppendFootholdProbedCIDR(t.taskID, pivotName, pivotEpoch, cidr); err != nil {
 			return nil, err
 		}
 	}
@@ -339,27 +330,39 @@ func (t *ToolSet) registerProbedTargets(pivotName string, results []netprobe.Res
 }
 
 // footholdZone returns the private network zone label, the foothold asset id,
-// and the foothold ledger row id for a pivot. A matched row with an id uses
+// and the foothold ledger row id for a pivot session. A non-zero epoch must
+// match the row's instance_epoch; without an epoch only live rows are eligible
+// and the newest one wins. A matched row with an id uses
 // task:<task>:via:fh:<row> so the same address discovered through two foothold
 // instances stays two assets; legacy rows fall back to task:<task>:via:<asset>.
-func (t *ToolSet) footholdZone(pivotName string) (string, int64, int64) {
-	if t.footholds == nil || t.taskID <= 0 || strings.TrimSpace(pivotName) == "" {
+func (t *ToolSet) footholdZone(pivotName string, pivotEpoch int64) (string, int64, int64) {
+	pivotName = strings.TrimSpace(pivotName)
+	if t.footholds == nil || t.taskID <= 0 || pivotName == "" {
 		return "", 0, 0
 	}
 	footholds, err := t.footholds.ListTaskFootholds(t.taskID)
 	if err != nil {
 		return "", 0, 0
 	}
-	for _, f := range footholds {
-		if f.PivotName != pivotName {
+	var match *db.TaskFoothold
+	for i := range footholds {
+		f := &footholds[i]
+		if f.PivotName != pivotName || (f.State != "active" && f.State != "degraded") {
 			continue
 		}
-		if f.ID > 0 {
-			return fmt.Sprintf("task:%d:via:fh:%d", t.taskID, f.ID), f.AssetID, f.ID
+		if pivotEpoch > 0 && f.InstanceEpoch != pivotEpoch {
+			continue
 		}
-		if f.AssetID > 0 {
-			return fmt.Sprintf("task:%d:via:%d", t.taskID, f.AssetID), f.AssetID, 0
-		}
+		match = f
+	}
+	if match == nil {
+		return "", 0, 0
+	}
+	if match.ID > 0 {
+		return fmt.Sprintf("task:%d:via:fh:%d", t.taskID, match.ID), match.AssetID, match.ID
+	}
+	if match.AssetID > 0 {
+		return fmt.Sprintf("task:%d:via:%d", t.taskID, match.AssetID), match.AssetID, 0
 	}
 	return "", 0, 0
 }

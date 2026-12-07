@@ -59,7 +59,8 @@ func (t *ToolSet) recordDiscoveredHTTPService(u *url.URL, statusCode int, header
 	if t == nil || t.as == nil || t.taskID <= 0 || u == nil {
 		return
 	}
-	zone, viaAssetID, viaFootholdID := t.footholdZone(strings.TrimSpace(pivot))
+	pivot = strings.TrimSpace(pivot)
+	zone, viaAssetID, viaFootholdID := t.footholdZone(pivot, t.pivotInstanceEpoch(pivot))
 	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
 	if scheme != "http" && scheme != "https" {
 		return
@@ -590,7 +591,7 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 				var id int64
 				var err error
 				viaPivot := strings.TrimSpace(item.ViaPivot)
-				zone, viaAssetID, viaFootholdID := t.footholdZone(viaPivot)
+				zone, viaAssetID, viaFootholdID := t.footholdZone(viaPivot, t.pivotInstanceEpoch(viaPivot))
 				if viaPivot != "" && viaFootholdID == 0 {
 					errs = append(errs, errEntry{Index: i, Error: "跳板 " + viaPivot + " 不存在或不属于当前任务"})
 					continue
@@ -991,6 +992,12 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		t.addFinding(), t.recordFact(),
 		// http_request：进程内轻量发包，登录会话 Cookie 与 Bash 的 curl 共用任务级文件。
 		t.httpRequest(),
+		// waf_check：首次访问目标前的低风险 WAF 预检，只提示不扩权。
+		t.wafCheck(),
+		// response_diff：A/B 响应结构差分，用于越权、枚举与噪声排除。
+		t.responseDiff(),
+		// evidence_check：上报前影响层级自检，只提示缺口，不阻断入库。
+		t.evidenceCheck(),
 		// python_exec：直接运行 Python 3，代码里的引号与反斜杠不需要 shell 转义；
 		// read_output 按行分页读取超长产物，单行截断，避免整文件读入内存。
 		t.pythonExec(),

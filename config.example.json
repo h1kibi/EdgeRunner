@@ -1,5 +1,5 @@
 {
-  "_comment": "复制为 config.json（或用环境变量 ARTEX_CONFIG 指定其它路径）。本文件仅含 database 与 skill_dir 两项；LLM 等其余配置走环境变量或应用内设置，不在此文件。",
+  "_comment": "复制为 config.json（或用环境变量 ARTEX_CONFIG 指定其它路径）。本文件含 database、skill_dir、pivot、credentials、defenses 与 cyberspace；LLM 等其余配置走环境变量或应用内设置，不在此文件。",
 
   "_comment_database": "PostgreSQL 连接。优先级：环境变量 ARTEX_PG_DSN > 本文件 database。两种写法二选一：(A) 填下面的分字段；(B) 只填 database.dsn 一个完整连接串。",
   "database": {
@@ -19,5 +19,38 @@
   },
 
   "_comment_skill_dir": "skill 根目录（每个子目录一个 skill，含 SKILL.md）。优先级：环境变量 ARTEX_SKILL_DIR > 本字段 > 默认（可执行文件同级的 skills/）。留空或删除本字段即用默认。相对路径相对当前工作目录解析。",
-  "skill_dir": "/opt/artex/skills"
+  "skill_dir": "/opt/artex/skills",
+
+  "_comment_pivot": "跳板会话生命周期。idle_timeout_seconds 为无活动连接回收时间；0 或省略使用默认 1800 秒（30 分钟，与意图周期相同）。",
+  "pivot": {
+    "idle_timeout_seconds": 1800
+  },
+
+  "_comment_credentials": "受控认证矩阵。lockout_threshold 为连续认证失败熔断阈值（默认 2）；cooldown_seconds 为熔断时长（默认 1800）；max_attempts_per_target 为单凭据×单目标尝试上限（默认 5）。",
+  "credentials": {
+    "lockout_threshold": 2,
+    "cooldown_seconds": 1800,
+    "max_attempts_per_target": 5
+  },
+
+  "_comment_defenses": "目标防护节奏。request_interval_seconds 为已识别 WAF 的目标上的最小请求间隔（默认 1 秒）；preflight_ttl_seconds 为防护预检结果复用时间（默认 3600 秒）。",
+  "defenses": {
+    "request_interval_seconds": 1,
+    "preflight_ttl_seconds": 3600
+  },
+
+  "_comment_cyberspace": "被动空间搜索（FOFA / Shodan）。key 为空表示未配置，不会发起请求。base_url 可指向自建代理；timeout_seconds 默认 20。",
+  "cyberspace": {
+    "fofa": {
+      "base_url": "https://fofa.info",
+      "email": "",
+      "key": "",
+      "timeout_seconds": 20
+    },
+    "shodan": {
+      "base_url": "https://api.shodan.io",
+      "key": "",
+      "timeout_seconds": 20
+    }
+  }
 }

@@ -90,7 +90,7 @@ func (t *ToolSet) sshExec() actool.CoreTool {
 				return actool.Errorf("缺少认证信息：提供 credential_id、password 或 private_key"), nil
 			}
 			pivotName := strings.TrimSpace(a.Pivot)
-			if err := t.checkEgress(ctx, pivotName, host, port, "", false); err != nil {
+			if err := t.checkEgress(pivotName, host, port, ""); err != nil {
 				t.recordCredentialOutcome(a.CredentialID, host, port, "ssh", db.AttemptNetErr, err.Error())
 				return actool.Errorf("ssh_exec 被出站检查拒绝：" + err.Error()), nil
 			}
@@ -101,23 +101,9 @@ func (t *ToolSet) sshExec() actool.CoreTool {
 			if timeout > 5*time.Minute {
 				timeout = 5 * time.Minute
 			}
-			auth := make([]ssh.AuthMethod, 0, 3)
-			if password != "" {
-				auth = append(auth, ssh.Password(password), ssh.KeyboardInteractive(
-					func(_, _ string, questions []string, _ []bool) ([]string, error) {
-						answers := make([]string, len(questions))
-						for i := range answers {
-							answers[i] = password
-						}
-						return answers, nil
-					}))
-			}
-			if len(privateKey) > 0 {
-				signer, perr := ssh.ParsePrivateKey(privateKey)
-				if perr != nil {
-					return actool.Errorf("私钥解析失败：" + perr.Error()), nil
-				}
-				auth = append(auth, ssh.PublicKeys(signer))
+			auth, aerr := sshAuthMethods(password, privateKey)
+			if aerr != nil {
+				return actool.Errorf("私钥解析失败：" + aerr.Error()), nil
 			}
 			client, _, allowedMethods, err := t.sshClient(ctx, pivotName, host, port, username, timeout, auth)
 			if err != nil {
@@ -157,6 +143,28 @@ func (t *ToolSet) sshExec() actool.CoreTool {
 			}
 			return jsonResult(out)
 		})
+}
+
+func sshAuthMethods(password string, privateKey []byte) ([]ssh.AuthMethod, error) {
+	auth := make([]ssh.AuthMethod, 0, 2)
+	if password != "" {
+		auth = append(auth, ssh.Password(password), ssh.KeyboardInteractive(
+			func(_, _ string, questions []string, _ []bool) ([]string, error) {
+				answers := make([]string, len(questions))
+				for i := range answers {
+					answers[i] = password
+				}
+				return answers, nil
+			}))
+	}
+	if len(privateKey) > 0 {
+		signer, err := ssh.ParsePrivateKey(privateKey)
+		if err != nil {
+			return nil, err
+		}
+		auth = append(auth, ssh.PublicKeys(signer))
+	}
+	return auth, nil
 }
 
 func (t *ToolSet) sshClient(ctx context.Context, pivotName, host string, port int, username string, timeout time.Duration, auth []ssh.AuthMethod) (*ssh.Client, string, []string, error) {

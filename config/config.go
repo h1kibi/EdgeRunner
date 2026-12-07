@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Database is the PostgreSQL connection config. Either set DSN directly, or set
@@ -39,6 +40,172 @@ type Config struct {
 	OAST OAST `json:"oast"`
 	// Traffic configures the recording/interception proxy's TLS policy.
 	Traffic Traffic `json:"traffic"`
+	// Pivot configures the task-scoped pivot session lifecycle.
+	Pivot Pivot `json:"pivot"`
+	// Credentials configures the controlled authentication matrix.
+	Credentials Credentials `json:"credentials"`
+	// Defenses configures target-protection pacing and preflight caching.
+	Defenses Defenses `json:"defenses"`
+	// Cyberspace configures the passive space-search providers.
+	Cyberspace Cyberspace `json:"cyberspace"`
+}
+
+// Cyberspace carries the passive search provider credentials. An empty key
+// disables that provider; no request is attempted without it.
+type Cyberspace struct {
+	FOFA   CyberspaceFOFA   `json:"fofa"`
+	Shodan CyberspaceShodan `json:"shodan"`
+}
+
+type CyberspaceFOFA struct {
+	BaseURL        string `json:"base_url"`
+	Email          string `json:"email"`
+	Key            string `json:"key"`
+	TimeoutSeconds int    `json:"timeout_seconds"`
+}
+
+type CyberspaceShodan struct {
+	BaseURL        string `json:"base_url"`
+	Key            string `json:"key"`
+	TimeoutSeconds int    `json:"timeout_seconds"`
+}
+
+// CyberspaceSettings is the resolved provider configuration consumed by the
+// server. Key stays in memory only; callers must never serialize it.
+type CyberspaceSettings struct {
+	FOFA   CyberspaceProviderSettings
+	Shodan CyberspaceProviderSettings
+}
+
+type CyberspaceProviderSettings struct {
+	BaseURL string
+	Email   string
+	Key     string
+	Timeout time.Duration
+}
+
+const (
+	defaultFOFABaseURL    = "https://fofa.info"
+	defaultShodanBaseURL  = "https://api.shodan.io"
+	defaultCyberspaceTime = 20 * time.Second
+)
+
+// CyberspaceSettings resolves the optional cyberspace block with defaults.
+func (c Config) CyberspaceSettings() CyberspaceSettings {
+	return CyberspaceSettings{
+		FOFA:   resolveCyberspaceProvider(c.Cyberspace.FOFA.BaseURL, defaultFOFABaseURL, c.Cyberspace.FOFA.Email, c.Cyberspace.FOFA.Key, c.Cyberspace.FOFA.TimeoutSeconds),
+		Shodan: resolveCyberspaceProvider(c.Cyberspace.Shodan.BaseURL, defaultShodanBaseURL, "", c.Cyberspace.Shodan.Key, c.Cyberspace.Shodan.TimeoutSeconds),
+	}
+}
+
+func resolveCyberspaceProvider(baseURL, fallbackBaseURL, email, key string, timeoutSeconds int) CyberspaceProviderSettings {
+	out := CyberspaceProviderSettings{
+		BaseURL: strings.TrimSpace(baseURL),
+		Email:   strings.TrimSpace(email),
+		Key:     strings.TrimSpace(key),
+		Timeout: defaultCyberspaceTime,
+	}
+	if out.BaseURL == "" {
+		out.BaseURL = fallbackBaseURL
+	}
+	if timeoutSeconds > 0 {
+		out.Timeout = time.Duration(timeoutSeconds) * time.Second
+	}
+	return out
+}
+
+// Defenses carries the WAF preflight and request-pacing policy.
+type Defenses struct {
+	// RequestIntervalSeconds is the minimum spacing between requests to a target
+	// with a detected WAF. 0 selects 1 second.
+	RequestIntervalSeconds int `json:"request_interval_seconds"`
+	// PreflightTTLSeconds is how long a stored protection profile is reused
+	// before checking the target again. 0 selects 3600 seconds.
+	PreflightTTLSeconds int `json:"preflight_ttl_seconds"`
+}
+
+// Pivot carries the runtime policy shared by every task's pivot manager.
+type Pivot struct {
+	// IdleTimeoutSeconds reclaims a pivot session with no active connections.
+	// Non-positive values select the 30-minute default.
+	IdleTimeoutSeconds int `json:"idle_timeout_seconds"`
+}
+
+// Credentials carries the controlled authentication-matrix policy.
+type Credentials struct {
+	// LockoutThreshold is the number of consecutive definite authentication
+	// failures that opens the credential circuit breaker. 0 selects 2.
+	LockoutThreshold int `json:"lockout_threshold"`
+	// CooldownSeconds is how long a tripped breaker refuses further attempts.
+	// 0 selects 1800 (30 minutes).
+	CooldownSeconds int `json:"cooldown_seconds"`
+	// MaxAttemptsPerTarget caps attempts for one credential × target cell.
+	// 0 selects 5.
+	MaxAttemptsPerTarget int `json:"max_attempts_per_target"`
+}
+
+const (
+	defaultPivotIdleTimeout      = 30 * time.Minute
+	defaultCredentialLockout     = 2
+	defaultCredentialCooldown    = 30 * time.Minute
+	defaultCredentialMaxAttempts = 5
+	defaultDefenseInterval       = time.Second
+	defaultDefensePreflightTTL   = time.Hour
+)
+
+// PivotIdleTimeout resolves pivot.idle_timeout_seconds.
+func (c Config) PivotIdleTimeout() time.Duration {
+	if c.Pivot.IdleTimeoutSeconds <= 0 {
+		return defaultPivotIdleTimeout
+	}
+	return time.Duration(c.Pivot.IdleTimeoutSeconds) * time.Second
+}
+
+// CredentialPolicy resolves credentials.* with built-in defaults.
+func (c Config) CredentialPolicy() CredentialPolicy {
+	out := CredentialPolicy{
+		LockoutThreshold:     c.Credentials.LockoutThreshold,
+		Cooldown:             time.Duration(c.Credentials.CooldownSeconds) * time.Second,
+		MaxAttemptsPerTarget: c.Credentials.MaxAttemptsPerTarget,
+	}
+	if out.LockoutThreshold <= 0 {
+		out.LockoutThreshold = defaultCredentialLockout
+	}
+	if out.Cooldown <= 0 {
+		out.Cooldown = defaultCredentialCooldown
+	}
+	if out.MaxAttemptsPerTarget <= 0 {
+		out.MaxAttemptsPerTarget = defaultCredentialMaxAttempts
+	}
+	return out
+}
+
+// DefensePolicy is the resolved WAF pacing/preflight policy.
+type DefensePolicy struct {
+	RequestInterval time.Duration
+	PreflightTTL    time.Duration
+}
+
+// DefensePolicy resolves defenses.* with built-in defaults.
+func (c Config) DefensePolicy() DefensePolicy {
+	out := DefensePolicy{
+		RequestInterval: time.Duration(c.Defenses.RequestIntervalSeconds) * time.Second,
+		PreflightTTL:    time.Duration(c.Defenses.PreflightTTLSeconds) * time.Second,
+	}
+	if out.RequestInterval <= 0 {
+		out.RequestInterval = defaultDefenseInterval
+	}
+	if out.PreflightTTL <= 0 {
+		out.PreflightTTL = defaultDefensePreflightTTL
+	}
+	return out
+}
+
+// CredentialPolicy is the resolved authentication-matrix policy.
+type CredentialPolicy struct {
+	LockoutThreshold     int
+	Cooldown             time.Duration
+	MaxAttemptsPerTarget int
 }
 
 // Traffic carries the interception proxy's settings that are NOT the capture

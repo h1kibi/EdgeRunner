@@ -21,6 +21,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Autumn-27/artex/internal/netprobe"
 )
 
 //go:embed assets/bridge.php assets/bridge.jsp assets/bridge.aspx assets/bridge.js assets/bridge.py
@@ -469,13 +471,15 @@ func (d *httpBridgeDriver) Close() error {
 }
 
 // ProbeBatch 使用模板的 PROBE_BATCH 动作一次检查最多 32 个端口。
-func (d *httpBridgeDriver) ProbeBatch(ctx context.Context, host string, ports []int) ([]int, error) {
+func (d *httpBridgeDriver) ProbeBatch(ctx context.Context, host string, ports []int) ([]netprobe.BatchPortState, error) {
 	if len(ports) > 32 {
 		ports = ports[:32]
 	}
+	requested := make([]int, 0, len(ports))
 	values := make([]string, 0, len(ports))
 	for _, port := range ports {
 		if port > 0 && port < 65536 {
+			requested = append(requested, port)
 			values = append(values, strconv.Itoa(port))
 		}
 	}
@@ -493,11 +497,67 @@ func (d *httpBridgeDriver) ProbeBatch(ctx context.Context, host string, ports []
 	if response.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("桥接批量探测返回状态 %d", response.StatusCode)
 	}
-	var open []int
-	if err := json.NewDecoder(io.LimitReader(response.Body, 4096)).Decode(&open); err != nil {
-		return nil, fmt.Errorf("桥接批量探测响应解析失败：%w", err)
+	body, err := io.ReadAll(io.LimitReader(response.Body, 4096))
+	if err != nil {
+		return nil, fmt.Errorf("桥接批量探测响应读取失败：%w", err)
 	}
-	return open, nil
+	return parseProbeBatchResponse(body, requested)
+}
+
+// parseProbeBatchResponse accepts the current port-to-state object and the
+// legacy array of open ports. The object shape must explicitly report every
+// requested port; a missing state is an incomplete bridge response and must not
+// masquerade as a closed port. The legacy array only lists open ports, so its
+// missing ports stay closed by contract.
+func parseProbeBatchResponse(body []byte, requested []int) ([]netprobe.BatchPortState, error) {
+	states := make(map[int]string, len(requested))
+	legacy := false
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return nil, errors.New("桥接批量探测响应为空")
+	}
+	switch trimmed[0] {
+	case '{':
+		var mapping map[string]string
+		if err := json.Unmarshal(trimmed, &mapping); err != nil {
+			return nil, fmt.Errorf("桥接批量探测响应解析失败：%w", err)
+		}
+		for key, state := range mapping {
+			port, err := strconv.Atoi(key)
+			if err != nil || port <= 0 || port > 65535 {
+				continue
+			}
+			switch state {
+			case netprobe.StateOpen, netprobe.StateClosed, netprobe.StateTimeout:
+				states[port] = state
+			default:
+				return nil, fmt.Errorf("桥接批量探测返回未知端口状态：%q", state)
+			}
+		}
+	case '[':
+		legacy = true
+		var open []int
+		if err := json.Unmarshal(trimmed, &open); err != nil {
+			return nil, fmt.Errorf("桥接批量探测响应解析失败：%w", err)
+		}
+		for _, port := range open {
+			states[port] = netprobe.StateOpen
+		}
+	default:
+		return nil, errors.New("桥接批量探测响应格式无效")
+	}
+	out := make([]netprobe.BatchPortState, 0, len(requested))
+	for _, port := range requested {
+		state := states[port]
+		if state == "" {
+			if !legacy {
+				return nil, fmt.Errorf("桥接批量探测响应缺少端口 %d 的状态", port)
+			}
+			state = netprobe.StateClosed
+		}
+		out = append(out, netprobe.BatchPortState{Port: port, State: state})
+	}
+	return out, nil
 }
 
 type bridgeConn struct {

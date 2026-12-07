@@ -40,7 +40,7 @@ func TestFindingTrafficLegacyArchiveDefaults(t *testing.T) {
 			if err = d.SetPaused(task.ID, true); err != nil {
 				t.Fatal(err)
 			}
-			archive, err := d.QueueTaskArchive(task.ID)
+			archive, err := d.QueueTaskArchive(task.ID, testArchiveLabels)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -67,7 +67,7 @@ func TestFindingTrafficLegacyArchiveDefaults(t *testing.T) {
 			for _, row := range rows {
 				for _, col := range []string{
 					"evidence_version", "report_evidence_version", "triage_evidence_version",
-					"triage_state", "status", "name", "report", "asset_ids",
+					"triage_state", "status", "name", "report", "asset_ids", "reproduction",
 				} {
 					delete(row, col)
 				}
@@ -88,6 +88,13 @@ func TestFindingTrafficLegacyArchiveDefaults(t *testing.T) {
 			}
 			if got.Version != 0 || got.ReportVersion != 0 || len(got.Bindings) != 0 {
 				t.Fatal(got)
+			}
+			finding, err := d.GetFinding(f.FindingID)
+			if err != nil || finding == nil {
+				t.Fatalf("finding %d: %+v err=%v", f.FindingID, finding, err)
+			}
+			if finding.Reproduction.Status() != ReproductionIncomplete || len(finding.Reproduction.Steps) != 0 {
+				t.Fatalf("legacy archive reproduction = %+v", finding.Reproduction)
 			}
 		})
 	}

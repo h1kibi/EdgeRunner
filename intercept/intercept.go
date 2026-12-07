@@ -617,8 +617,12 @@ func defaultMessage(action, name string) string {
 // (status='pending') is unaffected, so it still shows only asks awaiting a decision.
 func (i *Interceptor) Log(ctx context.Context, convID int64, dec Decision, toolName string, input []byte, status string) {
 	taskID, agentName := taskInfoFromCtx(ctx)
-	audit := auditFor(ctx, dec, input, status)
-	id, err := i.db.CreateDecidedIntercept(dec.RuleID, convID, taskID, agentName, toolName, input, status, dec.Message, audit)
+	safeInput := RedactAuditInput(toolName, input)
+	safeReason := redactReviewText(dec.Message)
+	auditDec := dec
+	auditDec.Message = safeReason
+	audit := auditFor(ctx, auditDec, input, status)
+	id, err := i.db.CreateDecidedIntercept(dec.RuleID, convID, taskID, agentName, toolName, safeInput, status, safeReason, audit)
 	if err == nil {
 		i.bindResult(ctx, id, audit)
 	}
@@ -637,8 +641,12 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 	taskID, agentName := taskInfoFromCtx(ctx)
 	taskEmit := taskEmitFromCtx(ctx)
 
-	audit := auditFor(ctx, dec, input, "pending")
-	pendingID, err := i.db.CreateInterceptPending(ruleID, convID, taskID, agentName, toolName, input, dec.Message, audit)
+	safeInput := RedactAuditInput(toolName, input)
+	safeReason := redactReviewText(dec.Message)
+	auditDec := dec
+	auditDec.Message = safeReason
+	audit := auditFor(ctx, auditDec, input, "pending")
+	pendingID, err := i.db.CreateInterceptPending(ruleID, convID, taskID, agentName, toolName, safeInput, safeReason, audit)
 	if err != nil {
 		return false
 	}
@@ -656,7 +664,7 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 	detail, _ := json.Marshal(map[string]any{
 		"pending_id": pendingID,
 		"tool":       toolName,
-		"input":      json.RawMessage(input),
+		"input":      json.RawMessage(safeInput),
 	})
 	activity := db.Activity{
 		Kind:    "intercept_request",

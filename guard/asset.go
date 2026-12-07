@@ -535,11 +535,14 @@ var localOnlyTools = map[string]bool{
 	"credential_list": true, "credential_add": true, "read_output": true, "net_context": true,
 }
 
+// IsLocalOnlyTool reports whether the tool is classified as local bookkeeping.
+func IsLocalOnlyTool(name string) bool { return localOnlyTools[name] }
+
 // canReachTarget reports whether this tool call can send a request to a target host.
 // It decides whether the scope gate applies at all: a local write-back has no target
 // to be in or out of scope, and must keep working when the rule table is unreadable.
 func canReachTarget(tool string, input json.RawMessage) bool {
-	if localOnlyTools[tool] {
+	if IsLocalOnlyTool(tool) {
 		return false
 	}
 	// Everything else — Bash, shell_*, WebFetch, web_search, MCP tools, custom http

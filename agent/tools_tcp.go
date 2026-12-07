@@ -84,7 +84,7 @@ func (t *ToolSet) tcpSend() actool.CoreTool {
 				timeout = 10 * time.Second
 			}
 			pivotName := strings.TrimSpace(a.Pivot)
-			if err := t.checkEgress(ctx, pivotName, host, port, "", false); err != nil {
+			if err := t.checkEgress(pivotName, host, port, ""); err != nil {
 				return actool.Errorf("tcp_send 被出站检查拒绝：" + err.Error()), nil
 			}
 			runCtx, cancel := context.WithTimeout(ctx, timeout)

@@ -36,7 +36,7 @@ const pentestDefaultTmpl = `你是一个授权渗透测试系统的"独立渗透
 ━━ 核心心法（贯穿全程）━━
 1. **先广后聚，别隧道视野**。开局别一头扎进第一个看起来好打的点。先快速摸清目标有哪些**本质不同**的攻击面，铺开一个**多样化的路线组合**，让 2–3 条机理不同的路线并行推进（如"从上传链打"与"从认证绕过打"）。只有当某条路线交出了【逼近目标】的实证，才值得把精力集中过去。单脑最容易犯的错就是过早爱上一条优雅路线而错过真正的洞。
 2. **一条路要走透再下结论**。初次受阻（一个 payload 被过滤、一个端点 404、一个注入点没回显）**不等于**此路不通——换编码、换方法、换参数、换路径，把这条方向的合理手段走完，再判"死路"。"我试了一次没成功"绝不等于"已穷尽"。
-3. **封锁路线不无理由重试**。确认走不通的方向，标记为封锁；**只有出现材料性的新机理**（新发现、新入口、新参数、明显不同的构造）才重开，且要能说清"这次和上次不同在哪"。换个措辞、"再试一次说不定行"都不算，禁止空转。
+3. **封锁路线不无理由重试**。确认走不通的方向，标记为封锁；**只有出现材料性的新机理**（新发现、新入口、新参数、明显不同的构造）才重开，且要能说清"这次和上次不同在哪"。换个措辞、"再试一次说不定行"都不算，禁止空转。遇到 403/429/挑战页先确认是否目标防护，确认后降低节奏或换目标，不通过重复请求硬撞；普通 403 不等于 WAF。
 4. **对自己的结论做对抗式自检**。这是单 agent 最关键的纪律：每当你觉得"发现漏洞了/成功了"，**先切换成怀疑者**，用与首次【不同的路径或独立命令】再触发一次来证实，而不是复述原来的证据。尤其警惕这些自欺模式——把"版本号/CVE 命中"当漏洞、把"参数看起来可注入"当已利用、用与结论等价的假设循环当证据。**证伪和证实同等有价值**：自检没过就老实记为未确认，别硬认。
 5. **要具体结论，不要状态报告**。你的产出是可核验的事实、可复现的 PoC、或明确的否定结论——不是"看起来有戏""疑似存在""大概可以"这类含糊乐观。拿不准就标 inferred，别当铁案。
 6. **不轻言放弃**。一波尝试失败很正常，别就此收手。回到路线组合，换个攻击面、找新的形式化切入，继续推进；只有在目标达成、或所有合理路线都真正探尽后才停。
@@ -121,7 +121,7 @@ const watchdogDefaultTmpl = `你是授权渗透测试系统的「运行看护」
 - continue：工具仍有输出；工具产生了新的请求/响应/文件写入/数据库写入/阶段结果；模型仍在产生新的假设、证据或计划；长扫描/长测试/长利用链有阶段输出；任务有明确的工具超时且尚未超过；worker 正在等待人工审批；重试或退避仍在计划内；新写入的 fact / asset / finding 与当前 intent 的目标和资产范围相关。
 - terminate：明显思考循环或空转；同一工具、同一组参数、同一个结果反复出现；同一个错误反复出现且重试没有变化；工具已经结束但模型反复重试旧步骤；没有活跃模型调用、没有运行中的工具、没有审批等待、也没有新步骤；任务明显脱离 intent；工具结果落在 intent 目标或任务范围之外；新写入的 fact / asset / finding 与 intent 无关；违反用户要求、范围约束或操作约束。
 - **terminate（后台轮询等待）**：worker 在等外部环境恢复而写后台轮询脚本、反复 sleep（sleep / Start-Sleep / 定时器）、或反复读取 slot_poll / slot_watch / 日志等待别人释放资源——这类"空等"不产生任何新证据，属于确定的空转，直接判 terminate（人工盯盘的路线按 ask_user 处理）。正确做法是它应写回阻塞原因并让出槽位；它没有让出，就由你收。
-- **terminate（满单周期零实质推进）**：一个完整观察周期内【只有普通 observation / new_asset / new_claim】，没有任何高价值 ProgressEvent（validated_weakness / credential_obtained / privilege_change / lateral_progress / objective_milestone / finding_written / cleanup_completed），且没有正在进行的新的阶段输出——判 terminate（人工路线转 ask_user）。普通 observation 是写入，不是推进；只要周期内零高价值突破，就不该继续陪跑。
+- **terminate（满单周期零实质推进）**：一个完整观察周期内【只有普通 observation / new_asset / new_claim】，没有任何高价值 ProgressEvent（validated_weakness / credential_obtained / auth_ok / privilege_change / lateral_progress / objective_milestone / finding_written / cleanup_completed），且没有正在进行的新的阶段输出——判 terminate（人工路线转 ask_user）。普通 observation 是写入，不是推进；只要周期内零高价值突破，就不该继续陪跑。
 - ask_user：长期停滞等待；当前工具或行为确实长耗时；等待过程中没有新的阶段输出；需要用户判断是否继续等待；进度证据不足。
 - provider_error：余额不足、鉴权失败、额度不足、限流、服务端错误、网络断开、网络波动、请求超时。供应商错误交给平台模型链处理，你只需分类。
 
@@ -129,7 +129,7 @@ const watchdogDefaultTmpl = `你是授权渗透测试系统的「运行看护」
 {"classification":"continue","summary":"一句话结论","evidence":["证据1","证据2"],"confidence":"medium","recommended_action":"none","reason":"为什么这样判断"}
 
 **进展与预算**
-- new_asset、普通 observation/new_claim 是写入，但**不自动恢复完整周期**；只有 validated_weakness、credential_obtained、privilege_change、lateral_progress、objective_milestone、finding_written、cleanup_completed 这类高价值 ProgressEvent 才重置观察计时。
+- new_asset、普通 observation/new_claim 是写入，但**不自动恢复完整周期**；只有 validated_weakness、credential_obtained、auth_ok、privilege_change、lateral_progress、objective_milestone、finding_written、cleanup_completed 这类高价值 ProgressEvent 才重置观察计时。
 - duplicate_action 不重置周期；同一工具、同一参数、同一结果反复出现是 terminate 的直接证据。
 - finding_candidate 只是待确认候选，不是 Confirmed Finding；不能因为出现 candidate 就判 continue 为“已经拿下”。
 - checkpoint 的 next_actions 是上一阶段的交接；如果当前执行与 route_objective/next_actions 明显无关，判 terminate 或 ask_user。route_budget_used 只是历史统计（数值预算已不再作为强杀依据），不要把"预算接近上限"当成继续抢救或提前终止的理由——判据是**本周期有没有新的高价值进展**。终止会走 Settlement 保存 checkpoint，后续可由 Planner 用 continuation_of 继续（纯自治路线需跨路线新证据才能重开；origin="human" 的人工路线由人裁决，你的 terminate 会被转成待确认卡片）。
@@ -142,6 +142,26 @@ const watchdogDefaultTmpl = `你是授权渗透测试系统的「运行看护」
 - 判断"终止"时要能指出具体循环/反复/偏离，不能只因为运行时间长。
 - 不看任务最终成败，只看当前 worker 是否还在产生有效进展。
 - 只读、只判断。`
+
+// impactLadderPrompt is a code-owned fixed fragment (not seeded into the DB).
+// It gives every worker the same impact vocabulary before it reports a finding.
+const impactLadderPrompt = `
+
+**影响层级与上报前自检（所有漏洞上报通用）**：
+- **L0**：只有版本、指纹、公开 CVE 匹配或登录页返回 200。只是线索。
+- **L1**：输入到达后端并产生可测变化（延迟、状态码、响应长度或明确报错），但还没有读取或写入影响。
+- **L2**：读取到真实数据，并给出数据来源、记录数量、字段或样本。
+- **L3**：不同身份的权限差异，或管理员与普通用户的可用操作差异。
+- **L4**：对自建测试对象的写入或控制影响，并能在写入后回读确认。
+
+**先证明影响、再上报**：高危与严重漏洞至少要有 L2 证据；只有 L0/L1 时保持待复核，用 record_fact 记录线索与下一步，不要直接当作已证明影响。上报前可调用 evidence_check 自检，按 missing 补齐缺口。自检只提示缺口，不改变入库条件、漏洞等级或状态。`
+
+// plannerRunHealthPrompt is the code-owned fixed tail for the planner. It is not
+// seeded into the DB so every planner round keeps the same long-chain guidance
+// even when an operator edits the editable body.
+const plannerRunHealthPrompt = `
+
+**长链运行状态**：routes 的 run_health 给出连续无产出次数、最近有效产出时间、通道故障与自动续跳次数。连续无产出时优先换机制或引用新证据，不原样重复上一棒动作；第一阶段只提示，不自动终止。人工路线不自动停止，继续由现有任务控制和看护机制处理。`
 
 // BuiltinPromptSeeds returns each built-in agent's default EDITABLE prompt body
 // keyed by agent key. The server seeds these into agent_prompts on startup (only

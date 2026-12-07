@@ -13,6 +13,17 @@ function __not_found() {
     exit;
 }
 
+function __probe_error_state($errno, $error) {
+    if (in_array((int) $errno, array(60, 110, 10060), true)) {
+        return 'timeout';
+    }
+    $text = strtolower((string) $error);
+    if (strpos($text, 'timed out') !== false || strpos($text, 'timeout') !== false) {
+        return 'timeout';
+    }
+    return 'closed';
+}
+
 if (time() > $__expiry) {
     __not_found();
 }
@@ -272,51 +283,63 @@ if ($__action === 'probe') {
             break;
         }
     }
-    $__open = array();
+    $__states = array();
+    foreach ($__ports as $__port) {
+        $__states[$__port] = 'closed';
+    }
     $__sockets = array();
     $__targets = array();
     foreach ($__ports as $__port) {
         $__errno = 0;
         $__error = '';
         $__socket = @stream_socket_client('tcp://' . $__target . ':' . $__port, $__errno, $__error, 2, STREAM_CLIENT_ASYNC_CONNECT | STREAM_CLIENT_CONNECT);
-        if ($__socket !== false) {
-            $__sockets[] = $__socket;
-            $__targets[(int) $__socket] = $__port;
+        if ($__socket === false) {
+            $__states[$__port] = __probe_error_state($__errno, $__error);
+            continue;
         }
+        $__sockets[] = $__socket;
+        $__targets[(int) $__socket] = $__port;
     }
     $__deadline = microtime(true) + 3.0;
     while (count($__sockets) > 0 && microtime(true) < $__deadline) {
-        $__write = null;
-        $__except = $__sockets;
         $__read = null;
+        $__write = $__sockets;
+        $__except = $__sockets;
         $__left = $__deadline - microtime(true);
         if ($__left <= 0) {
             break;
         }
-        $__ready = @stream_select($__read, $__write, $__except, (int) $__left, 200000);
+        $__seconds = (int) $__left;
+        $__micros = (int) (($__left - $__seconds) * 1000000);
+        $__ready = @stream_select($__read, $__write, $__except, $__seconds, $__micros);
         if ($__ready === false) {
             break;
         }
+        if ($__ready === 0) {
+            continue;
+        }
         foreach ($__sockets as $__index => $__socket) {
-            if (in_array($__socket, $__except, true)) {
-                fclose($__socket);
-                unset($__sockets[$__index]);
+            if (!in_array($__socket, $__write, true) && !in_array($__socket, $__except, true)) {
                 continue;
             }
+            $__port = $__targets[(int) $__socket];
             $__peer = @stream_socket_get_name($__socket, true);
             $__local = @stream_socket_get_name($__socket, false);
             if ($__peer !== false && $__local !== false) {
-                $__open[] = $__targets[(int) $__socket];
-                fclose($__socket);
-                unset($__sockets[$__index]);
+                $__states[$__port] = 'open';
+            } else {
+                $__states[$__port] = 'closed';
             }
+            @fclose($__socket);
+            unset($__sockets[$__index]);
         }
     }
     foreach ($__sockets as $__socket) {
-        fclose($__socket);
+        $__states[$__targets[(int) $__socket]] = 'timeout';
+        @fclose($__socket);
     }
     header('Content-Type: application/json');
-    echo json_encode(array_values($__open));
+    echo json_encode((object) $__states);
     exit;
 }
 if ($__action !== 'connect' || $__target === '') {

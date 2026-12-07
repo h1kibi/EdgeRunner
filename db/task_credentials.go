@@ -17,6 +17,7 @@ type TaskCredential struct {
 	ID               int64      `json:"id"`
 	TaskID           int64      `json:"task_id"`
 	Role             string     `json:"role"`
+	HeaderName       string     `json:"header_name,omitempty"`
 	Kind             string     `json:"kind"`
 	Username         string     `json:"username"`
 	SecretCipher     []byte     `json:"-"`
@@ -35,11 +36,11 @@ type TaskCredential struct {
 	UpdatedAt        time.Time  `json:"updated_at,omitempty"`
 }
 
-const taskCredentialCols = `id, task_id, role, kind, username, secret_cipher, secret_hint,
+const taskCredentialCols = `id, task_id, role, header_name, kind, username, secret_cipher, secret_hint,
  endpoint, protocol, source_asset_id, source_fact_id, source_activity_id, health,
  fail_count, cooldown_until, last_verified_at, secret_hash, created_at, updated_at`
 
-const taskCredentialMetaCols = `id, task_id, role, kind, username, secret_hint,
+const taskCredentialMetaCols = `id, task_id, role, header_name, kind, username, secret_hint,
  endpoint, protocol, source_asset_id, source_fact_id, health, fail_count,
  cooldown_until, last_verified_at`
 
@@ -49,7 +50,7 @@ func scanTaskCredential(sc interface{ Scan(...any) error }) (TaskCredential, err
 	var hash string
 	var assetID, factID, activityID sql.NullInt64
 	var cooldown, verified sql.NullTime
-	err := sc.Scan(&c.ID, &c.TaskID, &c.Role, &c.Kind, &c.Username, &cipher, &c.SecretHint,
+	err := sc.Scan(&c.ID, &c.TaskID, &c.Role, &c.HeaderName, &c.Kind, &c.Username, &cipher, &c.SecretHint,
 		&c.Endpoint, &c.Protocol, &assetID, &factID, &activityID, &c.Health,
 		&c.FailCount, &cooldown, &verified, &hash, &c.CreatedAt, &c.UpdatedAt)
 	if err != nil {
@@ -69,7 +70,7 @@ func scanTaskCredentialMeta(sc interface{ Scan(...any) error }) (TaskCredential,
 	var c TaskCredential
 	var assetID, factID sql.NullInt64
 	var cooldown, verified sql.NullTime
-	err := sc.Scan(&c.ID, &c.TaskID, &c.Role, &c.Kind, &c.Username, &c.SecretHint,
+	err := sc.Scan(&c.ID, &c.TaskID, &c.Role, &c.HeaderName, &c.Kind, &c.Username, &c.SecretHint,
 		&c.Endpoint, &c.Protocol, &assetID, &factID, &c.Health, &c.FailCount,
 		&cooldown, &verified)
 	if err != nil {
@@ -108,12 +109,13 @@ func (d *DB) UpsertTaskCredential(in TaskCredential) (TaskCredential, error) {
 		return TaskCredential{}, fmt.Errorf("credential requires role and kind")
 	}
 	out, err := scanTaskCredential(d.QueryRow(`INSERT INTO task_credentials(
- task_id, role, kind, username, secret_cipher, secret_hint, endpoint, protocol,
+ task_id, role, header_name, kind, username, secret_cipher, secret_hint, endpoint, protocol,
  source_asset_id, source_fact_id, source_activity_id, secret_hash, health)
-VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,COALESCE(NULLIF($13,''),'unknown'))
+VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,COALESCE(NULLIF($14,''),'unknown'))
 ON CONFLICT (task_id, role, kind, endpoint, username) DO UPDATE SET
  secret_cipher=EXCLUDED.secret_cipher,
  secret_hint=EXCLUDED.secret_hint,
+ header_name=EXCLUDED.header_name,
  protocol=EXCLUDED.protocol,
  source_asset_id=EXCLUDED.source_asset_id,
  source_fact_id=EXCLUDED.source_fact_id,
@@ -129,7 +131,7 @@ ON CONFLICT (task_id, role, kind, endpoint, username) DO UPDATE SET
                        THEN NULL ELSE task_credentials.last_verified_at END,
  updated_at=now()
 RETURNING `+taskCredentialCols,
-		in.TaskID, in.Role, in.Kind, in.Username, in.SecretCipher, in.SecretHint,
+		in.TaskID, in.Role, in.HeaderName, in.Kind, in.Username, in.SecretCipher, in.SecretHint,
 		in.Endpoint, in.Protocol, in.SourceAssetID, in.SourceFactID, in.SourceActivityID,
 		in.SecretHash, in.Health))
 	if err != nil {
@@ -176,6 +178,30 @@ FROM task_credentials WHERE task_id=$1 ORDER BY id`, taskID)
 	return out, rows.Err()
 }
 
+type TaskCredentialCiphertext struct {
+	ID         int64
+	Ciphertext []byte
+}
+
+// TaskCredentialCiphertexts returns task-owned ciphertexts for the host's
+// redaction dictionary. It must not be exposed through tool or HTTP results.
+func (d *DB) TaskCredentialCiphertexts(taskID int64) ([]TaskCredentialCiphertext, error) {
+	rows, err := d.Query(`SELECT id, secret_cipher FROM task_credentials WHERE task_id=$1 ORDER BY id`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []TaskCredentialCiphertext
+	for rows.Next() {
+		var item TaskCredentialCiphertext
+		if err := rows.Scan(&item.ID, &item.Ciphertext); err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	return items, rows.Err()
+}
+
 // DeleteTaskCredential removes one credential row owned by taskID.
 func (d *DB) DeleteTaskCredential(taskID, credID int64) (bool, error) {
 	if taskID <= 0 || credID <= 0 {
@@ -215,12 +241,24 @@ func (d *DB) CheckCredentialBreaker(taskID, credID int64, now time.Time) (bool, 
 
 // RecordCredentialResult updates health for one authentication attempt. Two
 // consecutive 401/403 responses open a 30 minute circuit breaker; a lock signal
-// freezes the credential immediately.
+// freezes the credential immediately. Callers with a configured policy use
+// RecordCredentialResultWithPolicy.
 func (d *DB) RecordCredentialResult(taskID, credID int64, status string, now time.Time) error {
+	return d.RecordCredentialResultWithPolicy(taskID, credID, status, now, DefaultCredentialPolicy)
+}
+
+// RecordCredentialResultWithPolicy is RecordCredentialResult with a caller
+// supplied lockout threshold and cooldown.
+func (d *DB) RecordCredentialResultWithPolicy(taskID, credID int64, status string, now time.Time, policy CredentialPolicy) error {
 	switch status {
 	case "ok", "auth_failed", "locked":
 	default:
 		return fmt.Errorf("credential result %q must be ok, auth_failed or locked", status)
+	}
+	policy = normalizeCredentialPolicy(policy)
+	cooldownSeconds := int64(policy.Cooldown / time.Second)
+	if cooldownSeconds < 1 {
+		cooldownSeconds = 1
 	}
 	res, err := d.Exec(`UPDATE task_credentials SET
  fail_count=CASE WHEN $3='ok' THEN 0
@@ -229,15 +267,15 @@ func (d *DB) RecordCredentialResult(taskID, credID int64, status string, now tim
  health=CASE WHEN $3='ok' THEN 'ok'
              WHEN $3='locked' THEN 'locked'
              WHEN health='locked' THEN 'locked'
-             WHEN fail_count+1 >= 2 THEN 'failed'
+             WHEN fail_count+1 >= $5 THEN 'failed'
              ELSE health END,
  cooldown_until=CASE WHEN $3 IN ('ok','locked') THEN NULL
                      WHEN health='locked' THEN cooldown_until
-                     WHEN fail_count+1 >= 2 THEN $4::timestamptz + interval '30 minutes'
+                     WHEN fail_count+1 >= $5 THEN $4::timestamptz + make_interval(secs => $6)
                      ELSE cooldown_until END,
  last_verified_at=CASE WHEN $3='ok' THEN $4::timestamptz ELSE last_verified_at END,
  updated_at=now()
-WHERE task_id=$1 AND id=$2`, taskID, credID, status, now)
+WHERE task_id=$1 AND id=$2`, taskID, credID, status, now, policy.LockoutThreshold, cooldownSeconds)
 	if err != nil {
 		return err
 	}

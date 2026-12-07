@@ -145,6 +145,12 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 	if task == nil {
 		return pgdb.ErrTaskArchiveNotFound
 	}
+	if err := s.m.loadTaskSecrets(job.TaskID); err != nil {
+		return err
+	}
+	for _, text := range [...]string{task.Name, task.Description, task.Goal, task.CategoryName} {
+		s.m.rememberDescriptionSecrets(job.TaskID, text)
+	}
 	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "stage_files", 10)
 	fileStage, err := stageTaskArchiveFiles(s.m.dir, job.ID, taskID, task.ExplorationID)
 	if err != nil {
@@ -179,9 +185,9 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 	// The archive is a durable copy: historical activity/LLM rows may predate the
 	// write-layer scrubber. Re-redact both the table snapshot and the streamed
 	// LLM-record file before it enters the package.
-	s.m.ensureTaskSecretsLoaded(job.TaskID)
-	s.m.rememberDescriptionSecrets(job.TaskID, task.Description)
-	s.m.redactArchiveTables(snapshot.Tables)
+	if err := s.m.redactArchiveTables(snapshot.Tables); err != nil {
+		return err
+	}
 	if err := s.m.redactArchiveLLMRecords(streamPath); err != nil {
 		return err
 	}
@@ -198,14 +204,16 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 	if err != nil {
 		return err
 	}
+	for _, evidence := range evidenceSnapshots {
+		if evidence.ID != pgdb.TrafficSnapshotID(evidence) {
+			return errors.New("归档证据快照元数据与哈希不一致，无法发布归档")
+		}
+	}
 	if err = s.evidenceStore().CopySnapshots(s.ctx, evidenceSnapshots, filepath.Join(fileStage.payload, "evidence")); err != nil {
 		return err
 	}
-	if err := s.m.redactArchiveFiles(fileStage.payload); err != nil {
-		return err
-	}
 	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "compress", 50)
-	originalSize, compressedSize, checksum, err := writeTaskArchivePackage(archivePath, fileStage.payload, snapshot)
+	originalSize, compressedSize, checksum, err := s.m.writeTaskArchivePackage(archivePath, fileStage.payload, snapshot)
 	if err != nil {
 		return err
 	}
@@ -485,6 +493,23 @@ func (s *Server) getTaskArchive(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, item)
 }
 
+func (s *Server) queueTaskArchiveForTask(taskID int64) (*pgdb.TaskArchive, error) {
+	if err := s.m.loadTaskSecrets(taskID); err != nil {
+		return nil, err
+	}
+	return s.m.pg.QueueTaskArchive(taskID, func(labels pgdb.TaskArchiveLabels) pgdb.TaskArchiveLabels {
+		for _, text := range [...]string{labels.Name, labels.Description, labels.Goal, labels.CategoryName} {
+			s.m.rememberDescriptionSecrets(taskID, text)
+		}
+		return pgdb.TaskArchiveLabels{
+			Name:         s.m.archiveRedactedText(labels.Name),
+			Description:  s.m.archiveRedactedText(labels.Description),
+			Goal:         s.m.archiveRedactedText(labels.Goal),
+			CategoryName: s.m.archiveRedactedText(labels.CategoryName),
+		}
+	})
+}
+
 func (s *Server) queueTaskArchive(w http.ResponseWriter, r *http.Request) {
 	id, ok := canonicalTaskID(r.PathValue("id"))
 	if !ok {
@@ -492,7 +517,7 @@ func (s *Server) queueTaskArchive(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	numeric, _ := strconv.ParseInt(id, 10, 64)
-	item, err := s.m.pg.QueueTaskArchive(numeric)
+	item, err := s.queueTaskArchiveForTask(numeric)
 	if err != nil {
 		writeArchiveError(w, err)
 		return
@@ -558,7 +583,7 @@ func (s *Server) queueTaskArchivesBatch(w http.ResponseWriter, r *http.Request) 
 	ids = s.orderLiveTaskArchiveBatch(ids)
 	for _, id := range ids {
 		numeric, _ := strconv.ParseInt(id, 10, 64)
-		archive, err := s.m.pg.QueueTaskArchive(numeric)
+		archive, err := s.queueTaskArchiveForTask(numeric)
 		item := archiveBatchItem{ID: id, OK: err == nil, Queued: err == nil}
 		if err != nil {
 			item.Error = err.Error()
@@ -734,9 +759,7 @@ func topoTaskIDs(ids []string, sources map[string][]string, restore bool) []stri
 	return ordered
 }
 
-// archiveRedactedText applies both the task's known-secret dictionary and the
-// generic credential patterns. Archive redaction must not depend on the row
-// having passed the write-layer scrubber at the time it was created.
+// Historical rows may predate the write-layer secret scrubber.
 func (m *Manager) archiveRedactedText(text string) string {
 	if m == nil || text == "" {
 		return text
@@ -744,150 +767,254 @@ func (m *Manager) archiveRedactedText(text string) string {
 	return intercept.RedactSecrets(m.redactKnownSecrets(text))
 }
 
-func (m *Manager) redactArchiveValue(value any) any {
+func (m *Manager) redactArchiveValue(value any, checkKeys bool) (any, error) {
 	switch v := value.(type) {
 	case string:
-		return m.archiveRedactedText(v)
+		return m.archiveRedactedText(v), nil
 	case []any:
-		for i := range v {
-			v[i] = m.redactArchiveValue(v[i])
+		for i, item := range v {
+			redacted, err := m.redactArchiveValue(item, checkKeys)
+			if err != nil {
+				return nil, err
+			}
+			v[i] = redacted
 		}
-		return v
 	case map[string]any:
 		for key, item := range v {
-			v[key] = m.redactArchiveValue(item)
+			if checkKeys && m.archiveRedactedText(key) != key {
+				return nil, errors.New("归档记录含需脱敏的字段名")
+			}
+			redacted, err := m.redactArchiveValue(item, checkKeys)
+			if err != nil {
+				return nil, err
+			}
+			v[key] = redacted
 		}
-		return v
-	default:
-		return value
 	}
+	return value, nil
+}
+
+func decodeArchiveJSON(raw []byte, dst any) error {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	if err := decoder.Decode(dst); err != nil {
+		return err
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return errors.New("归档数据必须是单个 JSON 值")
+	}
+	return nil
 }
 
 // redactArchiveTables walks decoded table rows with UseNumber so bigint ids
 // survive re-encoding. Credential ciphertext is deliberately left untouched;
 // plaintext never lives in that table.
-func (m *Manager) redactArchiveTables(tables map[string]json.RawMessage) {
+func (m *Manager) redactArchiveTables(tables map[string]json.RawMessage) error {
 	for name, raw := range tables {
 		if name == "task_credentials" || len(raw) == 0 {
 			continue
 		}
-		decoder := json.NewDecoder(bytes.NewReader(raw))
-		decoder.UseNumber()
 		var rows []any
-		if err := decoder.Decode(&rows); err != nil {
-			continue
+		if err := decodeArchiveJSON(raw, &rows); err != nil {
+			return errors.New("归档数据表无法读取，已停止脱敏")
 		}
-		for i := range rows {
-			rows[i] = m.redactArchiveValue(rows[i])
+		for i, row := range rows {
+			redacted, err := m.redactArchiveValue(row, false) // Manifest validation checks the keys before publication.
+			if err != nil {
+				return err
+			}
+			rows[i] = redacted
 		}
 		next, err := json.Marshal(rows)
 		if err != nil {
-			continue
+			return errors.New("归档数据表无法编码，已停止脱敏")
 		}
 		tables[name] = next
 	}
+	return nil
 }
 
-// redactArchiveLLMRecords rewrites the streamed JSONL file line by line. The
-// stream is already one complete JSON record per line; redacting the text
-// preserves valid JSON because every replacement stays inside a JSON string.
+// Decode before redacting escaped values and re-encode so overwritten JSON
+// values cannot survive in the original bytes.
+func (m *Manager) redactArchiveJSONLLine(line []byte, lineNumber int, checkKeys bool) ([]byte, error) {
+	var row map[string]any
+	if err := decodeArchiveJSON(line, &row); err != nil || row == nil {
+		return nil, fmt.Errorf("归档记录第 %d 行不是有效 JSON 对象", lineNumber)
+	}
+	redacted, err := m.redactArchiveValue(row, checkKeys)
+	if err != nil {
+		return nil, fmt.Errorf("第 %d 行: %w", lineNumber, err)
+	}
+	data, err := json.Marshal(redacted)
+	if err != nil {
+		return nil, fmt.Errorf("归档记录第 %d 行无法编码", lineNumber)
+	}
+	if bytes.HasSuffix(line, []byte("\r\n")) {
+		return append(data, '\r', '\n'), nil
+	}
+	if bytes.HasSuffix(line, []byte("\n")) {
+		return append(data, '\n'), nil
+	}
+	return data, nil
+}
+
+func (m *Manager) redactArchiveTranscript(data []byte) ([]byte, error) {
+	var output bytes.Buffer
+	lineNumber := 0
+	for line := range bytes.Lines(data) {
+		lineNumber++
+		// The transcript reader ignores empty lines.
+		if !bytes.Equal(line, []byte("\n")) && !bytes.Equal(line, []byte("\r\n")) {
+			var err error
+			line, err = m.redactArchiveJSONLLine(line, lineNumber, true)
+			if err != nil {
+				return nil, err
+			}
+		}
+		output.Write(line)
+	}
+	return output.Bytes(), nil
+}
+
+// Decode each JSONL row before scrubbing its values; raw JSON escaping can
+// hide secrets and field names must remain intact for restore.
 func (m *Manager) redactArchiveLLMRecords(path string) error {
 	src, err := os.Open(path)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return err
+		return fmt.Errorf("打开归档 LLM 记录: %w", err)
 	}
+	defer src.Close()
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".llm-records-redact-*")
 	if err != nil {
 		return err
 	}
 	tmpName := tmp.Name()
 	defer os.Remove(tmpName)
+	defer tmp.Close()
 	reader := bufio.NewReaderSize(src, 1<<20)
 	writer := bufio.NewWriterSize(tmp, 1<<20)
+	lineNumber := 0
 	for {
-		line, readErr := reader.ReadString('\n')
-		if line != "" {
-			if _, err := writer.WriteString(m.archiveRedactedText(line)); err != nil {
-				tmp.Close()
+		line, readErr := reader.ReadBytes('\n')
+		if readErr != nil && readErr != io.EOF {
+			return readErr
+		}
+		if len(line) != 0 {
+			lineNumber++
+			line, err = m.redactArchiveJSONLLine(line, lineNumber, false) // The stream's row keys are database columns.
+			if err != nil {
+				return err
+			}
+			if _, err := writer.Write(line); err != nil {
 				return err
 			}
 		}
 		if readErr == io.EOF {
 			break
 		}
-		if readErr != nil {
-			tmp.Close()
-			return readErr
-		}
 	}
 	if err := src.Close(); err != nil {
-		tmp.Close()
 		return err
 	}
 	if err := writer.Flush(); err != nil {
-		tmp.Close()
 		return err
 	}
 	if err := tmp.Sync(); err != nil {
-		tmp.Close()
 		return err
 	}
 	if err := tmp.Chmod(archiveFileMode); err != nil {
-		tmp.Close()
 		return err
 	}
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-		return err
-	}
 	return os.Rename(tmpName, path)
 }
 
-// redactArchiveFiles covers the task workspace and transcript files that are
-// moved into the archive outside the database snapshot. Binary files are left
-// byte-for-byte untouched; text files are scrubbed in place.
-func (m *Manager) redactArchiveFiles(root string) error {
-	return filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
+// Check data values and nested keys, skipping only the fixed envelope keys
+// emitted from TaskArchiveSnapshot by the archive writer.
+func (m *Manager) checkArchiveManifest(raw []byte) error {
+	var envelope map[string]any
+	if err := decodeArchiveJSON(raw, &envelope); err != nil || envelope == nil {
+		return errors.New("无法读取归档清单")
+	}
+	for _, value := range envelope {
+		if m.archiveValueHasSecret(value) {
+			return errors.New("归档清单含需脱敏内容，无法发布归档")
 		}
-		if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
-			return nil
+	}
+	return nil
+}
+
+func (m *Manager) archiveValueHasSecret(value any) bool {
+	switch v := value.(type) {
+	case string:
+		return m.archiveRedactedText(v) != v
+	case []any:
+		for _, item := range v {
+			if m.archiveValueHasSecret(item) {
+				return true
+			}
 		}
-		info, err := entry.Info()
-		if err != nil {
-			return err
+	case map[string]any:
+		for key, item := range v {
+			if m.archiveRedactedText(key) != key || m.archiveValueHasSecret(item) {
+				return true
+			}
 		}
-		if !info.Mode().IsRegular() || info.Size() == 0 {
-			return nil
+	}
+	return false
+}
+
+// Only ordinary payloads can be rewritten. Archive metadata and evidence
+// must stay consistent with their IDs, references and content hashes.
+func (m *Manager) redactArchiveMember(name string, data []byte) ([]byte, error) {
+	if name == "manifest.json" {
+		if err := m.checkArchiveManifest(data); err != nil {
+			return nil, err
 		}
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return err
+		return data, nil
+	}
+	if strings.HasPrefix(name, "files/transcripts/") && strings.HasSuffix(name, ".jsonl") {
+		return m.redactArchiveTranscript(data)
+	}
+	text := string(data)
+	if redacted := m.redactedArchiveBody(text); redacted != text {
+		if strings.HasPrefix(name, "traffic/") || strings.HasPrefix(name, "evidence/") {
+			return nil, fmt.Errorf("归档成员 %s 含需脱敏内容，无法发布归档", name)
 		}
-		probe := data
-		if len(probe) > 8192 {
-			probe = probe[:8192]
+		return []byte(redacted), nil
+	}
+	if name == "traffic/traffic.json" {
+		// Escaped fields and base64-encoded inline bodies need a decoded check.
+		var snapshot traffic.ArchiveSnapshot
+		if err := json.Unmarshal(data, &snapshot); err != nil {
+			return nil, fmt.Errorf("读取归档流量清单: %w", err)
 		}
-		text := string(data)
-		var redacted []byte
-		if bytes.IndexByte(probe, 0) >= 0 {
-			// Do not run regex scrubbers over binary artifacts; known task secrets
-			// still have to be removed byte-for-byte.
-			redacted = []byte(m.redactKnownSecrets(text))
-		} else {
-			redacted = []byte(m.archiveRedactedText(text))
+		for _, exchange := range snapshot.Exchanges {
+			for _, value := range [...]string{exchange.Host, exchange.Method, exchange.URLTemplate, exchange.URL,
+				exchange.ContentType, exchange.ReqHead, exchange.RespHead} {
+				if m.archiveRedactedText(value) != value {
+					return nil, errors.New("归档流量清单含需脱敏字段，无法发布归档")
+				}
+			}
+			for _, body := range [...][]byte{exchange.ReqBody, exchange.RespBody} {
+				value := string(body)
+				if m.redactedArchiveBody(value) != value {
+					return nil, errors.New("归档流量清单含需脱敏正文，无法发布归档")
+				}
+			}
 		}
-		if bytes.Equal(data, redacted) {
-			return nil
-		}
-		return os.WriteFile(path, redacted, info.Mode().Perm())
-	})
+	}
+	return data, nil
+}
+
+func (m *Manager) redactedArchiveBody(text string) string {
+	if strings.IndexByte(text[:min(len(text), 8192)], 0) >= 0 {
+		// Only replace known secrets in binary artifacts.
+		return m.redactKnownSecrets(text)
+	}
+	return m.archiveRedactedText(text)
 }
 
 func writeArchiveError(w http.ResponseWriter, err error) {

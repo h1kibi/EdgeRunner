@@ -307,7 +307,7 @@ func TestFindingTrafficArchiveV3RoundTripAndRetry(t *testing.T) {
 	if err = s.m.SetTaskPaused(strconv.FormatInt(tid, 10), true); err != nil {
 		t.Fatal(err)
 	}
-	job, err := s.m.pg.QueueTaskArchive(tid)
+	job, err := s.queueTaskArchiveForTask(tid)
 	if err != nil {
 		t.Fatal(err)
 	}

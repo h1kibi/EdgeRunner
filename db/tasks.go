@@ -161,9 +161,11 @@ type TaskCreateOptions struct {
 	CoverageEnabled *bool
 	// InterceptRules 是任务级资产拦截规则,创建时随任务在同一事务内写入 task_intercept_rules。
 	InterceptRules []TaskInterceptRuleInput
-	// AuthorizedCIDRs 是任务的内网预授权包络；创建时与任务同事务写入
-	// task_authorized_cidrs，避免创建成功但授权范围缺失。
+	// AuthorizedCIDRs 是可选的任务内网范围；为空表示不做范围限制，
+	// 非空时仅允许范围内的内部地址。创建时与任务同事务写入。
 	AuthorizedCIDRs []string
+	// AutoPivotScope 是创建时的自动跳板范围开关。nil=关闭；空范围也可开启。
+	AutoPivotScope *bool
 }
 
 // CreateTaskWithOptions creates an exploration, task, direct source relations,
@@ -206,6 +208,7 @@ VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); 
 	}
 	opts.PlanHeartbeatSeconds = normalizeHeartbeat(opts.PlanHeartbeatSeconds)
 	coverageEnabled := opts.CoverageEnabled == nil || *opts.CoverageEnabled
+	autoPivotScope := opts.AutoPivotScope != nil && *opts.AutoPivotScope
 	var categoryName string
 	if opts.CategoryID != nil {
 		if *opts.CategoryID <= 0 {
@@ -231,12 +234,12 @@ VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); 
 		SourceTaskIDs:  append([]int64(nil), opts.SourceTaskIDs...),
 		CompanyIDs:     append([]int64(nil), opts.CompanyIDs...),
 		TimeoutSeconds: opts.TimeoutSeconds, PlanHeartbeatSeconds: opts.PlanHeartbeatSeconds,
-		CoverageEnabled: coverageEnabled,
+		CoverageEnabled: coverageEnabled, AutoPivotScope: autoPivotScope,
 	}
 	if err := tx.QueryRow(`
-INSERT INTO tasks(name, category_id, description, goal, exploration_id, llm_profile_id, active_llm_profile_id, timeout_seconds, plan_heartbeat_seconds, coverage_enabled)
-VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8,$9)
-RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, description, goal, expID, active, opts.TimeoutSeconds, opts.PlanHeartbeatSeconds, coverageEnabled).Scan(&t.ID, &t.Status, &t.Paused, &t.CreatedAt); err != nil {
+INSERT INTO tasks(name, category_id, description, goal, exploration_id, llm_profile_id, active_llm_profile_id, timeout_seconds, plan_heartbeat_seconds, coverage_enabled, auto_pivot_scope)
+VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8,$9,$10)
+RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, description, goal, expID, active, opts.TimeoutSeconds, opts.PlanHeartbeatSeconds, coverageEnabled, autoPivotScope).Scan(&t.ID, &t.Status, &t.Paused, &t.CreatedAt); err != nil {
 		return nil, err
 	}
 	if err := insertTaskRelations(tx, t.ID, opts.SourceTaskIDs); err != nil {
@@ -266,6 +269,40 @@ RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, descripti
 		t.LLMFailoverState = "ready"
 	}
 	return t, tx.Commit()
+}
+
+// UpdateTaskDescriptionAndGoal rewrites the task seed text and the matching root
+// fact. It is used after credential IDs are known so the graph and the task
+// registry both point at credential:<id> instead of a transient placeholder.
+func (d *DB) UpdateTaskDescriptionAndGoal(taskID int64, description, goal string) error {
+	tx, err := d.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var explorationID int64
+	if err := tx.QueryRow(`SELECT exploration_id FROM tasks WHERE id=$1`, taskID).Scan(&explorationID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE tasks SET description=$2, goal=$3 WHERE id=$1`, taskID, description, goal); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE explorations SET description=$2, goal=$3 WHERE id=$1`, explorationID, description, goal); err != nil {
+		return err
+	}
+	summary := "任务起点：" + description + "；目标：" + goal
+	if _, err := tx.Exec(`
+UPDATE exploration_nodes
+SET payload = jsonb_set(
+    jsonb_set(
+        jsonb_set(payload, '{description}', to_jsonb($2::text), true),
+        '{goal}', to_jsonb($3::text), true),
+    '{summary}', to_jsonb($4::text), true)
+WHERE exploration_id=$1 AND kind='fact' AND state='origin'`,
+		explorationID, description, goal, summary); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func insertTaskCompanies(tx *sql.Tx, taskID int64, companyIDs []int64) error {

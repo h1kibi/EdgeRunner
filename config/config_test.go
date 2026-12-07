@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestPostgresDSNPrecedence(t *testing.T) {
@@ -38,6 +39,30 @@ func TestPostgresDSNPrecedence(t *testing.T) {
 	t.Setenv("ARTEX_CONFIG", cfgPath)
 	if got, _, err := PostgresDSN(); err != nil || got != "postgres://full/dsn" {
 		t.Fatalf("file dsn verbatim, got %q err %v", got, err)
+	}
+}
+
+// Pivot and credential policy default when omitted and honor explicit values.
+func TestRuntimePolicyDefaults(t *testing.T) {
+	var zero Config
+	if got := zero.PivotIdleTimeout(); got.Minutes() != 30 {
+		t.Fatalf("default pivot idle = %v, want 30m", got)
+	}
+	pol := zero.CredentialPolicy()
+	if pol.LockoutThreshold != 2 || pol.Cooldown.Minutes() != 30 || pol.MaxAttemptsPerTarget != 5 {
+		t.Fatalf("default credential policy = %+v", pol)
+	}
+
+	c := Config{
+		Pivot:       Pivot{IdleTimeoutSeconds: 120},
+		Credentials: Credentials{LockoutThreshold: 4, CooldownSeconds: 60, MaxAttemptsPerTarget: 9},
+	}
+	if got := c.PivotIdleTimeout(); got != 2*time.Minute {
+		t.Fatalf("configured pivot idle = %v", got)
+	}
+	pol = c.CredentialPolicy()
+	if pol.LockoutThreshold != 4 || pol.Cooldown != time.Minute || pol.MaxAttemptsPerTarget != 9 {
+		t.Fatalf("configured credential policy = %+v", pol)
 	}
 }
 

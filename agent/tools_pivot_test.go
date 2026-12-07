@@ -34,13 +34,13 @@ func TestCheckEgressUsesInjectedAutoPivotScope(t *testing.T) {
 	if _, ok := ts.applyTaskRuntime(ctx, 1); !ok {
 		t.Fatal("task runtime was not applied")
 	}
-	if err := ts.checkEgress(ctx, "p1", "10.1.2.3", 80, "", false); err == nil {
+	if err := ts.checkEgress("p1", "10.1.2.3", 80, ""); err == nil {
 		t.Fatal("auto pivot scope=true did not require a reachability record")
 	}
 
 	ctx = WithTaskRuntime(context.Background(), TaskRuntimeServices{AutoPivotScope: false})
 	ts.applyTaskRuntime(ctx, 1)
-	if err := ts.checkEgress(ctx, "p1", "10.1.2.3", 80, "", false); err != nil {
+	if err := ts.checkEgress("p1", "10.1.2.3", 80, ""); err != nil {
 		t.Fatalf("auto pivot scope=false rejected an allowed target: %v", err)
 	}
 }
@@ -49,19 +49,20 @@ func TestCheckEgressUsesInjectedPivotCloudMetadata(t *testing.T) {
 	ts := pivotPolicyToolSet("169.254.169.254")
 	ctx := WithTaskRuntime(context.Background(), TaskRuntimeServices{PivotCloudMetadata: false})
 	ts.applyTaskRuntime(ctx, 1)
-	if err := ts.checkEgress(ctx, "p1", "169.254.169.254", 80, "", false); err == nil {
+	if err := ts.checkEgress("p1", "169.254.169.254", 80, ""); err == nil {
 		t.Fatal("cloud metadata switch=false did not reject the metadata address")
 	}
 
 	ctx = WithTaskRuntime(context.Background(), TaskRuntimeServices{PivotCloudMetadata: true})
 	ts.applyTaskRuntime(ctx, 1)
-	if err := ts.checkEgress(ctx, "p1", "169.254.169.254", 80, "", false); err != nil {
+	if err := ts.checkEgress("p1", "169.254.169.254", 80, ""); err != nil {
 		t.Fatalf("cloud metadata switch=true rejected an allowed target: %v", err)
 	}
 }
 
 type footholdUpdate struct {
 	name  string
+	epoch int64
 	state string
 	note  string
 }
@@ -81,27 +82,23 @@ func (f *fakeFootholdStore) ListTaskFootholds(int64) ([]db.TaskFoothold, error) 
 	return f.rows, nil
 }
 
-func (f *fakeFootholdStore) UpdateTaskFootholdState(_ int64, name, state, note string) error {
-	f.updates = append(f.updates, footholdUpdate{name: name, state: state, note: note})
-	return nil
+func (f *fakeFootholdStore) UpdateTaskFootholdState(_ int64, name string, epoch int64, state, note string) (bool, error) {
+	f.updates = append(f.updates, footholdUpdate{name: name, epoch: epoch, state: state, note: note})
+	return true, nil
 }
 
 func (f *fakeFootholdStore) SupersedeTaskFootholdsForAsset(int64, int64, string, string) (int64, error) {
 	return 0, nil
 }
 
-func (f *fakeFootholdStore) AppendFootholdProbedCIDR(int64, string, string) error {
+func (f *fakeFootholdStore) AppendFootholdProbedCIDR(int64, string, int64, string) error {
 	return nil
-}
-
-func (f *fakeFootholdStore) ListActiveFootholdCIDRs(int64, string) ([]*net.IPNet, error) {
-	return nil, nil
 }
 
 func TestPivotCloseReportsAlreadyClosedLedgerEntry(t *testing.T) {
 	manager := pivot.NewManager(pivot.Config{})
 	defer manager.Shutdown()
-	store := &fakeFootholdStore{rows: []db.TaskFoothold{{TaskID: 1, PivotName: "p", State: "active"}}}
+	store := &fakeFootholdStore{rows: []db.TaskFoothold{{TaskID: 1, PivotName: "p", InstanceEpoch: 42, State: "active"}}}
 	ts := NewToolSet(nil, "")
 	ts.SetTaskID(1)
 	ts.SetPivotManager(manager)
@@ -112,7 +109,7 @@ func TestPivotCloseReportsAlreadyClosedLedgerEntry(t *testing.T) {
 	if res.IsError || !strings.Contains(text, `"already_closed":true`) {
 		t.Fatalf("reclaimed session was not reported as already closed: %s", text)
 	}
-	if len(store.updates) != 1 || store.updates[0].name != "p" ||
+	if len(store.updates) != 1 || store.updates[0].name != "p" || store.updates[0].epoch != 42 ||
 		store.updates[0].state != "lost" || store.updates[0].note != "会话已回收" {
 		t.Fatalf("ledger update = %+v", store.updates)
 	}
@@ -120,22 +117,32 @@ func TestPivotCloseReportsAlreadyClosedLedgerEntry(t *testing.T) {
 
 func TestFootholdZoneUsesLedgerInstanceID(t *testing.T) {
 	store := &fakeFootholdStore{rows: []db.TaskFoothold{
-		{ID: 42, TaskID: 1, AssetID: 9, PivotName: "p", State: "active"},
+		{ID: 41, TaskID: 1, AssetID: 8, PivotName: "p", State: "superseded", InstanceEpoch: 100},
+		{ID: 42, TaskID: 1, AssetID: 9, PivotName: "p", State: "active", InstanceEpoch: 200},
 	}}
 	ts := NewToolSet(nil, "")
 	ts.SetTaskID(1)
 	ts.SetFootholdStore(store)
 
-	zone, viaAsset, viaFoothold := ts.footholdZone("p")
+	zone, viaAsset, viaFoothold := ts.footholdZone("p", 200)
 	if zone != "task:1:via:fh:42" || viaAsset != 9 || viaFoothold != 42 {
 		t.Fatalf("zone=%q asset=%d foothold=%d", zone, viaAsset, viaFoothold)
 	}
-	if zone, _, _ := ts.footholdZone("missing"); zone != "" {
+	if zone, _, _ := ts.footholdZone("p", 100); zone != "" {
+		t.Fatalf("superseded older epoch produced zone %q", zone)
+	}
+	if zone, _, _ := ts.footholdZone("p", 999); zone != "" {
+		t.Fatalf("wrong epoch produced zone %q", zone)
+	}
+	if zone, viaAsset, viaFoothold := ts.footholdZone("p", 0); zone != "task:1:via:fh:42" || viaAsset != 9 || viaFoothold != 42 {
+		t.Fatalf("epoch-less fallback zone=%q asset=%d foothold=%d", zone, viaAsset, viaFoothold)
+	}
+	if zone, _, _ := ts.footholdZone("missing", 200); zone != "" {
 		t.Fatalf("unmatched pivot produced zone %q", zone)
 	}
 
 	store.rows = []db.TaskFoothold{{TaskID: 1, AssetID: 9, PivotName: "legacy", State: "active"}}
-	zone, viaAsset, viaFoothold = ts.footholdZone("legacy")
+	zone, viaAsset, viaFoothold = ts.footholdZone("legacy", 0)
 	if zone != "task:1:via:9" || viaAsset != 9 || viaFoothold != 0 {
 		t.Fatalf("legacy zone=%q asset=%d foothold=%d", zone, viaAsset, viaFoothold)
 	}

@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"fmt"
 	"log"
 	"net"
 	"strconv"
@@ -16,6 +17,31 @@ type CredentialAttemptRecorder interface {
 	RecordCredentialOutcome(taskID, credID int64, host string, port int, protocol, status, detail string, now time.Time) error
 }
 
+// CredentialUntestedRecorder is the optional capability that inserts an
+// untested matrix cell for a target inferred from a sibling asset. It does not
+// count an attempt; the real verification updates the same cell through the
+// normal outcome path.
+type CredentialUntestedRecorder interface {
+	SeedCredentialUntested(taskID, credID int64, host string, port int, protocol string) error
+}
+
+// seedCredentialUntested records the pre-verification cell when the credential
+// service supports it. Services without the capability keep the matrix outcome
+// only from the real attempt, so verification still proceeds.
+func (t *ToolSet) seedCredentialUntested(credID int64, host string, port int, protocol string) {
+	if t == nil || t.creds == nil || t.taskID <= 0 || credID <= 0 {
+		return
+	}
+	recorder, ok := t.creds.(CredentialUntestedRecorder)
+	if !ok {
+		log.Printf("[credential] service cannot seed untested cell task_id=%d credential_id=%d", t.taskID, credID)
+		return
+	}
+	if err := recorder.SeedCredentialUntested(t.taskID, credID, host, port, protocol); err != nil {
+		log.Printf("[credential] untested cell writeback failed task_id=%d credential_id=%d: %v", t.taskID, credID, err)
+	}
+}
+
 // recordCredentialOutcome mirrors one authentication attempt. Transport errors
 // are recorded for visibility but never touch the breaker; only definite auth
 // results escalate credential health.
@@ -27,16 +53,72 @@ func (t *ToolSet) recordCredentialOutcome(credID int64, host string, port int, p
 		if err := recorder.RecordCredentialOutcome(t.taskID, credID, host, port, protocol, status, detail, time.Now()); err != nil {
 			log.Printf("[credential] attempt writeback failed task_id=%d credential_id=%d", t.taskID, credID)
 		}
+	} else {
+		switch status {
+		case db.AttemptOK:
+			_ = t.creds.RecordResult(t.taskID, credID, "ok", time.Now())
+		case db.AttemptFail:
+			_ = t.creds.RecordResult(t.taskID, credID, "auth_failed", time.Now())
+		case db.AttemptLocked:
+			_ = t.creds.RecordResult(t.taskID, credID, "locked", time.Now())
+		}
+	}
+	if status == db.AttemptOK {
+		t.recordAuthProgress(credID, host, port, protocol)
+	}
+}
+
+// recordAuthProgress writes one target-level auth_ok fact so TargetHealth sees
+// a successful authentication as progress even when no new secret was captured.
+// The in-memory key prevents repeated successful probes in one run from
+// flooding the graph; a failed fact write is retried by the next auth success.
+func (t *ToolSet) recordAuthProgress(credID int64, host string, port int, protocol string) {
+	if t == nil || t.ts == nil || t.taskID <= 0 || t.ownerNode <= 0 || credID <= 0 {
 		return
 	}
-	switch status {
-	case db.AttemptOK:
-		_ = t.creds.RecordResult(t.taskID, credID, "ok", time.Now())
-	case db.AttemptFail:
-		_ = t.creds.RecordResult(t.taskID, credID, "auth_failed", time.Now())
-	case db.AttemptLocked:
-		_ = t.creds.RecordResult(t.taskID, credID, "locked", time.Now())
+	protocol = strings.ToLower(strings.TrimSpace(protocol))
+	host = strings.TrimSpace(host)
+	if protocol == "" || host == "" || port <= 0 {
+		return
 	}
+	key := fmt.Sprintf("%d|%s|%d|%s", credID, strings.ToLower(host), port, protocol)
+	if _, loaded := t.authProgress.LoadOrStore(key, true); loaded {
+		return
+	}
+	payload := map[string]any{
+		"fact_type":      db.FactTypeClaim,
+		"summary":        fmt.Sprintf("认证成功：凭据 #%d 通过 %s 登录 %s:%d", credID, protocol, host, port),
+		"detail":         "受控认证核验返回成功；未新增明文秘密。",
+		"confidence":     "observed",
+		"progress_event": "auth_ok",
+		"target_host":    host,
+	}
+	if _, err := t.ts.AddNodeLinked(db.KindFact, payload, 5, "confirmed", t.worker, t.assetIDsForHost(host), t.ownerNode, db.RelYields); err != nil {
+		t.authProgress.Delete(key)
+		log.Printf("[credential] auth_ok fact writeback failed task_id=%d credential_id=%d target=%s:%d: %v", t.taskID, credID, host, port, err)
+	}
+}
+
+func (t *ToolSet) assetIDsForHost(host string) []int64 {
+	if t == nil || t.as == nil || t.taskID <= 0 {
+		return nil
+	}
+	host = strings.ToLower(strings.Trim(host, "[]"))
+	if host == "" {
+		return nil
+	}
+	assets, err := t.as.QueryByTask(t.taskID, "", 500, 0)
+	if err != nil {
+		return nil
+	}
+	hosts := map[string]bool{host: true}
+	out := make([]int64, 0, 4)
+	for _, asset := range assets {
+		if asset != nil && assetMatchesHosts(asset, hosts) {
+			out = append(out, asset.ID)
+		}
+	}
+	return out
 }
 
 // classifySSHFailure separates definite authentication rejections from transport
@@ -77,6 +159,25 @@ func classifySSHFailureWithMethods(err error, allowed []string, passwordAttempt,
 
 type credentialAttemptLister interface {
 	ListCredentialAttempts(taskID int64, limit int) ([]db.CredentialAttempt, error)
+}
+
+// credentialAttemptCounter reports one credential × target cell's attempts.
+// The server credential service implements it; test fakes may not.
+type credentialAttemptCounter interface {
+	CredentialAttemptCount(taskID, credID int64, host string, port int, protocol string) (int, error)
+}
+
+// credentialAttemptsUsed returns the recorded attempts for the cell. A service
+// that cannot report a count is a configuration error, not zero attempts.
+func (t *ToolSet) credentialAttemptsUsed(credID int64, host string, port int, protocol string) (int, error) {
+	if t == nil || t.creds == nil || t.taskID <= 0 || credID <= 0 {
+		return 0, fmt.Errorf("读取尝试次数需要任务、凭据与凭据服务")
+	}
+	counter, ok := t.creds.(credentialAttemptCounter)
+	if !ok {
+		return 0, fmt.Errorf("凭据服务未提供尝试次数统计")
+	}
+	return counter.CredentialAttemptCount(t.taskID, credID, host, port, protocol)
 }
 
 // credentialMatrixPending lists matrix cells that still need action: verified

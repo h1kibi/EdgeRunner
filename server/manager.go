@@ -215,7 +215,13 @@ func (t *Task) PivotManager() *pivot.Manager {
 			cfg = t.pivotCfgFn()
 		} else {
 			taskID, _ := strconv.ParseInt(t.ID, 10, 64)
-			cfg = pivot.Config{TaskID: taskID, AutoPivotScope: true}
+			snap := t.lifecycleSnapshot()
+			cfg = pivot.Config{
+				TaskID:             taskID,
+				AutoPivotScope:     snap.AutoPivotScope,
+				PivotCloudMetadata: snap.PivotCloudMetadata,
+				IdleTimeout:        config.Load().PivotIdleTimeout(),
+			}
 		}
 		t.pivots = pivot.NewManager(cfg)
 	}
@@ -514,22 +520,31 @@ type Manager struct {
 	globalProxy string
 	// oast is the built-in out-of-band callback listener (nil = disabled). Its two
 	// agent tools are host tools, so every agent that is bound to them sees them.
-	oast            *oast.Server
-	vault           *vault.Vault
-	egressGuard     *egress.Guard
-	authLimiter     *egress.AuthLimiter
-	listeners       *agent.ListenerManager
-	pivotHostKeys   *pivot.HostKeyStore
-	degradedMu      sync.RWMutex
-	onPivotDegraded func(taskID int64, sess pivot.Session)
-	closed          atomic.Bool
+	oast             *oast.Server
+	vault            *vault.Vault
+	egressGuard      *egress.Guard
+	authLimiter      *egress.AuthLimiter
+	credentialPolicy pgdb.CredentialPolicy
+	serviceDefenses  *agent.ServiceDefenses
+	listeners        *agent.ListenerManager
+	pivotHostKeys    *pivot.HostKeyStore
+	degradedMu       sync.RWMutex
+	onPivotDegraded  func(taskID int64, sess pivot.Session)
+	closed           atomic.Bool
 
 	secretMu           sync.RWMutex
 	knownSecrets       map[int64]map[int64]string
 	secretsLoaded      map[int64]bool
 	descriptionSecrets map[int64][]string
-	// authorizedCIDRWarned 避免同一任务每次运行时重复提示未配置预授权范围。
-	authorizedCIDRWarned sync.Map
+	// secretReplacer is an immutable snapshot built from knownSecrets and
+	// descriptionSecrets on first read. secretReplacerReady distinguishes "no
+	// secrets" from "not built yet"; both fields are guarded by secretMu.
+	secretReplacer      *strings.Replacer
+	secretReplacerReady bool
+	// activityRedaction keys one-time historical activity scrubs per task+secret.
+	activityRedaction sync.Map
+	redactionOnce     sync.Once
+	redactionQueue    chan activityRedactionJob
 }
 
 // Settings keys the UI toggles at runtime.
@@ -681,6 +696,8 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		interceptor:        intercept.New(pg),
 		vault:              v,
 		authLimiter:        egress.NewAuthLimiter(60*time.Second, 40),
+		credentialPolicy:   credentialPolicyFromConfig(config.Load().CredentialPolicy()),
+		serviceDefenses:    agent.NewServiceDefenses(pg, defensePolicyFromConfig(config.Load().DefensePolicy())),
 		listeners:          agent.NewListenerManager(),
 		pivotHostKeys:      pivot.NewHostKeyStore(filepath.Join(dir, "_system", "pivot_known_hosts")),
 		knownSecrets:       make(map[int64]map[int64]string),
@@ -688,12 +705,8 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		descriptionSecrets: make(map[int64][]string),
 	}
 	m.egressGuard = egress.NewTaskGuard(m.taskForwardRules, 8787, 8788, pgPort, proxyPort)
-	m.egressGuard.SetAuthorizedCIDRsLoader(func(taskID int64) ([]*net.IPNet, error) {
-		if m.pg == nil || taskID <= 0 {
-			return nil, nil
-		}
-		return m.pg.ListTaskAuthorizedCIDRs(taskID)
-	})
+	m.egressGuard.SetAuthorizedCIDRsLoader(pg.ListTaskAuthorizedCIDRs)
+	m.egressGuard.SetFootholdCIDRsLoader(m.verifiedFootholdCIDRs)
 	intercept.RegisterSecretRedactor(m.redactKnownSecrets)
 	if proxyAddr != "" {
 		// TLS policy is a config-file decision (see config.Traffic): the proxy is the
@@ -729,6 +742,7 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 			tr.SetEgressGate(func(taskID int64, host string, req *http.Request) (bool, string) {
 				return m.checkEgressAllowed(taskID, host, req)
 			})
+			tr.SetDefenseHook(&trafficDefenseHook{m: m, proxy: tr.ProxyAddr()})
 			tr.SetPivotResolver(m.resolvePivotUpstream)
 			go func() {
 				log.Printf("[traffic] recording proxy on %s (set HTTP_PROXY=%s + trust _ca CA)", proxyAddr, tr.ProxyAddr())
@@ -1428,62 +1442,52 @@ func (m *Manager) checkEgressAllowed(taskID int64, host string, req *http.Reques
 		}
 	}
 
-	isConnect := true
+	isConnect := req != nil && req.Method == http.MethodConnect
 	rawURL := ""
-	port := 0
-	if req == nil {
-		isConnect = false
-	} else {
-		if _, reqPort := egress.ExtractHostPort(req.Host); reqPort > 0 {
-			port = reqPort
-		}
-		if req.Method != http.MethodConnect {
-			isConnect = false
-			if req.URL != nil && req.URL.String() != "" {
-				rawURL = req.URL.String()
-				if port == 0 {
-					_, port = egress.ExtractHostPort(rawURL)
+	_, port := egress.ExtractHostPort(host)
+	if req != nil {
+		if req.URL != nil && req.URL.Host != "" {
+			_, port = egress.ExtractHostPort(req.URL.Host)
+			if port == 0 {
+				switch req.URL.Scheme {
+				case "http":
+					port = 80
+				case "https":
+					port = 443
 				}
 			}
+		} else {
+			_, port = egress.ExtractHostPort(req.Host)
 		}
-	}
-	if port == 0 {
-		_, port = egress.ExtractHostPort(host)
+		if !isConnect && req.URL != nil {
+			rawURL = req.URL.String()
+		}
 	}
 
 	mode := egress.ModeDirect
-	autoPivotScope := true
-	pivotCloudMeta := false
-	var footholdCIDRs, authorizedCIDRs []*net.IPNet
+	var autoPivotScope, pivotCloudMeta bool
+	var pivotName string
+	var pivotEpoch int64
 	if pivotIndex > 0 {
 		mode = egress.ModePivot
-		pivotName := ""
-		if taskID > 0 {
-			if task, ok := m.Task(strconv.FormatInt(taskID, 10)); ok && task != nil {
-				snap := task.lifecycleSnapshot()
-				autoPivotScope = snap.AutoPivotScope
-				pivotCloudMeta = snap.PivotCloudMetadata
-				if pm := task.PeekPivotManager(); pm != nil {
-					for _, sess := range pm.List() {
-						if sess.Index == pivotIndex {
-							pivotName = sess.Name
-							break
-						}
-					}
-				}
-			} else if m.pg != nil {
-				if pt, err := m.pg.GetTask(taskID); err == nil && pt != nil {
-					autoPivotScope = pt.AutoPivotScope
-					pivotCloudMeta = pt.PivotCloudMetadata
-				}
-			}
-			if m.pg != nil {
-				footholdCIDRs, _ = m.pg.ListActiveFootholdCIDRs(taskID, pivotName)
-			}
+		task, ok := m.Task(strconv.FormatInt(taskID, 10))
+		if !ok || task == nil {
+			return false, "转发请求没有有效任务"
 		}
-	}
-	if m.pg != nil && taskID > 0 {
-		authorizedCIDRs, _ = m.pg.ListTaskAuthorizedCIDRs(taskID)
+		pm := task.PeekPivotManager()
+		if pm == nil {
+			return false, "转发请求没有有效会话"
+		}
+		sess := pm.GetByIndex(pivotIndex)
+		if sess == nil {
+			return false, "转发请求没有有效会话"
+		}
+		if !sess.IsHealthy() {
+			return false, "转发会话不健康，已拒绝请求"
+		}
+		pivotName, pivotEpoch = sess.Name, sess.StartedAt.UnixNano()
+		snap := task.lifecycleSnapshot()
+		autoPivotScope, pivotCloudMeta = snap.AutoPivotScope, snap.PivotCloudMetadata
 	}
 
 	var block, effectiveAllow []pgdb.AssetInterceptRule
@@ -1498,6 +1502,10 @@ func (m *Manager) checkEgressAllowed(taskID int64, host string, req *http.Reques
 	eg := m.egressGuard
 	if eg == nil {
 		eg = egress.NewTaskGuard(m.taskForwardRules, 8787, 8788)
+		if m.pg != nil {
+			eg.SetAuthorizedCIDRsLoader(m.pg.ListTaskAuthorizedCIDRs)
+			eg.SetFootholdCIDRsLoader(m.verifiedFootholdCIDRs)
+		}
 	}
 	decision := eg.Check(egress.CheckRequest{
 		Mode:               mode,
@@ -1511,8 +1519,8 @@ func (m *Manager) checkEgressAllowed(taskID int64, host string, req *http.Reques
 		RulesLoaded:        mode == egress.ModeDirect,
 		AutoPivotScope:     autoPivotScope,
 		PivotCloudMetadata: pivotCloudMeta,
-		FootholdCIDRs:      footholdCIDRs,
-		AuthorizedCIDRs:    authorizedCIDRs,
+		PivotName:          pivotName,
+		PivotEpoch:         pivotEpoch,
 	})
 	if !decision.Allowed {
 		return false, decision.Reason
@@ -1598,6 +1606,27 @@ func (m *Manager) taskForwardRules(taskID int64) ([]pgdb.AssetInterceptRule, []p
 	return m.taskAssetRules(taskID)
 }
 
+// verifiedFootholdCIDRs requires a live session as well as an active ledger row.
+// A matching name alone cannot authorize observations from an older generation.
+func (m *Manager) verifiedFootholdCIDRs(taskID int64, pivotName string, epoch int64) ([]*net.IPNet, error) {
+	if taskID <= 0 || pivotName == "" || epoch <= 0 || m.pg == nil {
+		return nil, nil
+	}
+	task, ok := m.Task(strconv.FormatInt(taskID, 10))
+	if !ok || task == nil {
+		return nil, nil
+	}
+	pm := task.PeekPivotManager()
+	if pm == nil {
+		return nil, nil
+	}
+	session, ok := pm.Get(pivotName)
+	if !ok || session.StartedAt.UnixNano() != epoch || !session.IsHealthy() {
+		return nil, nil
+	}
+	return m.pg.ListVerifiedFootholdCIDRs(taskID, pivotName, epoch)
+}
+
 func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Interceptor) *Task {
 	return &Task{
 		ID: strconv.FormatInt(pt.ID, 10), ExpID: pt.ExplorationID,
@@ -1665,9 +1694,28 @@ func (m *Manager) CreateTaskWithOptions(description, goal string, opts pgdb.Task
 		m.companyMu.Lock()
 		defer m.companyMu.Unlock()
 	}
-	pt, err := m.pg.CreateTaskWithOptions(description, goal, opts)
+	sanitizedDescription, sanitizedGoal, credentials := prepareTaskCredentials(description, goal)
+	if len(credentials) > 0 && (m.vault == nil || m.pg == nil) {
+		return nil, fmt.Errorf("任务描述含凭据，但凭据存储未配置")
+	}
+	pt, err := m.pg.CreateTaskWithOptions(sanitizedDescription, sanitizedGoal, opts)
 	if err != nil {
 		return nil, err
+	}
+	if len(credentials) > 0 {
+		finalDescription, finalGoal, regErr := m.registerTaskDescriptionCredentials(pt.ID, sanitizedDescription, sanitizedGoal, credentials)
+		if regErr != nil {
+			_ = m.pg.DeleteTask(pt.ID)
+			return nil, fmt.Errorf("登记任务凭据失败: %w", regErr)
+		}
+		if finalDescription != sanitizedDescription || finalGoal != sanitizedGoal {
+			if updErr := m.pg.UpdateTaskDescriptionAndGoal(pt.ID, finalDescription, finalGoal); updErr != nil {
+				_ = m.pg.DeleteTask(pt.ID)
+				return nil, fmt.Errorf("写入任务凭据引用失败: %w", updErr)
+			}
+			pt.Description = finalDescription
+			pt.Goal = finalGoal
+		}
 	}
 	m.rememberDescriptionSecrets(pt.ID, pt.Description)
 	t := taskFromPG(pt, m.pg.Exploration(pt.ExplorationID), m.interceptor)
@@ -1870,6 +1918,7 @@ func (m *Manager) LoadExisting() []*Task {
 		if _, ok := m.tasks[id]; ok {
 			continue
 		}
+		m.rememberDescriptionSecrets(pt.ID, pt.Description)
 		t := taskFromPG(pt, m.pg.Exploration(pt.ExplorationID), m.interceptor)
 		m.attachTaskRuntime(t)
 		m.tasks[id] = t

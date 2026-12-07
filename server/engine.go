@@ -1486,7 +1486,9 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	ri.TaskProcesses = t.TaskManager()
 	workCtx = agent.WithRunInfo(workCtx, ri)
 	if e.m != nil {
-		workCtx = agent.WithTaskRuntime(workCtx, e.m.taskRuntimeFor(workCtx, wTaskID))
+		runtimeSvc := e.m.taskRuntimeFor(workCtx, wTaskID)
+		runtimeSvc.PauseIntent = e.pauseIntentByDefense
+		workCtx = agent.WithTaskRuntime(workCtx, runtimeSvc)
 	}
 	startActivityID, _ := t.Store.ActivityMaxID()
 	if e.monitor != nil {
@@ -1650,6 +1652,20 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	}
 	var controlErr error
 	defer func() { completeWork(controlErr) }()
+	if isPausedByDefenseCause(workCause) {
+		controlErr = pauseIntentForDefense(t.Store, intent.ID, workCause.Error())
+		if controlErr != nil {
+			log.Printf("[worker %s] task %s 意图 #%d 目标封禁暂停保存失败: %v", name, t.ID, intent.ID, controlErr)
+			return true
+		}
+		e.emitActivity(t, db.Activity{
+			NodeID: &intent.ID, Worker: "system", Kind: "text",
+			Summary: fmt.Sprintf("意图 #%d 因目标持续封禁已暂停，其他意图继续执行", intent.ID),
+			Detail:  workCause.Error(),
+		})
+		e.touch(t.ID)
+		return true
+	}
 	if isPausedByProxyCause(workCause) {
 		controlErr = pauseIntentByProxy(t.Store, intent.ID)
 		if controlErr != nil {

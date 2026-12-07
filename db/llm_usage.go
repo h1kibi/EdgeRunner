@@ -13,21 +13,22 @@ import (
 // only the dimensions needed to slice token spend (model / profile / task / agent),
 // never any prompt or response content.
 type LLMUsage struct {
-	TaskID        string `json:"task_id"`        // task registry id (matches llm_records.task_id)
-	ExplorationID int64  `json:"exploration_id"` // exploration id parsed from the session (0 = unknown/non-task)
-	Worker        string `json:"worker"`         // agent lane: worker / planner / mainagent / goals
-	Model         string `json:"model"`
-	ProfileName   string `json:"profile_name"`
-	LatencyMs     int    `json:"latency_ms"`
-	QueueMs       int    `json:"queue_ms"`
-	TTFTMs        int    `json:"ttft_ms"`
-	MaxIdleMs     int    `json:"max_idle_ms"`
-	ErrorCode     string `json:"error_code,omitempty"` // provider/transport classification, not a secret
-	InputTokens   int    `json:"input_tokens"`
-	OutputTokens  int    `json:"output_tokens"`
-	CacheRead     int    `json:"cache_read"`
-	CacheWrite    int    `json:"cache_write"`
-	Status        string `json:"status"` // ok | error
+	TaskID         string `json:"task_id"`        // task registry id (matches llm_records.task_id)
+	ExplorationID  int64  `json:"exploration_id"` // exploration id parsed from the session (0 = unknown/non-task)
+	Worker         string `json:"worker"`         // agent lane: worker / planner / mainagent / goals
+	Model          string `json:"model"`
+	ProfileName    string `json:"profile_name"`
+	LatencyMs      int    `json:"latency_ms"`
+	GatewayQueueMs *int   `json:"gateway_queue_ms"` // request start → first response header; nil when no response arrived
+	FirstEventMs   *int   `json:"first_event_ms"`   // nil when no stream event was decoded
+	FirstContentMs *int   `json:"first_content_ms"` // nil without a decoded content event
+	MaxIdleMs      int    `json:"max_idle_ms"`
+	ErrorCode      string `json:"error_code,omitempty"` // provider/transport classification, not a secret
+	InputTokens    int    `json:"input_tokens"`
+	OutputTokens   int    `json:"output_tokens"`
+	CacheRead      int    `json:"cache_read"`
+	CacheWrite     int    `json:"cache_write"`
+	Status         string `json:"status"` // ok | error
 }
 
 const llmUsageSchema = `
@@ -40,8 +41,9 @@ CREATE TABLE IF NOT EXISTS llm_usage (
     model          TEXT,
     profile_name   TEXT,
     latency_ms     INTEGER,
-    queue_ms       INTEGER NOT NULL DEFAULT 0,
-    ttft_ms        INTEGER,
+    gateway_queue_ms INTEGER,
+    first_event_ms INTEGER,
+    first_content_ms INTEGER,
     max_idle_ms    INTEGER,
     error_code     TEXT NOT NULL DEFAULT '',
     input_tokens   INTEGER NOT NULL DEFAULT 0,
@@ -50,8 +52,30 @@ CREATE TABLE IF NOT EXISTS llm_usage (
     cache_write    INTEGER NOT NULL DEFAULT 0,
     status         TEXT
 );
-ALTER TABLE llm_usage ADD COLUMN IF NOT EXISTS queue_ms INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE llm_usage ADD COLUMN IF NOT EXISTS ttft_ms INTEGER;
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM pg_attribute
+        WHERE attrelid = 'llm_usage'::regclass AND attname = 'queue_ms' AND NOT attisdropped
+    ) THEN
+        ALTER TABLE llm_usage RENAME COLUMN queue_ms TO first_event_ms;
+        ALTER TABLE llm_usage ALTER COLUMN first_event_ms DROP DEFAULT, ALTER COLUMN first_event_ms DROP NOT NULL;
+        -- Legacy zero also meant no event, so it cannot be used as a measurement.
+        UPDATE llm_usage SET first_event_ms = NULL WHERE first_event_ms = 0;
+    END IF;
+    IF EXISTS (
+        SELECT 1 FROM pg_attribute
+        WHERE attrelid = 'llm_usage'::regclass AND attname = 'ttft_ms' AND NOT attisdropped
+    ) THEN
+        ALTER TABLE llm_usage RENAME COLUMN ttft_ms TO first_content_ms;
+        -- A legacy sample equal to total latency may have had no content.
+        UPDATE llm_usage SET first_content_ms = NULL
+        WHERE first_content_ms IS NOT NULL AND (latency_ms IS NULL OR first_content_ms >= latency_ms);
+    END IF;
+END $$;
+ALTER TABLE llm_usage ADD COLUMN IF NOT EXISTS gateway_queue_ms INTEGER;
+ALTER TABLE llm_usage ADD COLUMN IF NOT EXISTS first_event_ms INTEGER;
+ALTER TABLE llm_usage ADD COLUMN IF NOT EXISTS first_content_ms INTEGER;
 ALTER TABLE llm_usage ADD COLUMN IF NOT EXISTS max_idle_ms INTEGER;
 ALTER TABLE llm_usage ADD COLUMN IF NOT EXISTS error_code TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_llm_usage_task  ON llm_usage(task_id);
@@ -59,7 +83,7 @@ CREATE INDEX IF NOT EXISTS idx_llm_usage_model ON llm_usage(task_id, model);
 CREATE INDEX IF NOT EXISTS idx_llm_usage_exp   ON llm_usage(exploration_id);
 `
 
-// EnsureLLMUsageTable creates the llm_usage metering table if it does not exist.
+// EnsureLLMUsageTable creates or migrates the llm_usage metering table.
 func (d *DB) EnsureLLMUsageTable() error {
 	tx, err := d.Begin()
 	if err != nil {
@@ -83,10 +107,10 @@ func (d *DB) InsertLLMUsage(u *LLMUsage) error {
 		expID = u.ExplorationID
 	}
 	_, err := d.Exec(`
-INSERT INTO llm_usage(task_id, exploration_id, worker, model, profile_name, latency_ms, queue_ms, ttft_ms, max_idle_ms, error_code, input_tokens, output_tokens, cache_read, cache_write, status)
-VALUES (NULLIF($1,''),$2,NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
+INSERT INTO llm_usage(task_id, exploration_id, worker, model, profile_name, latency_ms, gateway_queue_ms, first_event_ms, first_content_ms, max_idle_ms, error_code, input_tokens, output_tokens, cache_read, cache_write, status)
+VALUES (NULLIF($1,''),$2,NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
 		u.TaskID, expID, u.Worker, u.Model, u.ProfileName,
-		u.LatencyMs, u.QueueMs, u.TTFTMs, u.MaxIdleMs, u.ErrorCode, u.InputTokens, u.OutputTokens, u.CacheRead, u.CacheWrite, u.Status)
+		u.LatencyMs, u.GatewayQueueMs, u.FirstEventMs, u.FirstContentMs, u.MaxIdleMs, u.ErrorCode, u.InputTokens, u.OutputTokens, u.CacheRead, u.CacheWrite, u.Status)
 	return err
 }
 

@@ -196,8 +196,7 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event, unwrapped boo
 // not an obstacle to defeat). This prefix states plainly that the block comes
 // from the platform, is not the target's protection, and that the operation is
 // forbidden — so the agent pivots to another approach instead of evading it.
-// Audit/history rows keep the raw reason (see Interceptor.Log); only the
-// model-facing tool_result carries this framing.
+// Audit rows store the redacted reason without the tool result framing.
 func systemBlockMessage(reason string) string {
 	return "【ARTEX 平台管控·非目标防御】此调用被平台拦截。" +
 		"原因：" + reason + "。此操作被禁止。"
@@ -209,6 +208,11 @@ var (
 	// rePlatformBlocked spots ARTEX's own refusal text (see systemBlockMessage and
 	// traffic's synthetic egress 403) so it is never attributed to the target.
 	rePlatformBlocked = regexp.MustCompile(`ARTEX ?平台管控`)
+	// reHTTPStatusLine matches the first line of http_request's formatted result.
+	reHTTPStatusLine = regexp.MustCompile(`(?m)^HTTP\s+([1-5]\d\d)\b`)
+	// reChallengeMarker matches provider challenge pages. It is checked only with
+	// a 403/502/503 status so a normal page mentioning "captcha" is not counted.
+	reChallengeMarker = regexp.MustCompile(`(?i)(just a moment|cf-chl|challenge-platform|attention required|incapsula incident id|request unsuccessful\. incapsula|enable javascript and cookies to continue|ddos protection by|please verify you are a human|awswaf)`)
 )
 
 // postToolUse is the Observer failure-attribution hook (G5): it classifies tool
@@ -219,9 +223,6 @@ func (g *Guard) postToolUse(_ context.Context, ev hook.Event) hook.Result {
 	if name, _, unwrapped := innerCall(ev.ToolName, ev.Input); unwrapped {
 		ev.ToolName = name
 	}
-	if ev.ToolName != "Bash" {
-		return hook.Result{}
-	}
 	// A platform refusal (the asset scope gate above, or a task exclusion) is NOT
 	// the target defending itself. Counting it as blocked/waf would tell the
 	// planner "the site is fighting back, change technique" when what actually
@@ -229,14 +230,19 @@ func (g *Guard) postToolUse(_ context.Context, ev hook.Event) hook.Result {
 	if rePlatformBlocked.Match(ev.Result) {
 		return hook.Result{}
 	}
-	class := "ok"
-	switch {
-	case reRateLimit.Match(ev.Result):
-		class = "rate_limited"
-	case reBlocked.Match(ev.Result):
-		class = "blocked"
-	case ev.IsError:
-		class = "error"
+	var class string
+	switch ev.ToolName {
+	case "Bash":
+		class = classifyBashAttribution(ev.Result, ev.IsError)
+	case "http_request":
+		class = classifyHTTPAttribution(ev.Result)
+	case "response_diff":
+		class = classifyDiffAttribution(ev.Result)
+	default:
+		return hook.Result{}
+	}
+	if class == "" {
+		return hook.Result{}
 	}
 	g.mu.Lock()
 	g.attrib[class]++
@@ -251,6 +257,64 @@ func (g *Guard) postToolUse(_ context.Context, ev hook.Event) hook.Result {
 	}
 	g.mu.Unlock()
 	return hook.Result{}
+}
+
+func classifyBashAttribution(result []byte, isError bool) string {
+	switch {
+	case reRateLimit.Match(result):
+		return "rate_limited"
+	case reBlocked.Match(result):
+		return "blocked"
+	case isError:
+		return "error"
+	}
+	return "ok"
+}
+
+// classifyHTTPAttribution reads http_request's formatted "HTTP <code>" line.
+// Only target-side 403/429 (and challenge pages behind 403/502/503) count; a
+// successful response is left out so the existing Bash-derived totals are not
+// diluted by every ordinary HTTP call.
+func classifyHTTPAttribution(result []byte) string {
+	match := reHTTPStatusLine.FindSubmatch(result)
+	if len(match) < 2 {
+		return ""
+	}
+	switch string(match[1]) {
+	case "429":
+		return "rate_limited"
+	case "403":
+		return "blocked"
+	case "502", "503":
+		if reChallengeMarker.Match(result) {
+			return "blocked"
+		}
+	}
+	return ""
+}
+
+// classifyDiffAttribution reads response_diff's structured status_diff. Body
+// challenge markers are not available in the diff output, so status is the
+// signal here.
+func classifyDiffAttribution(result []byte) string {
+	var out struct {
+		StatusDiff *struct {
+			A int `json:"a"`
+			B int `json:"b"`
+		} `json:"status_diff"`
+	}
+	if json.Unmarshal(result, &out) != nil || out.StatusDiff == nil {
+		return ""
+	}
+	for _, status := range []int{out.StatusDiff.A, out.StatusDiff.B} {
+		switch status {
+		case 429:
+			return "rate_limited"
+		case 403:
+			return "blocked"
+		}
+	}
+	return ""
 }
 
 // Attributions returns failure-attribution counts (Observer / G5): ok / error /

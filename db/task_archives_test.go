@@ -37,6 +37,8 @@ func (r *archiveJSONTestRows) Scan(dest ...any) error {
 
 func (r *archiveJSONTestRows) Err() error { return nil }
 
+func testArchiveLabels(labels TaskArchiveLabels) TaskArchiveLabels { return labels }
+
 func TestQueryArchiveRowsStreamsJSON(t *testing.T) {
 	payload := strings.Repeat("large request/response payload ", 64*1024)
 	values := make([][]byte, 2)
@@ -197,10 +199,24 @@ VALUES($1,$2,0,'quota_exhausted','balance exhausted',$3,$4,$3)`, task.ID, llmPro
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.AddFinding(task.ID, nodeID, vulnclass, "archive finding", SeverityCritical, "summary", "evidence", "worker", []int64{assetID}); err != nil {
+	findingID, err := d.AddFinding(task.ID, nodeID, vulnclass, "archive finding", SeverityCritical, "summary", "evidence", "worker", []int64{assetID})
+	if err != nil {
 		t.Fatal(err)
 	}
-	archive, err := d.QueueTaskArchive(task.ID)
+	if _, err := d.SetFindingReportAndEvidenceQuotes(t.Context(), findingID, "archived report", nil, []FindingEvidenceQuote{{
+		Ref: "activity:1", Excerpt: "archived excerpt", MatchStatus: EvidenceQuoteMatched, MatchMode: "exact", ContentHash: "hash",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	defenseTarget := fmt.Sprintf("https://archive-%d.example", task.ID)
+	if _, err := d.UpsertServiceDefense(ServiceDefenseUpdate{
+		TaskID: task.ID, Target: defenseTarget, WAFState: ServiceWAFDetected,
+		BlockState: ServiceBlockChallenge, Confidence: ServiceConfidenceHigh,
+		EvidenceRef: "http:403:cf-ray", Details: map[string]any{"note": "archived defense", "challenge": 2},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	archive, err := d.QueueTaskArchive(task.ID, testArchiveLabels)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -221,6 +237,12 @@ VALUES($1,$2,0,'quota_exhausted','balance exhausted',$3,$4,$3)`, task.ID, llmPro
 	}
 	if snapshot.DataCounts["assets"] != 1 || snapshot.DataCounts["exploration_nodes"] < 2 {
 		t.Fatalf("unexpected snapshot counts: %#v", snapshot.DataCounts)
+	}
+	if rawRowCount(snapshot.Tables["finding_evidence_quotes"]) != 1 || snapshot.DataCounts["finding_evidence_quotes"] != 1 {
+		t.Fatalf("evidence quotes missing from archive: %#v", snapshot.DataCounts)
+	}
+	if rawRowCount(snapshot.Tables["task_service_defenses"]) != 1 || snapshot.DataCounts["task_service_defenses"] != 1 {
+		t.Fatalf("service defenses missing from archive: %#v", snapshot.DataCounts)
 	}
 	if err := d.CompleteTaskArchive(archive.ID, snapshot, "/tmp/test-task.tar.zst", "abc", 100, 50); err != nil {
 		t.Fatal(err)
@@ -297,6 +319,21 @@ VALUES($1,$2,0,'quota_exhausted','balance exhausted',$3,$4,$3)`, task.ID, llmPro
 	if nodes < 2 || assets != 1 || usage != 1 {
 		t.Fatalf("restore incomplete nodes=%d assets=%d usage=%d", nodes, assets, usage)
 	}
+	restoredDefense, err := d.GetServiceDefense(task.ID, defenseTarget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if restoredDefense == nil || restoredDefense.WAFState != ServiceWAFDetected ||
+		restoredDefense.BlockState != ServiceBlockChallenge || restoredDefense.Confidence != ServiceConfidenceHigh {
+		t.Fatalf("restored service defense = %+v", restoredDefense)
+	}
+	restoredQuotes, err := d.FindingEvidenceQuotes(findingID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(restoredQuotes) != 1 || restoredQuotes[0].Ref != "activity:1" || restoredQuotes[0].MatchStatus != EvidenceQuoteMatched || restoredQuotes[0].Excerpt != "archived excerpt" {
+		t.Fatalf("restored evidence quotes = %+v", restoredQuotes)
+	}
 	var restoredRawRequest, restoredRawResponse string
 	if err := d.QueryRow(`SELECT COALESCE(raw_request,''),COALESCE(raw_response,'') FROM llm_records WHERE task_id=$1`, fmt.Sprint(task.ID)).
 		Scan(&restoredRawRequest, &restoredRawResponse); err != nil {
@@ -329,6 +366,102 @@ VALUES($1,$2,0,'quota_exhausted','balance exhausted',$3,$4,$3)`, task.ID, llmPro
 	}
 	if item, err := d.GetTaskArchive(archive.ID); err != nil || item != nil {
 		t.Fatalf("archive metadata must be consumed: %+v, %v", item, err)
+	}
+}
+
+func TestRestoreFindingEvidenceQuotesOldArchiveAndRows(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer d.Close()
+	task, err := d.CreateTaskWithOptions("old archive quotes", "restore", TaskCreateOptions{Name: "old archive"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_, _ = d.Exec(`DELETE FROM task_archives WHERE task_id=$1`, task.ID)
+		_ = d.DeleteTask(task.ID)
+	}()
+	findingID, err := d.AddFinding(task.ID, 0, "TEST", "old archive finding", SeverityLow, "summary", "evidence", "worker", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// An archive written before the table existed has no entry; restore treats
+	// that as an empty set instead of failing.
+	tx, err := d.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := restoreFindingEvidenceQuotesTx(tx, &TaskArchiveSnapshot{TaskID: task.ID}); err != nil {
+		tx.Rollback()
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if quotes, err := d.FindingEvidenceQuotes(findingID); err != nil || len(quotes) != 0 {
+		t.Fatalf("missing archive table should restore no quotes: %+v, %v", quotes, err)
+	}
+
+	rows := []map[string]any{{
+		"finding_id": findingID, "evidence_version": 0, "ref": "artifact:old.txt",
+		"excerpt": "old excerpt", "match_status": EvidenceQuoteMatched, "match_mode": "exact",
+		"content_hash": "hash", "reason": "", "created_at": time.Now().UTC(),
+	}}
+	raw, err := json.Marshal(rows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err = d.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot := &TaskArchiveSnapshot{TaskID: task.ID, Tables: map[string]json.RawMessage{"finding_evidence_quotes": raw}}
+	if err := restoreFindingEvidenceQuotesTx(tx, snapshot); err != nil {
+		tx.Rollback()
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	quotes, err := d.FindingEvidenceQuotes(findingID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(quotes) != 1 || quotes[0].Ref != "artifact:old.txt" || quotes[0].MatchStatus != EvidenceQuoteMatched {
+		t.Fatalf("restored quote rows = %+v", quotes)
+	}
+}
+
+func TestRestoreServiceDefensesOldArchiveTableMissing(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer d.Close()
+	task, err := d.CreateTaskWithOptions("old archive defenses", "restore", TaskCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = d.DeleteTask(task.ID) }()
+	// An archive written before the table existed has no entry; restore treats
+	// that as an empty set instead of failing.
+	tx, err := d.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := insertArchiveRows(tx, "task_service_defenses", nil); err != nil {
+		tx.Rollback()
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	records, err := d.ListServiceDefenses(task.ID)
+	if err != nil || len(records) != 0 {
+		t.Fatalf("missing archive table should restore no defenses: %+v, %v", records, err)
 	}
 }
 
@@ -365,7 +498,7 @@ func TestTaskArchiveBlockersIgnoreQueuedDependents(t *testing.T) {
 	if err := d.SetPaused(dependent.ID, true); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.QueueTaskArchive(dependent.ID); err != nil {
+	if _, err := d.QueueTaskArchive(dependent.ID, testArchiveLabels); err != nil {
 		t.Fatal(err)
 	}
 	blockers, err = d.TaskArchiveBlockers()
@@ -394,7 +527,7 @@ func TestRecoverInterruptedArchiveRequiresManualRetry(t *testing.T) {
 	if err := d.SetPaused(task.ID, true); err != nil {
 		t.Fatal(err)
 	}
-	queued, err := d.QueueTaskArchive(task.ID)
+	queued, err := d.QueueTaskArchive(task.ID, testArchiveLabels)
 	if err != nil {
 		t.Fatal(err)
 	}

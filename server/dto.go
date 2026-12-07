@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
@@ -52,6 +53,7 @@ type TaskDTO struct {
 	GoalsMet           int                `json:"goals_met"`
 	InFlight           int                `json:"in_flight"`                // 运行中 Worker 数（state=running 的意图）
 	Findings           FindingSeverityDTO `json:"findings"`                 // 该任务已登记的漏洞数（findings 表，按严重度分档）
+	VerifiedDeliveries int                `json:"verified_deliveries"`      // 已验证证据交付数（proves 边数量；同一目标可有多条证据）
 	LLMProfileID       *int64             `json:"llm_profile_id,omitempty"` // LLM profile used for this task; nil = default
 	LLMProfileIDs      []int64            `json:"llm_profile_ids"`
 	ActiveLLMProfileID *int64             `json:"active_llm_profile_id,omitempty"`
@@ -107,7 +109,20 @@ func tokenTotalDTO(u db.TokenUsage) TokenTotalDTO {
 
 func taskDTO(t *Task, status string) TaskDTO {
 	total, met := t.goalCounts()
-	return taskDTOWithGoals(t, status, total, met)
+	return taskDTOWithGoals(t, status, total, met, t.verifiedDeliveries())
+}
+
+// verifiedDeliveries reads the count for a single-task DTO. A missing store has
+// no delivered goals.
+func (t *Task) verifiedDeliveries() int {
+	if t == nil || t.Store == nil {
+		return 0
+	}
+	n, err := t.Store.VerifiedDeliveries()
+	if err != nil {
+		return 0
+	}
+	return n
 }
 
 // goalCounts reads the task's goal nodes. A missing store has no goals.
@@ -129,20 +144,22 @@ func (t *Task) goalCounts() (total, met int) {
 
 // goalStatusFromCounts maps goal counts to the API enum. No goal node means the
 // task was driven entirely by direct intents, so progress does not apply.
-func goalStatusFromCounts(total, met int) string {
+// Verified deliveries without a met goal mean an open-ended goal has verified
+// evidence (its state stays open), which is progress: partial, not unmet.
+func goalStatusFromCounts(total, met, verifiedDeliveries int) string {
 	switch {
 	case total == 0:
 		return "not_applicable"
 	case met == total:
 		return "met"
-	case met > 0:
+	case met > 0 || verifiedDeliveries > 0:
 		return "partial"
 	default:
 		return "unmet"
 	}
 }
 
-func taskDTOWithGoals(t *Task, status string, goalsTotal, goalsMet int) TaskDTO {
+func taskDTOWithGoals(t *Task, status string, goalsTotal, goalsMet, verifiedDeliveries int) TaskDTO {
 	lifecycle := t.lifecycleSnapshot()
 	llmState := t.llmStateSnapshot()
 	sourceIDs := make([]string, 0, len(lifecycle.SourceTaskIDs))
@@ -175,7 +192,8 @@ func taskDTOWithGoals(t *Task, status string, goalsTotal, goalsMet int) TaskDTO 
 		SourceTaskIDs:      sourceIDs,
 		CompanyIDs:         lifecycle.CompanyIDs,
 		CoverageEnabled:    t.CoverageEnabled,
-		GoalStatus:         goalStatusFromCounts(goalsTotal, goalsMet),
+		GoalStatus:         goalStatusFromCounts(goalsTotal, goalsMet, verifiedDeliveries),
+		VerifiedDeliveries: verifiedDeliveries,
 		FinishReason:       lifecycle.FinishReason,
 		AutoPivotScope:     lifecycle.AutoPivotScope,
 		PivotCloudMetadata: lifecycle.PivotCloudMetadata,
@@ -257,27 +275,33 @@ func taskNodeDTO(n *db.Node) TaskNodeDTO {
 // GoalDTO is a goal node with its payload unpacked into text/vulnclass — the shape
 // the 总览「目标管理」UI works with (vs TaskNodeDTO which carries raw payload JSON).
 type GoalDTO struct {
-	ID        string `json:"id"`
-	Text      string `json:"text"`
-	VulnClass string `json:"vulnclass,omitempty"`
-	State     string `json:"state"`
-	Origin    string `json:"origin,omitempty"`
-	TS        string `json:"ts"`
+	ID                 string             `json:"id"`
+	Text               string             `json:"text"`
+	VulnClass          string             `json:"vulnclass,omitempty"`
+	State              string             `json:"state"`
+	Origin             string             `json:"origin,omitempty"`
+	TS                 string             `json:"ts"`
+	Kind               string             `json:"kind,omitempty"`
+	Criteria           []db.GoalCriterion `json:"criteria,omitempty"`
+	VerifiedDeliveries int                `json:"verified_deliveries,omitempty"`
+	CriterionProofs    map[string]int64   `json:"criterion_proofs,omitempty"`
+	GoalStatus         string             `json:"goal_status,omitempty"`
 }
 
 func goalDTO(n *db.Node) GoalDTO {
-	var p struct {
-		Text      string `json:"text"`
-		VulnClass string `json:"vulnclass"`
-	}
-	_ = json.Unmarshal(n.Payload, &p)
+	p := db.ParseGoalState(n.Payload)
 	return GoalDTO{
-		ID:        i64s(n.ID),
-		Text:      p.Text,
-		VulnClass: p.VulnClass,
-		State:     n.State,
-		Origin:    n.Origin,
-		TS:        rfc3339(n.CreatedAt),
+		ID:                 i64s(n.ID),
+		Text:               p.Text,
+		VulnClass:          p.VulnClass,
+		State:              n.State,
+		Origin:             n.Origin,
+		TS:                 rfc3339(n.CreatedAt),
+		Kind:               p.Kind,
+		Criteria:           p.Criteria,
+		VerifiedDeliveries: p.VerifiedDeliveries,
+		CriterionProofs:    p.CriterionProofs,
+		GoalStatus:         p.GoalStatus,
 	}
 }
 
@@ -355,6 +379,7 @@ type FindingDTO struct {
 	ReportEvidenceVersion int64                      `json:"report_evidence_version"`
 	ReportStale           bool                       `json:"report_stale"`
 	TrafficBindings       []db.FindingTrafficBinding `json:"traffic_bindings,omitempty"`
+	EvidenceQuotes        []db.FindingEvidenceQuote  `json:"evidence_quotes,omitempty"`
 
 	ID        string `json:"id"`
 	FindingID string `json:"finding_id,omitempty"` // standalone findings-table id — the handle for status updates
@@ -365,9 +390,15 @@ type FindingDTO struct {
 	// TriageState is the Auto-Triager verdict (confirmed/verifying/rejected), kept
 	// separate from the human disposition in Status.
 	TriageState string `json:"triage_state,omitempty"`
-	Summary     string `json:"summary"`
-	Evidence    string `json:"evidence"`
-	Report      string `json:"report,omitempty"` // 详细报告(Markdown);仅详情接口返回,列表为空
+	// Dimension is the declared technique axis; legacy rows read as "other".
+	Dimension string `json:"dimension,omitempty"`
+	Summary   string `json:"summary"`
+	Evidence  string `json:"evidence"`
+	Report    string `json:"report,omitempty"` // 详细报告(Markdown);仅详情接口返回,列表为空
+	// Reproduction 是结构化的复现对象；旧数据缺省，此时 reproduction_status 为
+	// incomplete，渲染为“复现步骤不完整”。
+	Reproduction       *db.Reproduction `json:"reproduction,omitempty"`
+	ReproductionStatus string           `json:"reproduction_status"`
 
 	IntentID        string            `json:"intent_id,omitempty"`
 	ParamID         string            `json:"param_id,omitempty"`
@@ -376,7 +407,10 @@ type FindingDTO struct {
 	SourceTaskID    string            `json:"source_task_id,omitempty"`
 	Inherited       bool              `json:"inherited,omitempty"`
 	Assets          []FindingAssetDTO `json:"assets,omitempty"`
-	TS              string            `json:"ts"`
+	// Followups is populated only by the detail endpoint; it is the WP5
+	// automatic-continuation history for this finding.
+	Followups []db.FindingFollowup `json:"followups,omitempty"`
+	TS        string               `json:"ts"`
 }
 
 // FindingAssetDTO is one asset a finding is anchored to, pre-labelled for display.
@@ -420,17 +454,23 @@ func assetLabel(a *db.Asset) string {
 // findingPayload mirrors the JSON written by the worker's report_finding tool
 // (agent/tools.go addFinding): {vulnclass, severity, summary, evidence:{by,poc}}.
 type findingPayload struct {
-	VulnClass   string          `json:"vulnclass"`
-	Name        string          `json:"name"`
-	Severity    string          `json:"severity"`
-	Summary     string          `json:"summary"`
-	Evidence    json.RawMessage `json:"evidence"`
-	TriageState string          `json:"triage_state"`
+	VulnClass    string           `json:"vulnclass"`
+	Name         string           `json:"name"`
+	Severity     string           `json:"severity"`
+	Summary      string           `json:"summary"`
+	Evidence     json.RawMessage  `json:"evidence"`
+	TriageState  string           `json:"triage_state"`
+	Dimension    string           `json:"dimension"`
+	Reproduction *db.Reproduction `json:"reproduction"`
 }
 
 func findingDTO(n *db.Node) FindingDTO {
 	var p findingPayload
 	_ = json.Unmarshal(n.Payload, &p)
+	dimension := strings.TrimSpace(p.Dimension)
+	if dimension == "" {
+		dimension = "other"
+	}
 	d := FindingDTO{
 		ID:          i64s(n.ID),
 		VulnClass:   p.VulnClass,
@@ -438,9 +478,15 @@ func findingDTO(n *db.Node) FindingDTO {
 		Severity:    p.Severity,
 		Status:      db.FindingPending,
 		TriageState: p.TriageState,
+		Dimension:   dimension,
 		Summary:     p.Summary,
 		Evidence:    rawString(p.Evidence),
 		TS:          rfc3339(n.CreatedAt),
+	}
+	d.Reproduction = p.Reproduction
+	d.ReproductionStatus = db.ReproductionIncomplete
+	if p.Reproduction != nil {
+		d.ReproductionStatus = p.Reproduction.Status()
 	}
 	if n.SourceTaskID > 0 {
 		d.SourceTaskID = i64s(n.SourceTaskID)
@@ -498,6 +544,10 @@ func findingFromDB(f *db.DBFinding, assets map[int64]*db.Asset) FindingDTO {
 	if status == "" {
 		status = db.FindingPending
 	}
+	dimension := strings.TrimSpace(f.Dimension)
+	if dimension == "" {
+		dimension = "other"
+	}
 	d := FindingDTO{
 		ID:           i64s(f.ID),
 		FindingID:    i64s(f.ID),
@@ -508,11 +558,17 @@ func findingFromDB(f *db.DBFinding, assets map[int64]*db.Asset) FindingDTO {
 		Severity:    f.Severity,
 		Status:      status,
 		TriageState: f.TriageState,
+		Dimension:   dimension,
 		Summary:     f.Summary,
 		Evidence:    f.Evidence,
 		Report:      f.Report,
 		TS:          rfc3339(f.CreatedAt),
 	}
+	if !f.Reproduction.Empty() {
+		reproduction := f.Reproduction
+		d.Reproduction = &reproduction
+	}
+	d.ReproductionStatus = f.Reproduction.Status()
 	d.Assets = findingAssetDTOs(f.AssetIDs, assets)
 	if f.TaskID != nil {
 		d.TaskID = i64s(*f.TaskID)

@@ -30,6 +30,11 @@ func TestL2DockerLab(t *testing.T) {
 	if os.Getenv("ARTEX_L2") != "1" {
 		t.Skip("set ARTEX_L2=1 to run the Docker lab")
 	}
+	// lvh.me resolves to loopback, but a developer-wide HTTP_PROXY would otherwise
+	// send the bridge health check through that proxy and return 502. The lab is a
+	// local endpoint; keep it off the environment proxy for deterministic runs.
+	t.Setenv("NO_PROXY", "lvh.me,127.0.0.1,localhost")
+	t.Setenv("no_proxy", "lvh.me,127.0.0.1,localhost")
 	root, err := filepath.Abs("..")
 	if err != nil {
 		t.Fatal(err)
@@ -93,6 +98,21 @@ func TestL2DockerLab(t *testing.T) {
 	})
 	if !strings.Contains(dbOut, `"ref":"db:`) {
 		t.Fatalf("db_inspect through pivot returned: %s", dbOut)
+	}
+
+	cred, err := d.UpsertTaskCredential(db.TaskCredential{
+		TaskID: taskID, Role: "db", Kind: "password", Username: "lab", Protocol: "mysql", Health: "unknown",
+		SecretCipher: []byte("lab-l2-fixture"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts.SetCredentialService(&labCredentialService{db: d, cred: cred, secret: "LabPass123!"})
+	verifyOut := callL2(t, ts.credentialVerify(), map[string]any{
+		"credential_id": cred.ID, "target": "172.31.241.21:3306", "protocol": "mysql", "pivot": "lab-auto",
+	})
+	if !strings.Contains(verifyOut, `"status":"auth_ok"`) {
+		t.Fatalf("credential_verify MySQL through pivot returned: %s", verifyOut)
 	}
 
 	sshOut := callL2(t, ts.sshExec(), map[string]any{
@@ -202,4 +222,55 @@ func mustCIDR(t *testing.T, value string) *net.IPNet {
 		t.Fatal(err)
 	}
 	return network
+}
+
+// labCredentialService is the real database-backed ledger used by the L2 test.
+// The secret is the lab fixture password, never derived from user input or
+// written to a result.
+type labCredentialService struct {
+	db     *db.DB
+	cred   db.TaskCredential
+	secret string
+}
+
+func (s *labCredentialService) List(int64) ([]db.TaskCredential, error) {
+	meta := s.cred
+	meta.SecretCipher = nil
+	return []db.TaskCredential{meta}, nil
+}
+
+func (s *labCredentialService) Get(_, _ int64) (*db.TaskCredential, error) {
+	meta := s.cred
+	meta.SecretCipher = nil
+	return &meta, nil
+}
+
+func (s *labCredentialService) Decrypt(_, _ int64) (string, *db.TaskCredential, error) {
+	meta := s.cred
+	meta.SecretCipher = nil
+	return s.secret, &meta, nil
+}
+
+func (s *labCredentialService) StoreCandidate(_ int64, _ db.TaskCredential, _ string) (db.TaskCredential, error) {
+	return s.cred, nil
+}
+
+func (s *labCredentialService) AddReferenced(_ context.Context, _ int64, _ db.TaskCredential, _ int64) (db.TaskCredential, error) {
+	return s.cred, nil
+}
+
+func (s *labCredentialService) CheckBreaker(taskID, credID int64, now time.Time) (bool, string, error) {
+	return s.db.CheckCredentialBreaker(taskID, credID, now)
+}
+
+func (s *labCredentialService) RecordResult(taskID, credID int64, status string, now time.Time) error {
+	return s.db.RecordCredentialResult(taskID, credID, status, now)
+}
+
+func (s *labCredentialService) CredentialAttemptCount(taskID, credID int64, host string, port int, protocol string) (int, error) {
+	return s.db.CredentialAttemptCount(taskID, credID, host, port, protocol)
+}
+
+func (s *labCredentialService) RecordCredentialOutcome(taskID, credID int64, host string, port int, protocol, status, detail string, now time.Time) error {
+	return s.db.RecordCredentialOutcome(taskID, credID, host, port, protocol, status, detail, now)
 }

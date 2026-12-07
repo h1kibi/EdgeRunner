@@ -48,8 +48,13 @@ type Trace struct {
 
 func WithTrace(ctx context.Context, user string, prior []db.InterceptContextEntry) (context.Context, *Trace) {
 	t := &Trace{runID: rand.Text(), calls: make(map[string]*tracedCall)}
-	t.user, t.userCut = bounded(user, promptLimit)
+	t.user, t.userCut = bounded(redactReviewText(user), promptLimit)
 	for _, e := range prior {
+		if e.Kind == "tool_use" {
+			e.Text = string(RedactAuditInput(e.Tool, []byte(e.Text)))
+		} else {
+			e.Text = redactReviewText(e.Text)
+		}
 		t.append(e)
 	}
 	return context.WithValue(ctx, traceKey{}, t), t
@@ -73,15 +78,21 @@ func (t *Trace) Append(e db.InterceptContextEntry) {
 	t.append(e)
 }
 
-func (t *Trace) Start(id, tool string, input []byte) {
+// Start records one tool call for later correlation. The digest and matching
+// key use the original input, the same bytes WithCall sees; the returned
+// document is the redacted form used for trace display and activity rows.
+func (t *Trace) Start(id, tool string, input []byte) []byte {
+	display := RedactAuditInput(tool, input)
+	digest := digestInput(input)
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.calls[id] = &tracedCall{key: tool + ":" + digestInput(input), audit: db.InterceptAudit{
-		RunID: t.runID, ToolUseID: id, Correlation: "exact", InputDigest: digestInput(input),
+	t.calls[id] = &tracedCall{key: tool + ":" + digest, audit: db.InterceptAudit{
+		RunID: t.runID, ToolUseID: id, Correlation: "exact", InputDigest: digest,
 		UserMessage: t.user, UserTruncated: t.userCut, CapturedAt: time.Now().UTC(),
 		Context: append([]db.InterceptContextEntry{}, t.entries...), ContextTruncated: t.cut,
 	}}
-	t.append(db.InterceptContextEntry{Kind: "tool_use", Tool: tool, ToolUseID: id, Text: string(input)})
+	t.append(db.InterceptContextEntry{Kind: "tool_use", Tool: tool, ToolUseID: id, Text: string(display)})
+	return display
 }
 
 // WithCall claims the event before model review starts, so subsequent tools

@@ -128,12 +128,11 @@ func TestVersionBannerGateNeedsThinEvidence(t *testing.T) {
 // A finding whose triage state is verifying/rejected cannot prove a goal: the
 // whole point of the gate is that an unverified guess cannot end the task.
 func TestVerifyingFindingCannotProveGoal(t *testing.T) {
-	ts := NewToolSet(nil, "planner")
 	payload, _ := json.Marshal(map[string]any{
 		"summary": "maybe an RCE", "severity": "critical", "triage_state": TriageVerifying,
 	})
 	node := &db.Node{ID: 5, Kind: db.KindFinding, State: "confirmed", Payload: payload}
-	err := ts.validateProofAnchor(node)
+	err := validateProofNode(node)
 	if err == nil {
 		t.Fatal("a verifying finding was accepted as goal proof")
 	}
@@ -143,11 +142,11 @@ func TestVerifyingFindingCannotProveGoal(t *testing.T) {
 
 	// Confirmed (and legacy rows with no state at all) still prove goals.
 	payload, _ = json.Marshal(map[string]any{"summary": "real RCE", "triage_state": TriageConfirmed})
-	if err := ts.validateProofAnchor(&db.Node{ID: 6, Kind: db.KindFinding, State: "confirmed", Payload: payload}); err != nil {
+	if err := validateProofNode(&db.Node{ID: 6, Kind: db.KindFinding, State: "confirmed", Payload: payload}); err != nil {
 		t.Fatalf("confirmed finding rejected: %v", err)
 	}
 	legacy, _ := json.Marshal(map[string]any{"summary": "legacy finding"})
-	if err := ts.validateProofAnchor(&db.Node{ID: 7, Kind: db.KindFinding, State: "confirmed", Payload: legacy}); err != nil {
+	if err := validateProofNode(&db.Node{ID: 7, Kind: db.KindFinding, State: "confirmed", Payload: legacy}); err != nil {
 		t.Fatalf("legacy finding without triage_state rejected: %v", err)
 	}
 }

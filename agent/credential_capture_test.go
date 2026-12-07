@@ -129,7 +129,11 @@ func TestAutoCaptureCredentialFromRecentSteps(t *testing.T) {
 	}
 	defer d.DeleteTask(task.ID)
 	store := d.Exploration(task.ExplorationID)
-	intent, err := store.AddIntent(map[string]any{"summary": "capture"}, 0, nil, "worker")
+	assetID, err := d.Assets().UpsertIP(db.UpsertIPReq{IP: "10.10.10.10", TaskID: task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	intent, err := store.AddIntent(map[string]any{"summary": "capture"}, 0, []int64{assetID}, "worker")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,6 +148,7 @@ func TestAutoCaptureCredentialFromRecentSteps(t *testing.T) {
 	creds := newFakeCredentialService()
 	ts := NewToolSet(store, "worker")
 	ts.SetTaskID(task.ID)
+	ts.SetAssetStore(d.Assets(), d.Companies())
 	ts.SetCredentialService(creds)
 	ts.SetOwnerNode(intent)
 
@@ -153,6 +158,9 @@ func TestAutoCaptureCredentialFromRecentSteps(t *testing.T) {
 	}
 	if sourceRef != "activity:"+itoa64(activityID) {
 		t.Fatalf("sourceRef = %q want activity:%d", sourceRef, activityID)
+	}
+	if saved.SourceAssetID == nil || *saved.SourceAssetID != assetID {
+		t.Fatalf("source asset = %v want %d", saved.SourceAssetID, assetID)
 	}
 	if creds.secrets[saved.ID] != "StepP@ss5" {
 		t.Fatalf("secret = %q", creds.secrets[saved.ID])

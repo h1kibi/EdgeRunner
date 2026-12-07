@@ -463,7 +463,7 @@ func TestSideTaskArchiveVersions(t *testing.T) {
 			if err := d.SetPaused(task.ID, true); err != nil {
 				t.Fatal(err)
 			}
-			job, err := d.QueueTaskArchive(task.ID)
+			job, err := d.QueueTaskArchive(task.ID, testArchiveLabels)
 			if err != nil {
 				t.Fatal(err)
 			}

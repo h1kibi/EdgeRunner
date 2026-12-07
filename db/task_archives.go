@@ -79,6 +79,14 @@ type TaskArchive struct {
 	UpdatedAt               time.Time       `json:"updated_at"`
 }
 
+// TaskArchiveLabels are the display strings copied from a live task at enqueue.
+type TaskArchiveLabels struct {
+	Name         string
+	Description  string
+	Goal         string
+	CategoryName string
+}
+
 // TaskArchiveBlockers returns one live direct dependent for every source task
 // that cannot currently be archived. Dependents already queued for archiving do
 // not block their source because the FIFO worker will compact them first.
@@ -161,9 +169,12 @@ func scanTaskArchive(sc interface{ Scan(...any) error }) (*TaskArchive, error) {
 
 const taskArchiveCols = `id, task_id, state, phase, progress, COALESCE(error,''), warnings,
 format_version, COALESCE(archive_path,''), COALESCE(sha256,''), original_size,
-compressed_size, COALESCE(task_name,''), COALESCE(task_description,''),
-COALESCE(task_goal,''), COALESCE(original_status,''), category_id_snapshot,
-COALESCE(category_name_snapshot,''), array_to_json(source_task_ids)::text,
+compressed_size, CASE WHEN metadata_redacted THEN task_name ELSE '' END,
+CASE WHEN metadata_redacted THEN task_description ELSE '' END,
+CASE WHEN metadata_redacted THEN task_goal ELSE '' END,
+COALESCE(original_status,''), category_id_snapshot,
+CASE WHEN metadata_redacted THEN category_name_snapshot ELSE '' END,
+array_to_json(source_task_ids)::text,
 remaining_timeout_seconds, data_counts, aggregate_stats, archived_at,
 requested_at, created_at, updated_at`
 
@@ -192,7 +203,8 @@ func (d *DB) ListTaskArchives(search, state string, page, size int) (TaskArchive
 	}
 	search = strings.TrimSpace(search)
 	state = strings.TrimSpace(state)
-	where := `WHERE ($1='' OR task_id::text ILIKE '%'||$1||'%' OR task_name ILIKE '%'||$1||'%' OR task_description ILIKE '%'||$1||'%')
+	where := `WHERE ($1='' OR task_id::text ILIKE '%'||$1||'%'
+OR (metadata_redacted AND (task_name ILIKE '%'||$1||'%' OR task_description ILIKE '%'||$1||'%')))
 AND ($2='' OR state=$2)`
 	var out TaskArchivePage
 	out.Page, out.Size = page, size
@@ -216,14 +228,19 @@ ORDER BY COALESCE(archived_at, requested_at) DESC, id DESC LIMIT $3 OFFSET $4`, 
 }
 
 // QueueTaskArchive validates lifecycle and direct inheritance while holding the
-// task row. A failed archive can be explicitly retried through the same API.
-func (d *DB) QueueTaskArchive(taskID int64) (*TaskArchive, error) {
+// task row. The required scrubber runs under that lock and must not query the
+// database. A failed archive can be explicitly retried through the same API.
+func (d *DB) QueueTaskArchive(taskID int64, scrub func(TaskArchiveLabels) TaskArchiveLabels) (*TaskArchive, error) {
+	if scrub == nil {
+		return nil, errors.New("task archive label scrubber is required")
+	}
 	tx, err := d.Begin()
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback() //nolint:errcheck
-	var name, description, goal, status, categoryName string
+	var labels TaskArchiveLabels
+	var status string
 	var categoryID *int64
 	var paused, queued bool
 	var deadline *time.Time
@@ -231,7 +248,7 @@ func (d *DB) QueueTaskArchive(taskID int64) (*TaskArchive, error) {
  t.category_id, COALESCE(c.name,''), t.paused, t.queued, t.deadline_at
 FROM tasks t LEFT JOIN task_categories c ON c.id=t.category_id
 WHERE t.id=$1 AND t.deleted_at IS NULL FOR UPDATE OF t`, taskID).Scan(
-		&name, &description, &goal, &status, &categoryID, &categoryName, &paused, &queued, &deadline,
+		&labels.Name, &labels.Description, &labels.Goal, &status, &categoryID, &labels.CategoryName, &paused, &queued, &deadline,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrTaskArchiveNotFound
@@ -284,20 +301,20 @@ LIMIT 1`, taskID).Scan(&dependent)
 			remaining = 0
 		}
 	}
+	labels = scrub(labels)
 	_, err = tx.Exec(`INSERT INTO task_archives(
  task_id,state,phase,progress,error,warnings,format_version,task_name,
  task_description,task_goal,original_status,category_id_snapshot,
- category_name_snapshot,source_task_ids,remaining_timeout_seconds,requested_at)
-VALUES ($1,$2,'queued',0,'','[]',$3,$4,$5,$6,$7,$8,$9,$10,$11,now())
-	ON CONFLICT (task_id) DO UPDATE SET
-	 state=CASE WHEN task_archives.state IN ('archive_failed') THEN EXCLUDED.state ELSE task_archives.state END,
-	 phase=CASE WHEN task_archives.state IN ('archive_failed') THEN 'queued' ELSE task_archives.phase END,
-	 progress=CASE WHEN task_archives.state IN ('archive_failed') THEN 0 ELSE task_archives.progress END,
-	 error=CASE WHEN task_archives.state IN ('archive_failed') THEN '' ELSE task_archives.error END,
-	 format_version=CASE WHEN task_archives.state IN ('archive_failed') THEN EXCLUDED.format_version ELSE task_archives.format_version END,
-	 requested_at=CASE WHEN task_archives.state IN ('archive_failed') THEN now() ELSE task_archives.requested_at END`,
-		taskID, ArchiveQueued, TaskArchiveFormatVersion, name, description, goal, status,
-		categoryID, categoryName, sources, remaining)
+ category_name_snapshot,source_task_ids,remaining_timeout_seconds,metadata_redacted,requested_at)
+VALUES ($1,$2,'queued',0,'','[]',$3,$4,$5,$6,$7,$8,$9,$10,$11,true,now())
+ON CONFLICT (task_id) DO UPDATE SET
+ state=EXCLUDED.state,phase='queued',progress=0,error='',format_version=EXCLUDED.format_version,
+ task_name=EXCLUDED.task_name,task_description=EXCLUDED.task_description,task_goal=EXCLUDED.task_goal,
+ category_id_snapshot=EXCLUDED.category_id_snapshot,category_name_snapshot=EXCLUDED.category_name_snapshot,
+ metadata_redacted=EXCLUDED.metadata_redacted,requested_at=EXCLUDED.requested_at
+WHERE task_archives.state='archive_failed'`,
+		taskID, ArchiveQueued, TaskArchiveFormatVersion, labels.Name, labels.Description, labels.Goal, status,
+		categoryID, labels.CategoryName, sources, remaining)
 	if err != nil {
 		return nil, err
 	}
@@ -587,15 +604,21 @@ func (d *DB) snapshotTaskArchive(taskID int64, llmRecords io.Writer) (*TaskArchi
 		{"activity", `SELECT * FROM activity WHERE exploration_id=$1 ORDER BY id`, []any{expID}},
 		{"task_relations", `SELECT * FROM task_relations WHERE task_id=$1 ORDER BY created_at,source_task_id`, []any{taskID}},
 		{"task_asset_links", `SELECT * FROM task_asset_links WHERE task_id=$1 ORDER BY asset_id`, []any{taskID}},
+		{"task_asset_dimensions", `SELECT * FROM task_asset_dimensions WHERE task_id=$1 ORDER BY asset_id,dimension`, []any{taskID}},
 		{"task_llm_profiles", `SELECT * FROM task_llm_profiles WHERE task_id=$1 ORDER BY position`, []any{taskID}},
 		{"task_scope", `SELECT * FROM task_scope WHERE task_id=$1 ORDER BY id`, []any{taskID}},
 		{"task_footholds", `SELECT * FROM task_footholds WHERE task_id=$1 ORDER BY id`, []any{taskID}},
 		{"target_closures", `SELECT * FROM target_closures WHERE task_id=$1 ORDER BY id`, []any{taskID}},
 		{"task_authorized_cidrs", `SELECT * FROM task_authorized_cidrs WHERE task_id=$1 ORDER BY id`, []any{taskID}},
+		{"task_cyberspace_candidates", `SELECT * FROM task_cyberspace_candidates WHERE task_id=$1 ORDER BY id`, []any{taskID}},
+		{"task_cyberspace_queries", `SELECT * FROM task_cyberspace_queries WHERE task_id=$1 ORDER BY id`, []any{taskID}},
+		{"task_service_defenses", `SELECT * FROM task_service_defenses WHERE task_id=$1 ORDER BY id`, []any{taskID}},
 		{"task_credentials", `SELECT * FROM task_credentials WHERE task_id=$1 ORDER BY id`, []any{taskID}},
 		{"findings", `SELECT * FROM findings WHERE task_id=$1 ORDER BY id`, []any{taskID}},
+		{"finding_followups", `SELECT * FROM finding_followups WHERE task_id=$1 ORDER BY id`, []any{taskID}},
 		{"finding_traffic_bindings", `SELECT b.* FROM finding_traffic_bindings b JOIN findings f ON f.id=b.finding_id WHERE f.task_id=$1 ORDER BY b.finding_id,b.position,b.id`, []any{taskID}},
 		{"traffic_evidence_snapshots", `SELECT s.* FROM traffic_evidence_snapshots s WHERE EXISTS(SELECT 1 FROM finding_traffic_bindings b JOIN findings f ON f.id=b.finding_id WHERE b.snapshot_id=s.id AND f.task_id=$1) ORDER BY s.id`, []any{taskID}},
+		{"finding_evidence_quotes", `SELECT q.* FROM finding_evidence_quotes q JOIN findings f ON f.id=q.finding_id WHERE f.task_id=$1 ORDER BY q.finding_id,q.id`, []any{taskID}},
 		{"llm_records", `SELECT * FROM llm_records WHERE COALESCE(task_id,'')=$1 ORDER BY id`, []any{strconv.FormatInt(taskID, 10)}},
 		{"llm_usage", `SELECT * FROM llm_usage WHERE COALESCE(task_id,'')=$1 OR exploration_id=$2 ORDER BY id`, []any{strconv.FormatInt(taskID, 10), expID}},
 		{"skill_usage", `SELECT * FROM skill_usage WHERE task_id=$1 OR exploration_id=$2 ORDER BY id`, []any{taskID, expID}},
