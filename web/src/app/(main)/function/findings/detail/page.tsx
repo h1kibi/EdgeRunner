@@ -23,7 +23,7 @@ import { SidebarTrigger } from "@/components/ui/sidebar";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api } from "@/lib/api";
 import { statusMeta } from "@/lib/status";
-import type { Finding, FindingStatus, Severity } from "@/lib/types";
+import type { Finding, FindingStatus, Reproduction, Severity } from "@/lib/types";
 
 import { FindingLineageView } from "./lineage";
 
@@ -48,9 +48,124 @@ function fmtTime(ts: string) {
 function FieldRow({ label, children }: { label: string; children: React.ReactNode }) {
   return (
     <div className="flex items-start justify-between gap-3 py-2.5">
-      <span className="shrink-0 pt-0.5 text-xs text-muted-foreground">{label}</span>
+      <span className="shrink-0 pt-0.5 text-muted-foreground text-xs">{label}</span>
       <div className="flex min-w-0 flex-col items-end gap-1 text-right text-sm">{children}</div>
     </div>
+  );
+}
+
+// TrafficRefBadge links a concrete exchange id to the traffic page, which opens
+// that packet by id. Non-traffic evidence refs stay plain labels.
+function TrafficRefBadge({ id, label }: { id: string; label?: string }) {
+  return (
+    <Link href={`/function/traffic?id=${encodeURIComponent(id)}`}>
+      <Badge variant="outline" className="cursor-pointer font-mono font-normal text-xs hover:bg-muted">
+        {label ?? `traffic:${id}`}
+      </Badge>
+    </Link>
+  );
+}
+
+function trafficRefID(ref: string): string | null {
+  const prefix = "traffic:";
+  if (ref.length <= prefix.length || !ref.slice(0, prefix.length).toLowerCase().startsWith(prefix)) return null;
+  const id = ref.slice(prefix.length).trim();
+  return id || null;
+}
+
+// ReproductionCard renders the structured reproduction saved by report_finding.
+// Missing steps (including legacy findings without the field) render as an
+// explicit incomplete state instead of inventing steps from the AI report.
+function ReproductionCard({ reproduction, status }: { reproduction?: Reproduction; status?: string }) {
+  const steps = reproduction?.steps ?? [];
+  const complete = (status ?? (steps.length > 0 ? "complete" : "incomplete")) === "complete";
+  const entry = reproduction?.entry_point?.trim() ?? "";
+  const prerequisites = (reproduction?.prerequisites ?? []).filter((item) => item.trim() !== "");
+  return (
+    <Card>
+      <CardHeader className="flex-row items-center justify-between">
+        <CardTitle className="text-sm">复现步骤</CardTitle>
+        <div className="flex items-center gap-2">
+          {entry ? <CopyButton text={entry} successMessage="已复制入口" /> : null}
+          <Badge variant={complete ? "secondary" : "outline"}>{complete ? "完整" : "不完整"}</Badge>
+        </div>
+      </CardHeader>
+      <CardContent className="flex flex-col gap-4">
+        {entry ? (
+          <div className="flex flex-col gap-1">
+            <span className="text-muted-foreground text-xs">入口</span>
+            <code className="break-all rounded bg-muted px-2 py-1 font-mono text-xs">{entry}</code>
+          </div>
+        ) : null}
+        {prerequisites.length > 0 ? (
+          <div className="flex flex-col gap-1">
+            <span className="text-muted-foreground text-xs">前置条件</span>
+            <ul className="list-disc space-y-1 pl-5 text-sm leading-relaxed">
+              {prerequisites.map((item, index) => (
+                <li key={`${index}-${item}`}>{item}</li>
+              ))}
+            </ul>
+          </div>
+        ) : null}
+        {steps.length === 0 ? (
+          <p className="text-muted-foreground text-sm">复现步骤不完整。</p>
+        ) : (
+          steps.map((step, index) => (
+            <div key={index} className="flex flex-col gap-2 rounded-md border p-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <Badge variant="outline" className="font-mono">
+                  {index + 1}
+                </Badge>
+                {step.evidence_status === "unverified" ? <Badge variant="outline">未核验</Badge> : null}
+              </div>
+              {step.request ? (
+                <div className="flex flex-col gap-1">
+                  <span className="text-muted-foreground text-xs">请求</span>
+                  <pre className="max-h-[32vh] overflow-auto whitespace-pre-wrap rounded-md bg-muted px-3 py-2 font-mono text-xs">
+                    {step.request}
+                  </pre>
+                </div>
+              ) : null}
+              {step.response ? (
+                <div className="flex flex-col gap-1">
+                  <span className="text-muted-foreground text-xs">响应</span>
+                  <pre className="max-h-[32vh] overflow-auto whitespace-pre-wrap rounded-md bg-muted px-3 py-2 font-mono text-xs">
+                    {step.response}
+                  </pre>
+                </div>
+              ) : null}
+              {step.expected ? (
+                <p className="text-sm">
+                  <span className="text-muted-foreground">预期：</span>
+                  {step.expected}
+                </p>
+              ) : null}
+              {step.proves ? (
+                <p className="text-sm">
+                  <span className="text-muted-foreground">证明：</span>
+                  {step.proves}
+                </p>
+              ) : null}
+              {step.evidence_refs?.length || step.traffic_id ? (
+                <div className="flex flex-wrap gap-1">
+                  {step.evidence_refs?.filter(Boolean).map((ref) => {
+                    const trafficID = trafficRefID(ref);
+                    return trafficID ? (
+                      <TrafficRefBadge key={ref} id={trafficID} label={ref} />
+                    ) : (
+                      <Badge key={ref} variant="outline" className="font-mono font-normal text-xs">
+                        {ref}
+                      </Badge>
+                    );
+                  })}
+                  {step.traffic_id ? <TrafficRefBadge id={step.traffic_id} /> : null}
+                </div>
+              ) : null}
+            </div>
+          ))
+        )}
+      </CardContent>
+    </Card>
   );
 }
 
@@ -88,7 +203,7 @@ function FindingDetailInner() {
         toast.success(`严重等级已改为「${statusMeta("severity", next).label}」`);
       } catch (e) {
         setFinding((cur) => (cur ? { ...cur, severity: prev } : cur));
-        toast.error("更新失败：" + (e as Error).message);
+        toast.error(`更新失败：${(e as Error).message}`);
       }
     },
     [finding, id],
@@ -105,7 +220,7 @@ function FindingDetailInner() {
         toast.success(`处理状态已改为「${statusMeta("finding", next).label}」`);
       } catch (e) {
         setFinding((cur) => (cur ? { ...cur, status: prev } : cur));
-        toast.error("更新失败：" + (e as Error).message);
+        toast.error(`更新失败：${(e as Error).message}`);
       }
     },
     [finding, id],
@@ -145,10 +260,10 @@ function FindingDetailInner() {
             </Link>
           </Button>
           <ShieldAlertIcon className="size-4 text-muted-foreground" />
-          <h1 className="max-w-md truncate text-sm font-semibold" title={title}>
+          <h1 className="max-w-md truncate font-semibold text-sm" title={title}>
             {title}
           </h1>
-          <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground">#{finding.id}</code>
+          <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-muted-foreground text-xs">#{finding.id}</code>
           <Separator orientation="vertical" className="mx-1 h-4" />
           <StatusBadge domain="severity" value={finding.severity} dot />
           <StatusBadge domain="finding" value={finding.status} dot />
@@ -175,21 +290,22 @@ function FindingDetailInner() {
                   <CardTitle className="text-sm">摘要</CardTitle>
                 </CardHeader>
                 <CardContent>
-                  <p className="text-sm leading-relaxed whitespace-pre-wrap">{finding.summary || "（无摘要）"}</p>
+                  <p className="whitespace-pre-wrap text-sm leading-relaxed">{finding.summary || "（无摘要）"}</p>
                 </CardContent>
               </Card>
               <FindingRetestPanel key={id} findingId={id} readOnly={finding.inherited} onCompleted={load} />
+              <ReproductionCard reproduction={finding.reproduction} status={finding.reproduction_status} />
               <Card>
                 <CardHeader>
                   <CardTitle className="text-sm">证据 / PoC</CardTitle>
                 </CardHeader>
                 <CardContent>
                   {finding.evidence ? (
-                    <pre className="max-h-[46vh] overflow-auto rounded-md bg-muted px-3 py-2 font-mono text-xs whitespace-pre-wrap">
+                    <pre className="max-h-[46vh] overflow-auto whitespace-pre-wrap rounded-md bg-muted px-3 py-2 font-mono text-xs">
                       {finding.evidence}
                     </pre>
                   ) : (
-                    <p className="text-sm text-muted-foreground">（无证据）</p>
+                    <p className="text-muted-foreground text-sm">（无证据）</p>
                   )}
                 </CardContent>
               </Card>
@@ -215,7 +331,7 @@ function FindingDetailInner() {
                   {finding.report ? (
                     <Markdown text={finding.report} />
                   ) : (
-                    <p className="text-sm text-muted-foreground">暂无详细报告。</p>
+                    <p className="text-muted-foreground text-sm">暂无详细报告。</p>
                   )}
                 </CardContent>
               </Card>
@@ -229,7 +345,7 @@ function FindingDetailInner() {
               <CardContent className="divide-y">
                 {/* 漏洞 ID */}
                 <FieldRow label="漏洞 ID">
-                  <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground">
+                  <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-muted-foreground text-xs">
                     #{finding.id}
                   </code>
                 </FieldRow>
@@ -289,20 +405,20 @@ function FindingDetailInner() {
                     {triageRefs.length > 0 ? (
                       <div className="flex flex-wrap justify-end gap-1">
                         {triageRefs.map((ref) => (
-                          <Badge key={ref} variant="outline" className="font-mono text-xs font-normal">
+                          <Badge key={ref} variant="outline" className="font-mono font-normal text-xs">
                             {ref}
                           </Badge>
                         ))}
                       </div>
                     ) : (
-                      <span className="text-xs text-muted-foreground">来源未留存</span>
+                      <span className="text-muted-foreground text-xs">来源未留存</span>
                     )}
                   </FieldRow>
                 ) : null}
 
                 {triageReason ? (
                   <FieldRow label="核验说明">
-                    <span className="text-xs leading-relaxed text-muted-foreground">{triageReason}</span>
+                    <span className="text-muted-foreground text-xs leading-relaxed">{triageReason}</span>
                   </FieldRow>
                 ) : null}
 

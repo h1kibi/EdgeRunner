@@ -158,8 +158,10 @@ function SourceCell({ asset }: { asset: Asset }) {
       {privateZone ? (
         <Badge
           variant="outline"
-          className="border-violet-500/25 bg-violet-500/15 font-mono text-[11px] font-normal text-violet-600 dark:text-violet-400"
-          title={asset.via_asset_id ? `网络域 ${privateZone} · 入口资产 #${asset.via_asset_id}` : `网络域 ${privateZone}`}
+          className="border-violet-500/25 bg-violet-500/15 font-mono font-normal text-[11px] text-violet-600 dark:text-violet-400"
+          title={
+            asset.via_asset_id ? `网络域 ${privateZone} · 入口资产 #${asset.via_asset_id}` : `网络域 ${privateZone}`
+          }
         >
           <NetworkIcon className="size-3" />
           {privateZone}

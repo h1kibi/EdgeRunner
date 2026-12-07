@@ -1,3 +1,4 @@
+// biome-ignore-all lint/nursery/useNullishCoalescing: UI fallbacks intentionally treat empty strings and zero as absent.
 "use client";
 
 import * as React from "react";
@@ -117,7 +118,7 @@ function CardShell({
 function EvidenceList({ evidence }: { evidence?: string[] }) {
   if (!evidence?.length) return null;
   return (
-    <ul className="mt-2 list-disc space-y-0.5 pl-5 text-xs text-muted-foreground">
+    <ul className="mt-2 list-disc space-y-0.5 pl-5 text-muted-foreground text-xs">
       {evidence.map((item) => (
         <li key={item} className="break-words">
           {item}
@@ -308,9 +309,7 @@ export function WatchdogCard({
             </span>
           )}
           {peer?.cooldown_sec ? <span>冷却：{Math.round(peer.cooldown_sec / 60)} 分钟</span> : null}
-          {peer?.upgrade_sec ? (
-            <span>释放确认超过 {Math.round(peer.upgrade_sec / 60)} 分钟可申请仲裁</span>
-          ) : null}
+          {peer?.upgrade_sec ? <span>释放确认超过 {Math.round(peer.upgrade_sec / 60)} 分钟可申请仲裁</span> : null}
         </div>
       ) : null;
     if (kind === "peer_request") {
@@ -330,9 +329,11 @@ export function WatchdogCard({
         >
           <p className="break-words text-sm">{activity.summary}</p>
           {(peer?.reason || detail) && (
-            <p className="mt-1 break-words text-xs text-muted-foreground">{firstText(peer?.reason, detail)}</p>
+            <p className="mt-1 break-words text-muted-foreground text-xs">{firstText(peer?.reason, detail)}</p>
           )}
-          {peer?.request_id && <p className="mt-1 break-all text-[10px] text-muted-foreground">request_id: {peer.request_id}</p>}
+          {peer?.request_id && (
+            <p className="mt-1 break-all text-[10px] text-muted-foreground">request_id: {peer.request_id}</p>
+          )}
           {peerMeta}
         </CardShell>
       );
@@ -343,7 +344,13 @@ export function WatchdogCard({
       return (
         <CardShell
           tone={rejected ? "red" : "blue"}
-          icon={rejected ? <XCircleIcon className="size-4 text-red-500" /> : <CircleCheckIcon className="size-4 text-blue-500" />}
+          icon={
+            rejected ? (
+              <XCircleIcon className="size-4 text-red-500" />
+            ) : (
+              <CircleCheckIcon className="size-4 text-blue-500" />
+            )
+          }
           title={
             <>
               <span>Worker 资源应答</span>
@@ -355,14 +362,15 @@ export function WatchdogCard({
         >
           <p className="break-words text-sm">{activity.summary}</p>
           {(peer?.reason || detail) && (
-            <p className="mt-1 break-words text-xs text-muted-foreground">{firstText(peer?.reason, detail)}</p>
+            <p className="mt-1 break-words text-muted-foreground text-xs">{firstText(peer?.reason, detail)}</p>
           )}
           {peerMeta}
         </CardShell>
       );
     }
     if (kind === "peer_arbitration" || kind === "peer_arbitration_failed") {
-      const tone = decision === "terminate" || decision === "failed" ? "red" : decision === "release" ? "amber" : "blue";
+      const tone =
+        decision === "terminate" || decision === "failed" ? "red" : decision === "release" ? "amber" : "blue";
       return (
         <CardShell
           tone={tone}
@@ -378,9 +386,11 @@ export function WatchdogCard({
         >
           <p className="break-words text-sm">{activity.summary}</p>
           {(peer?.reason || detail) && (
-            <p className="mt-1 break-words text-xs text-muted-foreground">{firstText(peer?.reason, detail)}</p>
+            <p className="mt-1 break-words text-muted-foreground text-xs">{firstText(peer?.reason, detail)}</p>
           )}
-          {peer?.request_id && <p className="mt-1 break-all text-[10px] text-muted-foreground">request_id: {peer.request_id}</p>}
+          {peer?.request_id && (
+            <p className="mt-1 break-all text-[10px] text-muted-foreground">request_id: {peer.request_id}</p>
+          )}
           {peerMeta}
         </CardShell>
       );
@@ -400,7 +410,7 @@ export function WatchdogCard({
       >
         <p className="break-words text-sm">{activity.summary}</p>
         {(peer?.reason || detail) && (
-          <p className="mt-1 break-words text-xs text-muted-foreground">{firstText(peer?.reason, detail)}</p>
+          <p className="mt-1 break-words text-muted-foreground text-xs">{firstText(peer?.reason, detail)}</p>
         )}
         {peerMeta}
       </CardShell>
@@ -416,7 +426,7 @@ export function WatchdogCard({
         subtitle={fmtTime(activity.ts)}
       >
         <p className="break-words text-sm">{activity.summary}</p>
-        {detail && <p className="mt-1 break-words text-xs text-muted-foreground">{detail}</p>}
+        {detail && <p className="mt-1 break-words text-muted-foreground text-xs">{detail}</p>}
       </CardShell>
     );
   }
@@ -429,7 +439,7 @@ export function WatchdogCard({
         title={activity.summary || "周期推进"}
         subtitle={fmtTime(activity.ts)}
       >
-        {detail && <p className="break-words text-xs text-muted-foreground">{detail}</p>}
+        {detail && <p className="break-words text-muted-foreground text-xs">{detail}</p>}
       </CardShell>
     );
   }
@@ -450,7 +460,7 @@ export function WatchdogCard({
         subtitle={fmtTime(activity.ts)}
       >
         <p className="break-words text-sm">{activity.summary}</p>
-        {detail && <p className="mt-1 break-words text-xs text-muted-foreground">{detail}</p>}
+        {detail && <p className="mt-1 break-words text-muted-foreground text-xs">{detail}</p>}
         <EvidenceList evidence={meta?.evidence} />
       </CardShell>
     );
@@ -471,8 +481,8 @@ export function WatchdogCard({
         subtitle={fmtTime(activity.ts)}
       >
         <p className="break-words text-sm">{activity.summary}</p>
-        {detail && <p className="mt-1 break-words text-xs text-muted-foreground">{detail}</p>}
-        <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
+        {detail && <p className="mt-1 break-words text-muted-foreground text-xs">{detail}</p>}
+        <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-muted-foreground text-xs">
           <span>事实 {meta?.facts ?? 0}</span>
           <span>资产 {meta?.assets ?? 0}</span>
           <span>漏洞 {meta?.findings ?? 0}</span>
@@ -490,7 +500,7 @@ export function WatchdogCard({
         subtitle={fmtTime(activity.ts)}
       >
         <p className="break-words text-sm">{activity.summary}</p>
-        {detail && <p className="mt-1 break-words text-xs text-muted-foreground">{detail}</p>}
+        {detail && <p className="mt-1 break-words text-muted-foreground text-xs">{detail}</p>}
       </CardShell>
     );
   }
@@ -512,7 +522,7 @@ export function WatchdogCard({
         subtitle={fmtTime(activity.ts)}
       >
         <p className="break-words text-sm">{firstText(meta?.reason, detail, activity.summary)}</p>
-        <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
+        <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-muted-foreground text-xs">
           <span>最后一次有效写入：{fmtTime(meta?.last_output_at)}</span>
           <span>阶段：{phaseLabel[meta?.phase ?? ""] ?? (firstText(meta?.phase) || "未知")}</span>
           <span>事实 {meta?.facts ?? 0}</span>
@@ -551,7 +561,7 @@ export function WatchdogCard({
         subtitle={fmtTime(activity.ts)}
       >
         <p className="break-words text-sm">{activity.summary}</p>
-        <p className="mt-1 break-words text-xs text-muted-foreground">
+        <p className="mt-1 break-words text-muted-foreground text-xs">
           任务模型链会按配置切换备用模型；修复配置后可在总览重跑被拦意图。
         </p>
         <div className="mt-2 flex flex-wrap gap-2">
@@ -580,7 +590,7 @@ export function WatchdogCard({
       );
     } else if (!loading && !error) {
       action = (
-        <p className="mt-2 text-xs text-muted-foreground">
+        <p className="mt-2 text-muted-foreground text-xs">
           该卡片已关闭{request?.answer_reason ? `：${request.answer_reason}` : "。"}
         </p>
       );
@@ -592,16 +602,14 @@ export function WatchdogCard({
         title="Watchdog Agent 不可用"
         subtitle="请检查 Watchdog Agent 配置"
       >
-        {error && <p className="text-xs text-red-500">卡片状态读取失败：{error}</p>}
-        {loading && <p className="text-xs text-muted-foreground">正在读取卡片状态…</p>}
-        <div className="grid gap-1 text-xs text-muted-foreground">
+        {error && <p className="text-red-500 text-xs">卡片状态读取失败：{error}</p>}
+        {loading && <p className="text-muted-foreground text-xs">正在读取卡片状态…</p>}
+        <div className="grid gap-1 text-muted-foreground text-xs">
           <span>累积告警：{request?.alert_count ?? meta?.alert_count ?? 0} 次</span>
           <span>最早告警：{fmtTime(request?.first_alert_at)}</span>
           <span>最新告警：{fmtTime(request?.last_alert_at)}</span>
           <span>系统每 {request?.auto_retry_sec ?? 300} 秒自动尝试启动</span>
-          {open && request?.next_retry_at && (
-            <span>下次尝试：{fmtRemaining(request.next_retry_at, now, "retry")}</span>
-          )}
+          {open && request?.next_retry_at && <span>下次尝试：{fmtRemaining(request.next_retry_at, now, "retry")}</span>}
         </div>
         {action}
       </CardShell>
@@ -641,7 +649,7 @@ export function WatchdogCard({
       );
     } else if (!loading && request?.answer) {
       action = (
-        <p className="mt-2 text-xs text-muted-foreground">
+        <p className="mt-2 text-muted-foreground text-xs">
           {request.status === "answered" ? "用户选择" : "默认结果"}：
           {request.answer === "continue" ? "申请额外周期" : "终止"}
           {request.answer_reason ? `（${request.answer_reason}）` : ""}
@@ -661,10 +669,10 @@ export function WatchdogCard({
         }
         subtitle={fmtTime(activity.ts)}
       >
-        {error && <p className="text-xs text-red-500">卡片状态读取失败：{error}</p>}
-        {loading && <p className="text-xs text-muted-foreground">正在读取卡片状态…</p>}
+        {error && <p className="text-red-500 text-xs">卡片状态读取失败：{error}</p>}
+        {loading && <p className="text-muted-foreground text-xs">正在读取卡片状态…</p>}
         <p className="break-words text-sm">{request?.question || activity.summary}</p>
-        <div className="mt-1 grid gap-0.5 text-xs text-muted-foreground">
+        <div className="mt-1 grid gap-0.5 text-muted-foreground text-xs">
           {request?.intent_id ? <span>意图 #{request.intent_id}</span> : null}
           {typeof request?.evidence?.phase === "string" && (
             <span>当前阶段：{phaseLabel[String(request.evidence.phase)] ?? String(request.evidence.phase)}</span>
@@ -685,9 +693,7 @@ export function WatchdogCard({
                 : ""}
             </span>
           )}
-          <span>
-            目标周期：C{nextCycle}（同意后进入）
-          </span>
+          <span>目标周期：C{nextCycle}（同意后进入）</span>
           {run?.max_auto_cycles != null && (
             <span>
               自主放行预算：已用 {run.auto_cycles_used ?? 0}/{run.max_auto_cycles}，剩余{" "}

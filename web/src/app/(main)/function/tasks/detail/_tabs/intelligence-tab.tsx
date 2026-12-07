@@ -1,3 +1,4 @@
+// biome-ignore-all lint/nursery/useNullishCoalescing: UI fallbacks intentionally treat empty strings as absent.
 "use client";
 
 import * as React from "react";
@@ -19,12 +20,12 @@ import {
   PlusIcon,
   RouteIcon,
   ServerIcon,
-  Trash2Icon,
   ShieldCheckIcon,
+  Trash2Icon,
 } from "lucide-react";
 import { toast } from "sonner";
 
-import { Badge } from "@/components/ui/badge";
+import { StatusBadge } from "@/components/status-badge";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import {
   AlertDialog,
@@ -36,6 +37,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -49,7 +51,6 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
-import { StatusBadge } from "@/components/status-badge";
 import { api } from "@/lib/api";
 import type {
   CredentialKind,
@@ -166,7 +167,7 @@ function IntelStatCard({
         </CardDescription>
         <CardTitle className="text-2xl tabular-nums">{value}</CardTitle>
       </CardHeader>
-      {hint ? <CardContent className="text-xs text-muted-foreground">{hint}</CardContent> : null}
+      {hint ? <CardContent className="text-muted-foreground text-xs">{hint}</CardContent> : null}
     </Card>
   );
 }
@@ -204,12 +205,12 @@ function RouteCard({ route, selected, onSelect }: { route: TaskRoute; selected: 
           <StatusBadge domain="routeAutonomy" value={route.autonomy_status} />
         ) : null}
         {route.phase ? <Chip>{route.phase}</Chip> : null}
-        <ChevronRightIcon className="text-muted-foreground ml-auto size-4 shrink-0 transition-transform group-hover:translate-x-0.5" />
+        <ChevronRightIcon className="ml-auto size-4 shrink-0 text-muted-foreground transition-transform group-hover:translate-x-0.5" />
       </div>
-      <div className="mt-2 line-clamp-2 text-sm font-medium">
+      <div className="mt-2 line-clamp-2 font-medium text-sm">
         {route.objective || route.success_condition || "未标注路线目标"}
       </div>
-      <div className="text-muted-foreground mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px]">
+      <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
         <span>{route.intent_count} 个意图</span>
         {route.active_intents > 0 ? (
           <span className="text-emerald-600 dark:text-emerald-400">{route.active_intents} 个运行中</span>
@@ -227,7 +228,7 @@ function RouteCard({ route, selected, onSelect }: { route: TaskRoute; selected: 
         {route.human_involved ? <span className="text-emerald-600 dark:text-emerald-400">人工盯盘</span> : null}
       </div>
       {latest ? (
-        <div className="text-muted-foreground mt-2 line-clamp-2 text-[11px]">checkpoint：{latest.summary}</div>
+        <div className="mt-2 line-clamp-2 text-[11px] text-muted-foreground">checkpoint：{latest.summary}</div>
       ) : null}
     </button>
   );
@@ -240,7 +241,7 @@ function RouteDetail({ route }: { route: TaskRoute }) {
     <div className="flex flex-col gap-4">
       <div className="rounded-lg border p-4">
         <div className="flex flex-wrap items-center gap-2">
-          <RouteIcon className="text-muted-foreground size-4" />
+          <RouteIcon className="size-4 text-muted-foreground" />
           <span className="font-mono text-sm">route #{route.route_id}</span>
           <StatusBadge domain="route" value={route.status} />
           {!route.human_involved &&
@@ -253,9 +254,9 @@ function RouteDetail({ route }: { route: TaskRoute }) {
           {route.route_kind ? <Chip>{route.route_kind}</Chip> : null}
           {route.phase ? <Chip>{route.phase}</Chip> : null}
         </div>
-        <div className="mt-3 text-base font-medium">{route.objective || "未标注路线目标"}</div>
+        <div className="mt-3 font-medium text-base">{route.objective || "未标注路线目标"}</div>
         {route.success_condition ? (
-          <div className="text-muted-foreground mt-1 text-xs">成功条件：{route.success_condition}</div>
+          <div className="mt-1 text-muted-foreground text-xs">成功条件：{route.success_condition}</div>
         ) : null}
         {route.expected_evidence?.length ? (
           <div className="mt-3 flex flex-wrap gap-1">
@@ -306,26 +307,26 @@ function RouteDetail({ route }: { route: TaskRoute }) {
       </div>
 
       <div>
-        <div className="text-muted-foreground mb-2 flex items-center gap-2 text-xs font-medium">
+        <div className="mb-2 flex items-center gap-2 font-medium text-muted-foreground text-xs">
           <GitBranchIcon className="size-3.5" /> 检查点
         </div>
         {route.checkpoints.length === 0 ? (
-          <div className="text-muted-foreground rounded-md border border-dashed p-3 text-xs">
+          <div className="rounded-md border border-dashed p-3 text-muted-foreground text-xs">
             这条路线还没有 checkpoint。
           </div>
         ) : (
           <div className="relative flex flex-col gap-3 pl-4">
-            <span className="bg-border absolute bottom-2 left-1 top-2 w-px" />
+            <span className="absolute top-2 bottom-2 left-1 w-px bg-border" />
             {route.checkpoints.map((cp) => (
               <div key={cp.id} className="relative rounded-lg border bg-card p-3">
-                <span className="bg-background border-primary absolute -left-3.5 top-4 size-2.5 rounded-full border" />
+                <span className="absolute top-4 -left-3.5 size-2.5 rounded-full border border-primary bg-background" />
                 <div className="flex flex-wrap items-center gap-2">
                   <Chip mono>#{cp.id}</Chip>
                   {cp.path_phase ? <Chip>{cp.path_phase}</Chip> : null}
                   {cp.run_id ? (
-                    <span className="text-muted-foreground truncate font-mono text-[10px]">{cp.run_id}</span>
+                    <span className="truncate font-mono text-[10px] text-muted-foreground">{cp.run_id}</span>
                   ) : null}
-                  <span className="text-muted-foreground ml-auto text-[10px]">{cp.created_at}</span>
+                  <span className="ml-auto text-[10px] text-muted-foreground">{cp.created_at}</span>
                 </div>
                 <div className="mt-2 text-sm">{cp.summary}</div>
                 {cp.next_actions?.length ? (
@@ -351,7 +352,7 @@ function RouteDetail({ route }: { route: TaskRoute }) {
       </div>
 
       <div>
-        <div className="text-muted-foreground mb-2 flex items-center gap-2 text-xs font-medium">
+        <div className="mb-2 flex items-center gap-2 font-medium text-muted-foreground text-xs">
           <ActivityIcon className="size-3.5" /> 意图
         </div>
         <div className="flex flex-col gap-2">
@@ -370,7 +371,7 @@ function RouteDetail({ route }: { route: TaskRoute }) {
 
       {route.findings.length > 0 ? (
         <div>
-          <div className="text-muted-foreground mb-2 flex items-center gap-2 text-xs font-medium">
+          <div className="mb-2 flex items-center gap-2 font-medium text-muted-foreground text-xs">
             <ShieldCheckIcon className="size-3.5" /> 路线产出漏洞
           </div>
           <div className="flex flex-col gap-2">
@@ -396,9 +397,7 @@ function RouteDetail({ route }: { route: TaskRoute }) {
                         {ref}
                       </Chip>
                     ))}
-                    {finding.evidence_refs.length > 8 ? (
-                      <Chip mono>+{finding.evidence_refs.length - 8}</Chip>
-                    ) : null}
+                    {finding.evidence_refs.length > 8 ? <Chip mono>+{finding.evidence_refs.length - 8}</Chip> : null}
                   </div>
                 ) : null}
               </div>
@@ -413,7 +412,7 @@ function RouteDetail({ route }: { route: TaskRoute }) {
 function RouteStat({ label, value }: { label: string; value: string }) {
   return (
     <div className="rounded-md bg-muted/50 px-3 py-2">
-      <div className="text-muted-foreground text-[10px]">{label}</div>
+      <div className="text-[10px] text-muted-foreground">{label}</div>
       <div className="mt-1 font-mono text-sm tabular-nums">{value}</div>
     </div>
   );
@@ -423,7 +422,7 @@ function BudgetCell({ label, used, max, unit }: { label: string; used?: number; 
   const percent = max ? Math.min(100, Math.max(0, ((used ?? 0) / max) * 100)) : 0;
   return (
     <div className="rounded-md bg-muted/50 px-3 py-2">
-      <div className="text-muted-foreground flex justify-between text-[10px]">
+      <div className="flex justify-between text-[10px] text-muted-foreground">
         <span>{label}</span>
         <span>{max ? `${Math.round(percent)}%` : "不限"}</span>
       </div>
@@ -463,24 +462,26 @@ function InformationRow({ node, open, onToggle }: { node: InformationNode; open:
             {node.validation_state ? <Chip>{node.validation_state}</Chip> : null}
             {node.route_id ? <Chip mono>route #{node.route_id}</Chip> : null}
             {node.inherited ? <Chip mono>from task #{node.source_task_id ?? "?"}</Chip> : null}
-            {node.expired ? <Chip className="border-orange-500/40 text-orange-700 dark:text-orange-300">已过期</Chip> : null}
+            {node.expired ? (
+              <Chip className="border-orange-500/40 text-orange-700 dark:text-orange-300">已过期</Chip>
+            ) : null}
             {node.sensitivity && node.sensitivity !== "normal" ? <Chip>{node.sensitivity}</Chip> : null}
           </span>
-          <span className="mt-1 block text-sm break-words">{node.summary || "—"}</span>
+          <span className="mt-1 block break-words text-sm">{node.summary || "—"}</span>
           {node.severity || node.vulnclass ? (
-            <span className="text-muted-foreground mt-1 block text-[11px]">
+            <span className="mt-1 block text-[11px] text-muted-foreground">
               {[node.severity, node.vulnclass].filter(Boolean).join(" · ")}
             </span>
           ) : null}
         </span>
         <ChevronRightIcon
-          className={cn("text-muted-foreground mt-1 size-4 shrink-0 transition-transform", open && "rotate-90")}
+          className={cn("mt-1 size-4 shrink-0 text-muted-foreground transition-transform", open && "rotate-90")}
         />
       </button>
       {open ? (
         <div className="border-t px-3 py-3 text-xs">
           {node.detail ? (
-            <div className="text-muted-foreground max-h-64 overflow-auto whitespace-pre-wrap break-words">
+            <div className="max-h-64 overflow-auto whitespace-pre-wrap break-words text-muted-foreground">
               {node.detail}
             </div>
           ) : null}
@@ -510,9 +511,7 @@ function InformationRow({ node, open, onToggle }: { node: InformationNode; open:
             </div>
           ) : null}
           {node.alternatives_rejected?.length ? (
-            <div className="mt-1 text-muted-foreground">
-              已放弃方向：{node.alternatives_rejected.join("；")}
-            </div>
+            <div className="mt-1 text-muted-foreground">已放弃方向：{node.alternatives_rejected.join("；")}</div>
           ) : null}
           {node.evidence_refs?.length ? (
             <div className="mt-2 flex flex-wrap gap-1">
@@ -541,7 +540,7 @@ function EvidenceTable({ evidence }: { evidence: EvidenceResponse | null }) {
   }
   return (
     <div className="overflow-hidden rounded-lg border">
-      <div className="text-muted-foreground grid grid-cols-[minmax(0,1.2fr)_70px_90px_minmax(0,1fr)] gap-2 border-b bg-muted/40 px-3 py-2 text-[11px] font-medium">
+      <div className="grid grid-cols-[minmax(0,1.2fr)_70px_90px_minmax(0,1fr)] gap-2 border-b bg-muted/40 px-3 py-2 font-medium text-[11px] text-muted-foreground">
         <span>引用</span>
         <span>类型</span>
         <span>可用性</span>
@@ -561,7 +560,7 @@ function EvidenceTable({ evidence }: { evidence: EvidenceResponse | null }) {
             </span>
             <Chip>{ref.kind}</Chip>
             <Availability ref_={ref} />
-            <span className="text-muted-foreground truncate">
+            <span className="truncate text-muted-foreground">
               {ref.source_kinds?.join("、") || "—"}
               {ref.source_node_ids.length > 0 ? ` · ${ref.source_node_ids.map((id) => `#${id}`).join(" ")}` : ""}
             </span>
@@ -569,7 +568,7 @@ function EvidenceTable({ evidence }: { evidence: EvidenceResponse | null }) {
         ))}
       </div>
       {!evidence.traffic_enabled ? (
-        <div className="text-muted-foreground border-t px-3 py-2 text-[11px]">
+        <div className="border-t px-3 py-2 text-[11px] text-muted-foreground">
           流量记录未启用，traffic 引用只会显示为不可用。
         </div>
       ) : null}
@@ -608,12 +607,12 @@ function PivotsPanel({ pivots, footholds }: { pivots: TaskPivotDTO[]; footholds:
         <CardHeader className="pb-2">
           <CardTitle className="flex items-center gap-2 text-sm">
             <NetworkIcon className="size-4" /> 跳板会话
-            <span className="text-muted-foreground font-normal tabular-nums">{pivots.length}</span>
+            <span className="font-normal text-muted-foreground tabular-nums">{pivots.length}</span>
           </CardTitle>
         </CardHeader>
         <CardContent className="p-0">
           {pivots.length === 0 ? (
-            <p className="px-4 pb-4 text-xs text-muted-foreground">暂无活跃跳板会话</p>
+            <p className="px-4 pb-4 text-muted-foreground text-xs">暂无活跃跳板会话</p>
           ) : (
             <Table>
               <TableHeader>
@@ -632,8 +631,8 @@ function PivotsPanel({ pivots, footholds }: { pivots: TaskPivotDTO[]; footholds:
                   <TableRow key={p.id || p.name}>
                     <TableCell>
                       <div className="flex items-center gap-1.5">
-                        <span className="font-mono text-xs font-medium">{p.name}</span>
-                        <span className="text-muted-foreground font-mono text-[11px]">#p{p.index}</span>
+                        <span className="font-medium font-mono text-xs">{p.name}</span>
+                        <span className="font-mono text-[11px] text-muted-foreground">#p{p.index}</span>
                       </div>
                     </TableCell>
                     <TableCell>
@@ -641,7 +640,11 @@ function PivotsPanel({ pivots, footholds }: { pivots: TaskPivotDTO[]; footholds:
                     </TableCell>
                     <TableCell className="font-mono text-xs">{p.via_pivot || "直连"}</TableCell>
                     <TableCell>
-                      <StatusBadge domain="foothold" value={p.degraded ? "degraded" : p.healthy ? "active" : "lost"} dot />
+                      <StatusBadge
+                        domain="foothold"
+                        value={p.degraded ? "degraded" : p.healthy ? "active" : "lost"}
+                        dot
+                      />
                     </TableCell>
                     <TableCell className="font-mono text-xs tabular-nums">
                       {p.rtt_ms > 0 ? `${p.rtt_ms} ms` : "—"}
@@ -649,7 +652,7 @@ function PivotsPanel({ pivots, footholds }: { pivots: TaskPivotDTO[]; footholds:
                     <TableCell className="font-mono text-xs tabular-nums">
                       {p.active_connections} / {p.total_connections}
                     </TableCell>
-                    <TableCell className="text-muted-foreground font-mono text-xs tabular-nums">
+                    <TableCell className="font-mono text-muted-foreground text-xs tabular-nums">
                       {fmtPivotBytes(p.bytes_up)} / {fmtPivotBytes(p.bytes_down)}
                     </TableCell>
                   </TableRow>
@@ -664,12 +667,12 @@ function PivotsPanel({ pivots, footholds }: { pivots: TaskPivotDTO[]; footholds:
         <CardHeader className="pb-2">
           <CardTitle className="flex items-center gap-2 text-sm">
             <ServerIcon className="size-4" /> 立足点
-            <span className="text-muted-foreground font-normal tabular-nums">{footholds.length}</span>
+            <span className="font-normal text-muted-foreground tabular-nums">{footholds.length}</span>
           </CardTitle>
         </CardHeader>
         <CardContent className="p-0">
           {footholds.length === 0 ? (
-            <p className="px-4 pb-4 text-xs text-muted-foreground">暂无已登记立足点</p>
+            <p className="px-4 pb-4 text-muted-foreground text-xs">暂无已登记立足点</p>
           ) : (
             <Table>
               <TableHeader>
@@ -697,7 +700,7 @@ function PivotsPanel({ pivots, footholds }: { pivots: TaskPivotDTO[]; footholds:
                       <div className="flex items-center gap-1.5">
                         <StatusBadge domain="foothold" value={f.state} dot />
                         {f.health_note ? (
-                          <span className="text-muted-foreground max-w-44 truncate text-xs" title={f.health_note}>
+                          <span className="max-w-44 truncate text-muted-foreground text-xs" title={f.health_note}>
                             {f.health_note}
                           </span>
                         ) : null}
@@ -712,7 +715,7 @@ function PivotsPanel({ pivots, footholds }: { pivots: TaskPivotDTO[]; footholds:
                             <Badge
                               key={`${nic.cidr}-${nic.iface}-${nic.ip}`}
                               variant="outline"
-                              className="font-mono text-[11px] font-normal"
+                              className="font-mono font-normal text-[11px]"
                               title={[nic.iface, nic.ip, nic.source].filter(Boolean).join(" · ")}
                             >
                               {nic.cidr}
@@ -747,6 +750,7 @@ function CredentialsPanel({
   const [addOpen, setAddOpen] = React.useState(false);
   const [submitting, setSubmitting] = React.useState(false);
   const [role, setRole] = React.useState("user");
+  const [headerName, setHeaderName] = React.useState("");
   const [kind, setKind] = React.useState<CredentialKind>("password");
   const [username, setUsername] = React.useState("");
   const [secret, setSecret] = React.useState("");
@@ -772,6 +776,7 @@ function CredentialsPanel({
 
   const resetForm = () => {
     setRole("user");
+    setHeaderName("");
     setKind("password");
     setUsername("");
     setSecret("");
@@ -785,6 +790,7 @@ function CredentialsPanel({
     try {
       await api.addTaskCredential(taskId, {
         role: role.trim(),
+        header_name: headerName.trim(),
         kind,
         username: username.trim(),
         secret,
@@ -796,7 +802,7 @@ function CredentialsPanel({
       toast.success("已录入凭据");
       await onReload();
     } catch (e) {
-      toast.error("录入失败：" + (e instanceof Error ? e.message : String(e)));
+      toast.error(`录入失败：${e instanceof Error ? e.message : String(e)}`);
     } finally {
       setSubmitting(false);
     }
@@ -811,7 +817,7 @@ function CredentialsPanel({
       toast.success("已删除凭据");
       await onReload();
     } catch (e) {
-      toast.error("删除失败：" + (e instanceof Error ? e.message : String(e)));
+      toast.error(`删除失败：${e instanceof Error ? e.message : String(e)}`);
     } finally {
       setDeleting(false);
     }
@@ -825,7 +831,7 @@ function CredentialsPanel({
         <CardHeader className="flex-row items-center justify-between gap-2 space-y-0 pb-2">
           <CardTitle className="flex items-center gap-2 text-sm">
             <KeyRoundIcon className="size-4" /> 凭据账本
-            <span className="text-muted-foreground font-normal tabular-nums">{credentials.length}</span>
+            <span className="font-normal text-muted-foreground tabular-nums">{credentials.length}</span>
           </CardTitle>
           <Button size="sm" onClick={() => setAddOpen(true)}>
             <PlusIcon className="size-3.5" />
@@ -834,7 +840,7 @@ function CredentialsPanel({
         </CardHeader>
         <CardContent className="p-0">
           {credentials.length === 0 ? (
-            <p className="px-4 pb-4 text-xs text-muted-foreground">暂无任务凭据</p>
+            <p className="px-4 pb-4 text-muted-foreground text-xs">暂无任务凭据</p>
           ) : (
             <Table>
               <TableHeader>
@@ -855,11 +861,16 @@ function CredentialsPanel({
                   const targetCount = pair?.assetIds.length ?? 0;
                   return (
                     <TableRow key={c.id}>
-                      <TableCell className="font-mono text-xs font-medium">{c.username || "—"}</TableCell>
+                      <TableCell className="font-medium font-mono text-xs">{c.username || "—"}</TableCell>
                       <TableCell>
-                        <div className="flex items-center gap-1.5 text-xs">
-                          <span>{c.role}</span>
-                          <Chip mono>{c.kind}</Chip>
+                        <div className="space-y-1 text-xs">
+                          <div className="flex items-center gap-1.5">
+                            <span>{c.role}</span>
+                            <Chip mono>{c.kind}</Chip>
+                          </div>
+                          {c.header_name ? (
+                            <span className="font-mono text-[11px] text-muted-foreground">{c.header_name}</span>
+                          ) : null}
                         </div>
                       </TableCell>
                       <TableCell className="font-mono text-xs">{c.protocol || "—"}</TableCell>
@@ -869,7 +880,7 @@ function CredentialsPanel({
                         </span>
                       </TableCell>
                       <TableCell>
-                        <code className="text-muted-foreground rounded bg-muted px-1.5 py-0.5 font-mono text-[11px]">
+                        <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
                           {c.secret_hint || "***"}
                         </code>
                       </TableCell>
@@ -877,9 +888,7 @@ function CredentialsPanel({
                         <div className="flex items-center gap-1.5">
                           <StatusBadge domain="credentialHealth" value={c.health} dot />
                           {c.fail_count > 0 ? (
-                            <span className="text-muted-foreground text-[11px] tabular-nums">
-                              失败 {c.fail_count}
-                            </span>
+                            <span className="text-[11px] text-muted-foreground tabular-nums">失败 {c.fail_count}</span>
                           ) : null}
                         </div>
                       </TableCell>
@@ -888,10 +897,7 @@ function CredentialsPanel({
                           <Badge
                             variant="secondary"
                             className="tabular-nums"
-                            title={[
-                              pair?.fingerprints.join(", "),
-                              pair?.assetIds.map((id) => `#${id}`).join(", "),
-                            ]
+                            title={[pair?.fingerprints.join(", "), pair?.assetIds.map((id) => `#${id}`).join(", ")]
                               .filter(Boolean)
                               .join(" · ")}
                           >
@@ -1005,6 +1011,19 @@ function CredentialsPanel({
               />
             </div>
             <div className="space-y-1.5">
+              <Label htmlFor="cred-header" className="text-xs">
+                注入请求头（可选）
+              </Label>
+              <Input
+                id="cred-header"
+                className="font-mono text-xs"
+                value={headerName}
+                onChange={(e) => setHeaderName(e.target.value)}
+                placeholder="X-API-Key / Authorization"
+                disabled={submitting}
+              />
+            </div>
+            <div className="space-y-1.5">
               <Label htmlFor="cred-secret" className="text-xs">
                 密钥内容
               </Label>
@@ -1087,7 +1106,7 @@ export function IntelligenceTab({ taskId }: { taskId: string }) {
   const [loading, setLoading] = React.useState(true);
   const [informationLoading, setInformationLoading] = React.useState(true);
   const [error, setError] = React.useState("");
-  const [reloadTick, setReloadTick] = React.useState(0);
+  const [_reloadTick, setReloadTick] = React.useState(0);
 
   // A response from a previous task/filter must never overwrite the current
   // view. currentTaskRef flips during render; infoSeq invalidates older
@@ -1099,15 +1118,21 @@ export function IntelligenceTab({ taskId }: { taskId: string }) {
   const syncError = React.useCallback(() => {
     setError(Object.values(endpointErrors.current).join("；"));
   }, []);
-  const markError = React.useCallback((key: string, err: unknown) => {
-    endpointErrors.current[key] = err instanceof Error ? err.message : "情报数据加载失败";
-    syncError();
-  }, [syncError]);
-  const clearEndpointError = React.useCallback((key: string) => {
-    if (!endpointErrors.current[key]) return;
-    delete endpointErrors.current[key];
-    syncError();
-  }, [syncError]);
+  const markError = React.useCallback(
+    (key: string, err: unknown) => {
+      endpointErrors.current[key] = err instanceof Error ? err.message : "情报数据加载失败";
+      syncError();
+    },
+    [syncError],
+  );
+  const clearEndpointError = React.useCallback(
+    (key: string) => {
+      if (!endpointErrors.current[key]) return;
+      delete endpointErrors.current[key];
+      syncError();
+    },
+    [syncError],
+  );
 
   // Switching task must not keep the previous task's selected route/filter or
   // stale data; reset before the new load.
@@ -1129,7 +1154,7 @@ export function IntelligenceTab({ taskId }: { taskId: string }) {
     setError("");
     setLoading(true);
     setInformationLoading(true);
-  }, [taskId]);
+  }, []);
 
   const loadRoutes = React.useCallback(async () => {
     try {
@@ -1221,19 +1246,15 @@ export function IntelligenceTab({ taskId }: { taskId: string }) {
     endpointErrors.current = {};
     setError("");
     setLoading(true);
-    void Promise.allSettled([
-      loadRoutes(),
-      loadEvidence(),
-      loadSummary(),
-      loadPivots(),
-      loadCredentials(),
-    ]).finally(() => setLoading(false));
-  }, [loadRoutes, loadEvidence, loadSummary, loadPivots, loadCredentials, reloadTick]);
+    void Promise.allSettled([loadRoutes(), loadEvidence(), loadSummary(), loadPivots(), loadCredentials()]).finally(
+      () => setLoading(false),
+    );
+  }, [loadRoutes, loadEvidence, loadSummary, loadPivots, loadCredentials]);
 
   // Information Graph reloads only when its own filters change.
   React.useEffect(() => {
     void loadInformation();
-  }, [loadInformation, reloadTick]);
+  }, [loadInformation]);
 
   // Poll only the visible tab.
   React.useEffect(() => {
@@ -1303,7 +1324,7 @@ export function IntelligenceTab({ taskId }: { taskId: string }) {
           <TabsTrigger value="pivots">
             立足点与跳板
             {pivots.length + footholds.length > 0 ? (
-              <span className="text-muted-foreground ml-1 text-xs tabular-nums">
+              <span className="ml-1 text-muted-foreground text-xs tabular-nums">
                 {footholds.length || pivots.length}
               </span>
             ) : null}
@@ -1311,7 +1332,7 @@ export function IntelligenceTab({ taskId }: { taskId: string }) {
           <TabsTrigger value="credentials">
             凭据账本
             {credentials.length > 0 ? (
-              <span className="text-muted-foreground ml-1 text-xs tabular-nums">{credentials.length}</span>
+              <span className="ml-1 text-muted-foreground text-xs tabular-nums">{credentials.length}</span>
             ) : null}
           </TabsTrigger>
           <TabsTrigger value="information">信息图</TabsTrigger>
@@ -1398,7 +1419,7 @@ export function IntelligenceTab({ taskId }: { taskId: string }) {
                 <FileSearchIcon className="size-4" /> Information Graph
               </CardTitle>
               <div className="flex flex-nowrap items-center gap-1.5 overflow-x-auto pb-1">
-                <span className="text-muted-foreground shrink-0 text-[11px]">路线</span>
+                <span className="shrink-0 text-[11px] text-muted-foreground">路线</span>
                 <FilterChip active={infoRouteID === null} onClick={() => setInfoRouteID(null)} label="全部" />
                 {routes.map((route) => (
                   <FilterChip
@@ -1455,7 +1476,7 @@ export function IntelligenceTab({ taskId }: { taskId: string }) {
                 </div>
               )}
               {information?.truncated ? (
-                <div className="text-muted-foreground mt-2 text-[11px]">
+                <div className="mt-2 text-[11px] text-muted-foreground">
                   当前只展示最新一页；可用上方路线与类型筛选缩小范围。
                 </div>
               ) : null}

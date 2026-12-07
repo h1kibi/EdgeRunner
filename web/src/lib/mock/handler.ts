@@ -43,6 +43,7 @@ const mockInterceptHistory = structuredClone(D.interceptHistory);
 const mockInterceptPending = structuredClone(D.interceptPending);
 const mockInterceptDetails = structuredClone(D.interceptDetails);
 const mockTasks = structuredClone(D.tasks);
+const mockTaskAuthorizedCidrs = new Map<string, string[]>();
 const mockFindings = structuredClone(D.findings);
 const mockLLMRecords = structuredClone(D.llmRecords);
 const mockTaskTemplates = structuredClone(D.taskTemplates);
@@ -207,6 +208,7 @@ const mockAssets = structuredClone(D.assets);
 const mockActivity = structuredClone(D.activity);
 type MockTaskArchiveSnapshot = {
   task: Task;
+  authorizedCidrs: string[];
   numericTaskID: number;
   assetIDs: number[];
   assetSources: Array<[number, MockTaskAssetSource]>;
@@ -326,7 +328,13 @@ function mockArchiveTask(taskID: string): MockTaskArchive {
     requested_at: now,
     created_at: now,
     updated_at: now,
-    snapshot: { task: structuredClone(task), numericTaskID, assetIDs, assetSources },
+    snapshot: {
+      task: structuredClone(task),
+      authorizedCidrs: mockTaskAuthorizedCidrs.get(taskID) ?? [],
+      numericTaskID,
+      assetIDs,
+      assetSources,
+    },
   };
   mockTaskArchives.unshift(archive);
   setTimeout(() => {
@@ -347,6 +355,7 @@ function mockArchiveTask(taskID: string): MockTaskArchive {
     archive.compressed_size = Math.max(1024, Math.round(archive.original_size * 0.32));
     const index = mockTasks.findIndex((item) => item.id === taskID);
     if (index >= 0) mockTasks.splice(index, 1);
+    mockTaskAuthorizedCidrs.delete(taskID);
     for (const asset of mockAssets) asset.task_ids = asset.task_ids.filter((id) => id !== numericTaskID);
     deleteMockTaskAssetSources(taskID);
     if (mockActiveTask === taskID) {
@@ -377,6 +386,7 @@ function mockRestoreArchive(archive: MockTaskArchive): void {
     restored.active = false;
     restored.queued = false;
     if (!mockTasks.some((task) => task.id === restored.id)) mockTasks.push(restored);
+    mockTaskAuthorizedCidrs.set(restored.id, archive.snapshot.authorizedCidrs);
     mockTaskAssetIDs.set(restored.id, archive.snapshot.numericTaskID);
     for (const assetID of archive.snapshot.assetIDs) {
       const asset = mockAssets.find((candidate) => candidate.id === assetID);
@@ -989,6 +999,18 @@ function normalizedTemplateName(value: unknown): string {
     .join(" ");
 }
 
+function normalizeMockCidrs(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return [
+    ...new Set(
+      value
+        .filter((cidr): cidr is string => typeof cidr === "string")
+        .map((cidr) => cidr.trim())
+        .filter(Boolean),
+    ),
+  ].sort();
+}
+
 function parseBody(body?: BodyInit | null): Record<string, unknown> {
   if (typeof body !== "string") return {};
   try {
@@ -1162,10 +1184,13 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
 
   // ── tasks ──
   if (seg.length === 3 && seg[0] === "tasks" && seg[2] === "authorized-cidrs") {
-    if (m === "GET") return { cidrs: [] };
+    const id = seg[1];
+    if (!mockTasks.some((task) => task.id === id)) throw new Error("任务不存在");
+    if (m === "GET") return { cidrs: [...(mockTaskAuthorizedCidrs.get(id) ?? [])] };
     if (m === "PUT") {
-      const cidrs = Array.isArray(b.cidrs) ? b.cidrs.map((value) => String(value).trim()).filter(Boolean) : [];
-      return { cidrs: [...new Set(cidrs)] };
+      const cidrs = normalizeMockCidrs(b.cidrs);
+      mockTaskAuthorizedCidrs.set(id, cidrs);
+      return { cidrs: [...cidrs] };
     }
   }
   if (path === "/tasks" && m === "GET") {
@@ -1214,6 +1239,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     };
     const numericTaskID = nextMockTaskAssetID++;
     mockTaskAssetIDs.set(id, numericTaskID);
+    mockTaskAuthorizedCidrs.set(id, normalizeMockCidrs(b.authorized_cidrs));
     const selectedCompanies = new Set(companyIDs);
     for (const asset of mockAssets) {
       if (asset.company_id === undefined || !selectedCompanies.has(asset.company_id)) continue;
@@ -1322,6 +1348,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       name,
       description,
       goal,
+      authorized_cidrs: normalizeMockCidrs(b.authorized_cidrs),
       created_at: now,
       updated_at: now,
     };
@@ -1345,6 +1372,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     template.name = name;
     template.description = description;
     template.goal = goal;
+    if (Array.isArray(b.authorized_cidrs)) template.authorized_cidrs = normalizeMockCidrs(b.authorized_cidrs);
     template.updated_at = new Date().toISOString();
     mockTaskTemplates.sort((a, b) => b.updated_at.localeCompare(a.updated_at) || b.id - a.id);
     return template;
@@ -1377,6 +1405,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     const index = mockTasks.findIndex((item) => item.id === id);
     if (index >= 0) mockTasks.splice(index, 1);
     mockTaskAssetIDs.delete(id);
+    mockTaskAuthorizedCidrs.delete(id);
     deleteMockTaskAssetSources(id);
     if (numericTaskID !== undefined) {
       for (const asset of mockAssets) asset.task_ids = asset.task_ids.filter((taskID) => taskID !== numericTaskID);

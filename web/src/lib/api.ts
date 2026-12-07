@@ -28,6 +28,11 @@ import type {
   ConvTokenSummary,
   CoverageAssetRefs,
   CoverageGraphData,
+  CyberspaceCandidate,
+  CyberspaceCandidatePage,
+  CyberspaceCandidateStatus,
+  CyberspaceProvidersStatus,
+  CyberspaceSource,
   DailyTokenBucket,
   DeleteTaskOptions,
   DeleteTaskResult,
@@ -95,8 +100,8 @@ import type {
   TaskGoal,
   TaskLLMResolutions,
   TaskNode,
-  TaskScopeRow,
   TaskPivotsResponse,
+  TaskScopeRow,
   TaskTemplate,
   TokenTotal,
   TokenUsage,
@@ -323,7 +328,9 @@ export const api = {
   ) => post<TaskTemplate>("/task-templates", input),
   updateTaskTemplate: (
     id: number,
-    input: Partial<Pick<TaskTemplate, "name" | "description" | "goal" | "category_id" | "intercept_rules" | "authorized_cidrs">>,
+    input: Partial<
+      Pick<TaskTemplate, "name" | "description" | "goal" | "category_id" | "intercept_rules" | "authorized_cidrs">
+    >,
   ) => patch<TaskTemplate>(`/task-templates/${id}`, input),
   deleteTaskTemplate: (id: number) => del<{ deleted: number }>(`/task-templates/${id}`),
   updateTaskLLMProfiles: (id: string, llmProfileIds: number[], activeLLMProfileId?: number) =>
@@ -904,8 +911,7 @@ export const api = {
   // 渠道是多实例资源（同一类型可配多个机器人、各有过滤规则），因此独立成组，
   // 不塞进扁平的 settings 键值里。
   notifyMeta: () => get<NotificationMeta>(`/notify/meta`),
-  notifyChannels: () =>
-    get<{ channels: NotificationChannel[] }>(`/notify/channels`).then((r) => arr(r.channels)),
+  notifyChannels: () => get<{ channels: NotificationChannel[] }>(`/notify/channels`).then((r) => arr(r.channels)),
   notifyCreateChannel: (payload: {
     name: string;
     kind: string;
@@ -1215,6 +1221,49 @@ export const api = {
       warnings: string[] | null;
       errors: string[] | null;
     }>("/sync/scopesentry/sync", body),
+
+  // ---- 被动空间搜索候选 (FOFA / Shodan) ----
+  cyberspaceStatus: (taskId: string) => get<CyberspaceProvidersStatus>(`/tasks/${taskId}/cyberspace/status`),
+  cyberspaceSearch: (
+    taskId: string,
+    body: { provider: CyberspaceSource; query?: string; page?: number; page_size?: number },
+  ) =>
+    post<{
+      provider: CyberspaceSource;
+      query: string;
+      fetched: number;
+      saved: number;
+      auto_accepted: number;
+      pending: number;
+      candidates: CyberspaceCandidate[];
+      usage?: {
+        queries: number;
+        success: number;
+        errors: number;
+        timeouts: number;
+        rate_limited: number;
+        results: number;
+        last_status?: string;
+        last_error?: string;
+        last_query_at?: string;
+        last_duration_ms?: number;
+        last_result_count?: number;
+      };
+    }>(`/tasks/${taskId}/cyberspace/search`, body),
+  cyberspaceCandidates: (
+    taskId: string,
+    opts: { status?: CyberspaceCandidateStatus | ""; page?: number; pageSize?: number } = {},
+  ) => {
+    const params = new URLSearchParams();
+    if (opts.status) params.set("status", opts.status);
+    params.set("page", String(opts.page ?? 1));
+    params.set("page_size", String(opts.pageSize ?? 20));
+    return get<CyberspaceCandidatePage>(`/tasks/${taskId}/cyberspace/candidates?${params.toString()}`);
+  },
+  cyberspaceApprove: (taskId: string, candidateId: number, reason = "") =>
+    post<CyberspaceCandidate>(`/tasks/${taskId}/cyberspace/candidates/${candidateId}/approve`, { reason }),
+  cyberspaceReject: (taskId: string, candidateId: number, reason: string) =>
+    post<CyberspaceCandidate>(`/tasks/${taskId}/cyberspace/candidates/${candidateId}/reject`, { reason }),
 
   // ---- skills (文件系统) ----
   skills: () => get<{ skills: SkillItem[] }>("/skills").then((r) => arr(r.skills)),

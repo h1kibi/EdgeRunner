@@ -547,6 +547,7 @@ export interface TaskCredential {
   id: number;
   task_id: number;
   role: string;
+  header_name?: string;
   kind: CredentialKind | string;
   username: string;
   secret_hint: string;
@@ -578,6 +579,7 @@ export interface TaskCredentialsResponse {
 
 export interface TaskCredentialInput {
   role: string;
+  header_name?: string;
   kind: CredentialKind | string;
   username: string;
   secret: string;
@@ -744,6 +746,25 @@ export interface FindingAsset {
   label: string;
 }
 
+// ReproductionStep 是 report_finding 保存的一步复现记录；evidence_status 由服务端
+// 根据 traffic_id 是否能归属当前任务或直接来源任务确定。
+export interface ReproductionStep {
+  request?: string;
+  response?: string;
+  expected?: string;
+  proves?: string;
+  evidence_refs?: string[];
+  traffic_id?: string;
+  evidence_status?: "verified" | "unverified" | string;
+}
+
+export interface Reproduction {
+  entry_point?: string;
+  prerequisites?: string[];
+  steps?: ReproductionStep[];
+  provenance?: string;
+}
+
 export interface Finding {
   traffic_count?: number;
   evidence_version?: number;
@@ -762,6 +783,8 @@ export interface Finding {
   summary: string;
   evidence: string;
   report?: string; // 详细报告(Markdown);仅详情接口返回,列表为空
+  reproduction?: Reproduction; // 结构化复现；旧数据缺省
+  reproduction_status?: "complete" | "incomplete" | string;
   intent_id?: string;
   param_id?: string;
   task_id?: string;
@@ -1761,6 +1784,72 @@ export interface SSTask {
   progress?: number;
   creatTime?: string;
   endTime?: string;
+}
+
+// ── 被动空间搜索候选 (FOFA / Shodan) ─────────────────────────────────────────
+export type CyberspaceSource = "fofa" | "shodan";
+export type CyberspaceCandidateKind = "subdomain" | "ip" | "service" | "related_ip";
+export type CyberspaceCandidateStatus = "pending" | "auto_accepted" | "approved" | "rejected";
+
+export interface CyberspaceCandidate {
+  id: number;
+  task_id: number;
+  source: CyberspaceSource;
+  target: string;
+  kind: CyberspaceCandidateKind;
+  root_domain: string;
+  ip: string;
+  port: number | null;
+  service: string;
+  ownership_evidence: Record<string, unknown>;
+  dns_evidence: Record<string, unknown>;
+  provider_updated_at?: string | null;
+  observed_at: string;
+  status: CyberspaceCandidateStatus;
+  reason: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CyberspaceCandidatePage {
+  items: CyberspaceCandidate[];
+  total: number;
+  page: number;
+  page_size: number;
+}
+
+export interface CyberspaceQueryUsage {
+  queries: number;
+  success: number;
+  errors: number;
+  timeouts: number;
+  rate_limited: number;
+  results: number;
+  last_status?: string;
+  last_error?: string;
+  last_query_at?: string;
+  last_duration_ms?: number;
+  last_result_count?: number;
+}
+
+export interface CyberspaceQueryAttempt {
+  id: number;
+  task_id: number;
+  provider: CyberspaceSource;
+  query: string;
+  page: number;
+  page_size: number;
+  status: "success" | "error" | "timeout" | "rate_limited";
+  result_count: number;
+  duration_ms: number;
+  error: string;
+  created_at: string;
+}
+
+export interface CyberspaceProvidersStatus {
+  providers: Record<CyberspaceSource, { configured: boolean; base_url: string }>;
+  usage?: CyberspaceQueryUsage;
+  recent_queries?: CyberspaceQueryAttempt[];
 }
 
 // ConvTokenSummary — one conversation's token total (+ profile/date) for merging

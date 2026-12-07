@@ -215,7 +215,9 @@ function TaskTemplateManager({
         <SheetContent className="grid h-full w-full! max-w-none! grid-rows-[auto_minmax(0,1fr)_auto] gap-0 overflow-hidden p-0 sm:w-[48rem]! sm:max-w-[48rem]!">
           <SheetHeader className="border-b px-6 py-5">
             <SheetTitle>任务模板管理</SheetTitle>
-            <SheetDescription>模板保存描述、目标、分类与任务级拦截/允许规则；修改不会影响已经创建的任务。</SheetDescription>
+            <SheetDescription>
+              模板保存描述、目标、分类与任务级拦截/允许规则；修改不会影响已经创建的任务。
+            </SheetDescription>
           </SheetHeader>
           <div className="grid min-h-0 overflow-y-auto lg:grid-cols-[15rem_minmax(0,1fr)] lg:overflow-hidden">
             <div className="flex min-h-0 flex-col border-b p-3 lg:border-r lg:border-b-0">
@@ -305,7 +307,10 @@ function TaskTemplateManager({
                     placeholder={"10.0.0.0/8\n172.16.0.0/12"}
                     onChange={(event) => patchDraft({ authorizedCidrs: event.target.value })}
                   />
-                  <FieldDescription>每行一个 CIDR；应用模板时预填任务的内网预授权范围。</FieldDescription>
+                  <FieldDescription>
+                    每行一个 CIDR；应用模板时预填任务的内网预授权范围。未填写时不限制内网范围，填写后仅允许范围内的内网
+                    IP。
+                  </FieldDescription>
                 </Field>
                 <Field>
                   <FieldLabel>任务级拦截 / 允许规则</FieldLabel>
@@ -433,7 +438,13 @@ export function TaskTemplateControls({
     setTemplateInputValue(template.name);
     const hasContent = description.trim() !== "" || goal.trim() !== "";
     const changesContent = description !== template.description || goal !== template.goal;
-    if (hasContent && changesContent) {
+    const currentCidrs = (authorizedCidrs ?? "")
+      .split(/\r?\n/)
+      .map((value) => value.trim())
+      .filter(Boolean);
+    const replacesCidrs =
+      currentCidrs.length > 0 && currentCidrs.join("\n") !== (template.authorized_cidrs ?? []).join("\n");
+    if ((hasContent && changesContent) || replacesCidrs) {
       setPendingTemplate(template);
       return;
     }
@@ -534,7 +545,7 @@ export function TaskTemplateControls({
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>使用模板「{pendingTemplate?.name}」？</AlertDialogTitle>
-            <AlertDialogDescription>当前已填写的描述和目标将被模板内容覆盖。</AlertDialogDescription>
+            <AlertDialogDescription>当前填写的任务设置将被模板替换。</AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>取消</AlertDialogCancel>
