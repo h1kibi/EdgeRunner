@@ -2,6 +2,8 @@ package traffic
 
 import (
 	"bufio"
+	"context"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"net"
@@ -450,4 +452,103 @@ func waitListening(t *testing.T, addr string) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	t.Fatalf("proxy never started listening on %s", addr)
+}
+
+// A CONNECT is the only request that carries the credential for an HTTPS tunnel,
+// and a client can reuse one proxy connection for several CONNECTs. An untagged
+// CONNECT must be judged as having no task instead of inheriting the previous
+// run's tag: inheriting it would authorize and record the new tunnel under that
+// run's scope.
+func TestConnectWithoutTagDoesNotInheritTask(t *testing.T) {
+	tr, addr := startRecordingTraffic(t)
+	type seen struct {
+		task int64
+		host string
+	}
+	var mu sync.Mutex
+	var gate, dial []seen
+	tr.SetEgressGate(func(taskID int64, host string, req *http.Request) (bool, string) {
+		mu.Lock()
+		gate = append(gate, seen{taskID, host})
+		mu.Unlock()
+		if taskID == 0 && req != nil && req.Method == http.MethodConnect {
+			return false, "该 CONNECT 未携带任务标识"
+		}
+		return true, ""
+	})
+	tr.SetEgressDial(func(_ context.Context, taskID int64, host string, port int, rawURL string) (net.IP, bool, string) {
+		mu.Lock()
+		dial = append(dial, seen{taskID, host})
+		mu.Unlock()
+		return nil, false, "测试不连接真实目标"
+	})
+
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("连接代理：%v", err)
+	}
+	defer conn.Close()
+	br := bufio.NewReader(conn)
+	send := func(credential, host string) *http.Response {
+		t.Helper()
+		head := "CONNECT " + host + " HTTP/1.1\r\nHost: " + host + "\r\n"
+		if credential != "" {
+			head += "Proxy-Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte(tagUser+":"+credential)) + "\r\n"
+		}
+		if _, err := io.WriteString(conn, head+"\r\n"); err != nil {
+			t.Fatalf("发送 CONNECT：%v", err)
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+		if err != nil {
+			t.Fatalf("读取 CONNECT 响应：%v", err)
+		}
+		return resp
+	}
+
+	first := send(TagCredential(11, 0), "first.example:443")
+	firstBody, _ := io.ReadAll(first.Body)
+	first.Body.Close()
+	if first.StatusCode != http.StatusBadGateway {
+		t.Fatalf("首个 CONNECT 状态 = %d %q，期望拨号被拒绝后的 502", first.StatusCode, firstBody)
+	}
+
+	second := send("", "second.example:443")
+	secondBody, _ := io.ReadAll(second.Body)
+	second.Body.Close()
+	if second.StatusCode != http.StatusForbidden || !containsPlatformNotice(string(secondBody)) {
+		t.Fatalf("无标签 CONNECT 响应 = %d %q，期望平台 403 并说明原因", second.StatusCode, secondBody)
+	}
+	if !strings.Contains(string(secondBody), "该 CONNECT 未携带任务标识") {
+		t.Fatalf("无标签 CONNECT 的拒绝原因丢失：%q", secondBody)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	for _, call := range gate {
+		if call.host == "first.example" && call.task != 11 {
+			t.Fatalf("首个 CONNECT 的网关判定 task=%d，期望 11", call.task)
+		}
+		if call.host == "second.example" && call.task != 0 {
+			t.Fatalf("无标签 CONNECT 沿用了前一任务的标签 task=%d", call.task)
+		}
+	}
+	firstSeen, secondSeen := 0, 0
+	for _, call := range dial {
+		switch call.host {
+		case "first.example":
+			firstSeen++
+			if call.task != 11 {
+				t.Fatalf("首个 CONNECT 的拨号判定 task=%d，期望 11", call.task)
+			}
+		case "second.example":
+			secondSeen++
+		}
+	}
+	if firstSeen != 1 {
+		t.Fatalf("首个 CONNECT 的拨号判定 %d 次，期望 1 次", firstSeen)
+	}
+	if secondSeen != 0 {
+		t.Fatalf("无标签 CONNECT 在网关拒绝后仍发起了 %d 次拨号判定", secondSeen)
+	}
 }

@@ -437,6 +437,16 @@ func TestTaskCredentialLedgerAndBreaker(t *testing.T) {
 	if err != nil || got.Health != "locked" {
 		t.Fatalf("lock was cleared by failure: %+v, %v", got, err)
 	}
+	if err := d.RecordCredentialResult(task.ID, cred.ID, "ok", now.Add(6*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	got, err = d.GetTaskCredential(task.ID, cred.ID)
+	if err != nil || got.Health != "locked" || got.LastVerifiedAt == nil || !got.LastVerifiedAt.Equal(now.Add(3*time.Minute)) {
+		t.Fatalf("late success changed lock or verification time: %+v, %v", got, err)
+	}
+	if allowed, _, err := d.CheckCredentialBreaker(task.ID, cred.ID, now.Add(48*time.Hour)); err != nil || allowed {
+		t.Fatalf("breaker after late success: allowed=%t err=%v", allowed, err)
+	}
 }
 
 func TestVerifyCredentialInSourceText(t *testing.T) {
@@ -546,8 +556,12 @@ func TestFootholdCredentialArchiveRestore(t *testing.T) {
 			if legacy || orphan {
 				delete(snapshot.Tables, "task_footholds")
 				delete(snapshot.Tables, "task_credentials")
+				delete(snapshot.Tables, "credential_attempts")
+				delete(snapshot.Tables, "credential_attempt_reservations")
 				delete(snapshot.DataCounts, "task_footholds")
 				delete(snapshot.DataCounts, "task_credentials")
+				delete(snapshot.DataCounts, "credential_attempts")
+				delete(snapshot.DataCounts, "credential_attempt_reservations")
 			}
 			if orphan {
 				other, otherAssetID := newFootholdCredentialTestTask(t, d, "unrelated-archive-ledger")

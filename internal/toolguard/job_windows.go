@@ -4,11 +4,14 @@ package toolguard
 
 import (
 	"fmt"
+	"os/exec"
 	"sync"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
+
+func prepareCommand(*exec.Cmd) {}
 
 func detectCapabilities() Capabilities {
 	handle, err := windows.CreateJobObject(nil, nil)

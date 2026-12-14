@@ -17,8 +17,7 @@ type goalSpec struct {
 	VulnClass string
 }
 
-// launchTask runs the shared post-creation sequence for a task created via ANY
-// path (HTTP createTask 或 orchestration spawn_task),避免两处复制粘贴:
+// launchTask runs the post-creation sequence for a task created via HTTP createTask:
 //  1. seed 根资产,喂给事件驱动 loop;
 //  2. 可选种子意图,worker 免等首轮 planner 直接开跑;
 //  3. 后台异步做目标分解(发「第 0 轮目标拆解」round + LLM 分解步骤 + 逐条 goal,页面可见),
@@ -137,6 +136,11 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 	}
 	defer s.engine.decInflight(t.ID)
 	lifecycle := t.lifecycleSnapshot()
+	if lifecycle.EmergencyStopped {
+		// An emergency stop is a fail-closed latch: no admission path may revive
+		// the task until an operator clears it with an audited reason.
+		return false, fmt.Errorf("任务处于紧急停止状态，禁止重新准入；请先清除紧急停止")
+	}
 	if requirePaused {
 		if isTerminalStatus(lifecycle.Status) {
 			return false, fmt.Errorf("终态任务不能执行继续")
@@ -274,7 +278,7 @@ func (s *Server) reconcileConcurrency() {
 	if enabled {
 		for _, task := range s.m.List() {
 			lifecycle := task.lifecycleSnapshot()
-			if lifecycle.Queued || lifecycle.Paused || s.engine.IsPaused(task.ID) || s.engine.IsDeleting(task.ID) ||
+			if lifecycle.EmergencyStopped || lifecycle.Queued || lifecycle.Paused || s.engine.IsPaused(task.ID) || s.engine.IsDeleting(task.ID) ||
 				isTerminalStatus(lifecycle.Status) || s.engine.ReadyFor(task) || s.engine.ActiveLLMCalls(task.ID) > 0 {
 				continue
 			}
@@ -301,7 +305,7 @@ func (s *Server) reconcileConcurrency() {
 	queued := []queuedTask{}
 	for _, task := range s.m.List() {
 		lifecycle := task.lifecycleSnapshot()
-		if lifecycle.Queued && !isTerminalStatus(lifecycle.Status) {
+		if lifecycle.Queued && !isTerminalStatus(lifecycle.Status) && !lifecycle.EmergencyStopped {
 			queued = append(queued, queuedTask{task: task, lifecycle: lifecycle})
 		}
 	}

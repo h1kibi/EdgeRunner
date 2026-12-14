@@ -1,4 +1,4 @@
-// Command artex-bench aggregates ARTEX L3 benchmark runs into a pass^k /
+// Command edgerunner-bench aggregates EdgeRunner L3 benchmark runs into a pass^k /
 // Pass@k and cost report. It never invokes the scanner or an LLM; feed it one
 // JSON run per attempt from the benchmark harness.
 package main
@@ -43,6 +43,6 @@ func main() {
 }
 
 func fail(err error) {
-	fmt.Fprintln(os.Stderr, "artex-bench:", err)
+	fmt.Fprintln(os.Stderr, "edgerunner-bench:", err)
 	os.Exit(1)
 }

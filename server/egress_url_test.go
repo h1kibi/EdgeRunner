@@ -281,3 +281,54 @@ func TestProxyStaysInPathWhenCaptureOff(t *testing.T) {
 		t.Fatalf("capture on: ProxyAddr = %q, want %q", got, tr.ProxyAddr())
 	}
 }
+
+// The proxy must not gate on the Manager task snapshot: the guard's loader is
+// the current policy source for every request.
+func TestProxyEgressIgnoresStaleTaskProfile(t *testing.T) {
+	guard := egress.NewGuard(8787)
+	guard.SetProgramLoader(func(int64) (db.ProgramProfile, error) {
+		return db.ProgramProfile{Scope: []string{"new.example"}}, nil
+	})
+	m := &Manager{
+		egressGuard: guard,
+		tasks: map[string]*Task{
+			"42": {ID: "42", ProgramProfile: db.ProgramProfile{Scope: []string{"old.example"}}},
+		},
+	}
+	if allowed, reason := m.checkEgressAllowed(42, "new.example", egressReq(t, "http://new.example/")); !allowed {
+		t.Fatalf("current policy rejected the target: %s", reason)
+	}
+	if allowed, _ := m.checkEgressAllowed(42, "old.example", egressReq(t, "http://old.example/")); allowed {
+		t.Fatal("stale task snapshot overrode the current policy")
+	}
+}
+
+// The proxy must apply the task's stored ProgramProfile, not the Manager task
+// snapshot captured when the run was assembled.
+func TestProxyEgressUsesCurrentProgramScope(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("postgres unavailable: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	task, err := m.CreateTaskWithOptions("proxy scope", "goal", db.TaskCreateOptions{
+		EngagementType: db.EngagementSRC,
+		ProgramProfile: db.ProgramProfile{Scope: []string{"old.example"}, RPS: 100},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) })
+	taskID, _ := parseTaskID(task.ID)
+
+	if _, err := m.pg.Exec(`UPDATE tasks SET program_profile=$1::jsonb WHERE id=$2`,
+		`{"scope":["new.example"],"rps":100}`, taskID); err != nil {
+		t.Fatal(err)
+	}
+	if allowed, reason := m.checkEgressAllowed(taskID, "new.example", egressReq(t, "http://new.example/")); !allowed {
+		t.Fatalf("current scope rejected the target: %s", reason)
+	}
+	if allowed, _ := m.checkEgressAllowed(taskID, "old.example", egressReq(t, "http://old.example/")); allowed {
+		t.Fatal("stale task snapshot overrode the current scope")
+	}
+}

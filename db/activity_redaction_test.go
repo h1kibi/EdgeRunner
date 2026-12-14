@@ -205,3 +205,47 @@ func TestCredentialBreakerUsesPolicy(t *testing.T) {
 		t.Fatalf("attempt count = %d err %v", used, err)
 	}
 }
+
+func TestCountSecretMatchesIsScopedAndDisappearsAfterRedaction(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	task, err := d.CreateTask("count-secret-history", "fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(task.ID)
+	other, err := d.CreateTask("count-secret-other", "fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(other.ID)
+	const secret = "count-secret-4f8c2a"
+	for _, item := range []struct {
+		taskID int64
+		expID  int64
+	}{{task.ID, task.ExplorationID}, {other.ID, other.ExplorationID}} {
+		if _, err := d.Exploration(item.expID).AppendActivity(Activity{
+			Kind: "tool_result", Tool: "http_request", Summary: "token " + secret, Detail: secret,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n, err := d.CountActivitySecretMatches(task.ID, secret); err != nil || n != 1 {
+		t.Fatalf("task count = %d err=%v", n, err)
+	}
+	if n, err := d.CountActivitySecretMatches(other.ID, secret); err != nil || n != 1 {
+		t.Fatalf("other count = %d err=%v", n, err)
+	}
+	if _, err := d.RedactActivitySecrets(task.ID, []SecretReplacement{{Find: secret, Replace: "[REDACTED]"}}); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := d.CountActivitySecretMatches(task.ID, secret); err != nil || n != 0 {
+		t.Fatalf("post-redaction count = %d err=%v", n, err)
+	}
+	if n, err := d.CountActivitySecretMatches(other.ID, secret); err != nil || n != 1 {
+		t.Fatalf("other task was touched: count=%d err=%v", n, err)
+	}
+}

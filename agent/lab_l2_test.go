@@ -72,6 +72,16 @@ func TestL2DockerLab(t *testing.T) {
 	mgr := pivot.NewManager(pivot.Config{
 		TaskID: taskID, Guard: guard, HostKeys: pivot.NewHostKeyStore(""),
 		IdleTimeout: time.Hour,
+		// Mirror the server's ledger callback so a closed transport is visible to
+		// capability_path without touching the target-side capability.
+		OnClosed: func(name string, epoch int64, reason string) error {
+			state := "lost"
+			if reason == pivot.CloseReasonIdleTimeout {
+				state = "expired"
+			}
+			_, err := d.UpdateTaskFootholdState(taskID, name, epoch, state, "会话已关闭："+reason)
+			return err
+		},
 	})
 	defer mgr.Shutdown()
 	ts := NewToolSet(nil, "l2")
@@ -81,6 +91,43 @@ func TestL2DockerLab(t *testing.T) {
 	ts.SetEgressGuard(guard)
 
 	openL2Pivot(t, ts, "lab-auto", assetID, token1, "app:80")
+
+	// The internal network is only reachable through the pivot. Record the
+	// capability on its actual channel and verify that closing the local
+	// transport does not close the target-side capability, then recover it by
+	// reopening the same pivot.
+	if _, err := d.UpsertCapabilityEntry(db.CapabilityEntryInput{
+		TaskID: taskID, Capability: "tcp_reach", Subject: "172.31.241.22:22",
+		Privilege: "user", Status: db.CapabilityHeld, EvidenceRefs: []string{"activity:l2"},
+		Channel: "pivot:lab-auto", Preconditions: []string{"channel:lab-auto"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	path, err := d.CapabilityPath(taskID, "172.31.241.22:22", "tcp_reach", 20, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(path.Held) != 1 || path.Held[0].Readiness != db.CapabilityReadinessReady ||
+		path.Held[0].Transport.State != db.CapabilityTransportAvailable {
+		t.Fatalf("live pivot capability = %+v", path.Held)
+	}
+	callL2(t, ts.pivotClose(), map[string]any{"name": "lab-auto"})
+	path, err = d.CapabilityPath(taskID, "172.31.241.22:22", "tcp_reach", 20, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(path.Held) != 1 || path.Held[0].Status != db.CapabilityHeld ||
+		path.Held[0].Readiness != db.CapabilityReadinessTransportClosed {
+		t.Fatalf("closed transport changed the capability: %+v", path.Held)
+	}
+	openL2Pivot(t, ts, "lab-auto", assetID, token1, "app:80")
+	path, err = d.CapabilityPath(taskID, "172.31.241.22:22", "tcp_reach", 20, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(path.Held) != 1 || path.Held[0].Readiness != db.CapabilityReadinessReady {
+		t.Fatalf("reopened pivot did not restore readiness: %+v", path.Held)
+	}
 
 	probe := callL2(t, ts.netProbe(), map[string]any{
 		"targets": []string{"172.31.241.20", "172.31.241.21"},
@@ -271,6 +318,46 @@ func (s *labCredentialService) CredentialAttemptCount(taskID, credID int64, host
 	return s.db.CredentialAttemptCount(taskID, credID, host, port, protocol)
 }
 
+func (s *labCredentialService) CredentialAttemptCountCell(taskID, credID int64, host string, port int, protocol string, key db.CredentialCellKey) (int, error) {
+	return s.db.CredentialAttemptCountCell(taskID, credID, host, port, protocol, key)
+}
+
 func (s *labCredentialService) RecordCredentialOutcome(taskID, credID int64, host string, port int, protocol, status, detail string, now time.Time) error {
 	return s.db.RecordCredentialOutcome(taskID, credID, host, port, protocol, status, detail, now)
+}
+
+func (s *labCredentialService) RecordCredentialOutcomeInZone(taskID, credID int64, host string, port int, protocol, zone, status, detail string, now time.Time) error {
+	return s.db.RecordCredentialOutcomeWithPolicyInZone(taskID, credID, host, port, protocol, zone, status, detail, now, db.DefaultCredentialPolicy)
+}
+
+func (s *labCredentialService) SeedCredentialUntestedInZone(taskID, credID int64, host string, port int, protocol, zone string) error {
+	return s.db.SeedCredentialUntestedInZone(taskID, credID, host, port, protocol, zone)
+}
+
+func (s *labCredentialService) ReserveCredentialAttempt(taskID, credID int64, host string, port int, protocol string, key db.CredentialCellKey, limit int) (db.CredentialAttemptReservation, error) {
+	return s.db.ReserveCredentialAttempt(taskID, credID, host, port, protocol, key, limit)
+}
+
+func (s *labCredentialService) ReleaseCredentialAttempt(taskID, credID, reservationID int64) error {
+	return s.db.ReleaseCredentialAttempt(taskID, credID, reservationID)
+}
+
+func (s *labCredentialService) RecordReservedCredentialOutcomeDetail(taskID, credID, reservationID int64, status, errorKind, detail string, now time.Time, consume bool) error {
+	return s.db.RecordReservedCredentialOutcomeDetail(taskID, credID, reservationID, status, errorKind, detail, now, consume, db.DefaultCredentialPolicy)
+}
+
+func (s *labCredentialService) MarkCredentialAttemptUnsettled(taskID, credID, reservationID int64, detail string) error {
+	return s.db.MarkCredentialAttemptUnsettled(taskID, credID, reservationID, detail)
+}
+
+func (s *labCredentialService) CredentialReservationUnresolved(taskID, credID, reservationID int64) (bool, error) {
+	return s.db.CredentialReservationUnresolved(taskID, credID, reservationID)
+}
+
+func (s *labCredentialService) RecordCredentialOutcomeDetail(taskID, credID int64, host string, port int, protocol string, key db.CredentialCellKey, status, errorKind, detail string, now time.Time) error {
+	return s.db.RecordCredentialOutcomeDetail(taskID, credID, host, port, protocol, key, status, errorKind, detail, now, db.DefaultCredentialPolicy)
+}
+
+func (s *labCredentialService) SeedCredentialUntestedDetail(taskID, credID int64, host string, port int, protocol string, key db.CredentialCellKey) error {
+	return s.db.SeedCredentialUntestedDetail(taskID, credID, host, port, protocol, key)
 }

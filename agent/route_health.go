@@ -2,6 +2,8 @@ package agent
 
 import (
 	"fmt"
+	"os"
+	"strconv"
 	"strings"
 )
 
@@ -54,7 +56,8 @@ func (t *ToolSet) suspendedRouteMessage(routeID int64, effort string, routeAsset
 	}
 	// parked_stagnant：长尾无目标级推进的路线在仍有未测目标时让位。人工路线已在
 	// 上方无条件放行；这里只剩纯自治路线。
-	if health.RunsSinceObjective >= 4 || (health.RunsSinceObjective >= 2 && health.WorkerSecondsSinceObjective >= 5400) {
+	if health.RunsSinceObjective >= parkedStagnantRuns ||
+		(health.RunsSinceObjective >= parkedStagnantFastRuns && health.WorkerSecondsSinceObjective >= int64(parkedStagnantSeconds)) {
 		if t.as == nil || t.taskID <= 0 {
 			return false, "", nil // 无资产视图时无法判断空白目标，放行
 		}
@@ -95,6 +98,23 @@ func (t *ToolSet) suspendedRouteMessage(routeID int64, effort string, routeAsset
 	return false, "", nil
 }
 
-// dryRunSuspensionThreshold is the number of consecutive dry runs after which a
-// pure-autonomous route needs outside evidence to continue.
-const dryRunSuspensionThreshold = 2
+// Route-health thresholds are defaults, not universal truths: operators can tune
+// them per deployment. Human-owned routes remain exempt regardless of values.
+var (
+	dryRunSuspensionThreshold = routeHealthEnvInt("ARTEX_ROUTE_DRY_RUN_THRESHOLD", 2)
+	parkedStagnantRuns        = routeHealthEnvInt("ARTEX_ROUTE_PARK_RUNS", 4)
+	parkedStagnantFastRuns    = routeHealthEnvInt("ARTEX_ROUTE_PARK_FAST_RUNS", 2)
+	parkedStagnantSeconds     = routeHealthEnvInt("ARTEX_ROUTE_PARK_SECONDS", 5400)
+)
+
+func routeHealthEnvInt(key string, fallback int) int {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	value, err := strconv.Atoi(raw)
+	if err != nil || value <= 0 {
+		return fallback
+	}
+	return value
+}

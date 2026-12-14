@@ -87,6 +87,9 @@ WHERE relation.source_task_id=$1 LIMIT 1`, taskID).Scan(&dependent)
 	if _, err := tx.Exec(`DELETE FROM findings WHERE task_id=$1`, taskID); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(`DELETE FROM finding_cases WHERE task_id=$1`, taskID); err != nil {
+		return err
+	}
 	for _, statement := range []struct {
 		query string
 		args  []any
@@ -99,9 +102,17 @@ WHERE relation.source_task_id=$1 LIMIT 1`, taskID).Scan(&dependent)
 		{`DELETE FROM task_footholds WHERE task_id=$1`, []any{taskID}},
 		{`DELETE FROM target_closures WHERE task_id=$1`, []any{taskID}},
 		{`DELETE FROM task_authorized_cidrs WHERE task_id=$1`, []any{taskID}},
+		{`DELETE FROM task_policy_changes WHERE task_id=$1`, []any{taskID}},
 		{`DELETE FROM task_cyberspace_candidates WHERE task_id=$1`, []any{taskID}},
 		{`DELETE FROM task_cyberspace_queries WHERE task_id=$1`, []any{taskID}},
 		{`DELETE FROM task_service_defenses WHERE task_id=$1`, []any{taskID}},
+		{`DELETE FROM task_business_health WHERE task_id=$1`, []any{taskID}},
+		{`DELETE FROM coverage_ledger WHERE task_id=$1`, []any{taskID}},
+		{`DELETE FROM capability_ledger WHERE task_id=$1`, []any{taskID}},
+		{`DELETE FROM task_channels WHERE task_id=$1`, []any{taskID}},
+		{`DELETE FROM application_models WHERE task_id=$1`, []any{taskID}},
+		{`DELETE FROM credential_attempt_reservations WHERE task_id=$1`, []any{taskID}},
+		{`DELETE FROM credential_attempts WHERE task_id=$1`, []any{taskID}},
 		{`DELETE FROM task_credentials WHERE task_id=$1`, []any{taskID}},
 		{`DELETE FROM task_constraints WHERE exploration_id=$1`, []any{expID}},
 		{`DELETE FROM activity WHERE exploration_id=$1`, []any{expID}},
@@ -301,10 +312,34 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 	} else {
 		warnings = append(warnings, warning...)
 	}
-	for _, table := range []string{"task_asset_links", "task_asset_dimensions", "task_footholds", "target_closures", "task_authorized_cidrs", "task_cyberspace_candidates", "task_cyberspace_queries", "task_service_defenses", "task_credentials", "findings"} {
+	for _, table := range []string{"task_asset_links", "task_asset_dimensions", "task_footholds", "target_closures", "task_authorized_cidrs", "task_policy_changes", "task_cyberspace_candidates", "task_cyberspace_queries", "task_service_defenses", "task_business_health", "coverage_ledger", "capability_ledger", "task_credentials", "credential_attempts", "credential_attempt_reservations", "task_channels", "application_models", "finding_cases", "findings"} {
 		if err := insertArchiveRows(tx, table, remappedTables[table]); err != nil {
 			return nil, fmt.Errorf("restore %s: %w", table, err)
 		}
+	}
+	if err := insertArchiveRows(tx, "finding_retests", remappedTables["finding_retests"]); err != nil {
+		return nil, fmt.Errorf("restore finding_retests: %w", err)
+	}
+	// A retest that was pending/running when the archive was written has no live
+	// conversation after restore. Keep the history but release the per-finding
+	// active slot so a new retest can be started; the unique partial index makes
+	// restoring it verbatim block every future retest for that finding.
+	if _, err := tx.Exec(`UPDATE finding_retests r
+SET status='stopped', error=CASE WHEN error='' THEN '归档恢复时发现未结束的复测，已置为 stopped' ELSE error END,
+    finished_at=COALESCE(finished_at, now())
+FROM findings f
+WHERE f.id=r.finding_id AND f.task_id=$1 AND r.status IN ('pending','running')`, taskID); err != nil {
+		return nil, fmt.Errorf("settle archived finding_retests: %w", err)
+	}
+	// The archive barrier quiesced every authentication, so a pending
+	// reservation in the package has no live owner. Restore it as unresolved
+	// instead of pretending it is still in flight.
+	if _, err := tx.Exec(`UPDATE credential_attempt_reservations
+SET state=$2, detail=CASE WHEN detail='' THEN $3 ELSE detail END, updated_at=now()
+WHERE task_id=$1 AND state=$4`,
+		taskID, CredentialReservationUnsettled,
+		"归档恢复时发现未结算的认证预留：结果未知，需人工复核", CredentialReservationPending); err != nil {
+		return nil, fmt.Errorf("restore unresolved credential reservations: %w", err)
 	}
 	if err := insertArchiveRows(tx, "finding_followups", remappedTables["finding_followups"]); err != nil {
 		return nil, fmt.Errorf("restore finding_followups: %w", err)
@@ -400,6 +435,40 @@ func firstArchiveRow(raw json.RawMessage) json.RawMessage {
 	return rows[0]
 }
 
+func archiveRowString(row map[string]any, key string) string {
+	value, ok := row[key]
+	if !ok || value == nil {
+		return ""
+	}
+	if text, ok := value.(string); ok {
+		return strings.TrimSpace(text)
+	}
+	return strings.TrimSpace(fmt.Sprint(value))
+}
+
+func archiveRowStrings(row map[string]any, key string) []string {
+	value, ok := row[key]
+	if !ok || value == nil {
+		return nil
+	}
+	switch list := value.(type) {
+	case []string:
+		return normalizeLedgerEvidenceRefs(list)
+	case []any:
+		out := make([]string, 0, len(list))
+		for _, item := range list {
+			if text, ok := item.(string); ok {
+				out = append(out, text)
+			}
+		}
+		return normalizeLedgerEvidenceRefs(out)
+	case string:
+		return normalizeLedgerEvidenceRefs([]string{list})
+	default:
+		return nil
+	}
+}
+
 func decodeArchiveRows(raw json.RawMessage) ([]map[string]any, error) {
 	if len(raw) == 0 {
 		return nil, nil
@@ -466,6 +535,88 @@ func insertArchiveRows(tx *sql.Tx, table string, raw json.RawMessage) error {
 			return err
 		}
 	}
+	if table == "capability_ledger" && len(raw) > 0 {
+		var rows []map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &rows); err != nil {
+			return err
+		}
+		for _, row := range rows {
+			if len(row["channel"]) == 0 || string(row["channel"]) == "null" || string(row["channel"]) == `""` {
+				row["channel"] = json.RawMessage(`"unknown"`)
+			}
+			if len(row["instance"]) == 0 || string(row["instance"]) == "null" {
+				row["instance"] = json.RawMessage(`""`)
+			}
+			if len(row["preconditions"]) == 0 || string(row["preconditions"]) == "null" {
+				row["preconditions"] = json.RawMessage(`[]`)
+			}
+		}
+		var err error
+		raw, err = json.Marshal(rows)
+		if err != nil {
+			return err
+		}
+	}
+	if table == "task_channels" && len(raw) > 0 {
+		// Released archives may contain rows that differ only by name casing.
+		// Modern schema uses a case-insensitive unique identity, so two such rows
+		// cannot both exist. Renaming one during restore would silently change the
+		// name other records use to refer to a target-side resource, so stop and
+		// return every conflicting row for manual resolution instead.
+		var rows []map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &rows); err != nil {
+			return err
+		}
+		type channelRow struct {
+			taskID int64
+			kind   string
+			name   string
+			id     int64
+		}
+		seen := make(map[string]channelRow, len(rows))
+		var conflicts []string
+		for _, row := range rows {
+			var item channelRow
+			if len(row["task_id"]) > 0 {
+				_ = json.Unmarshal(row["task_id"], &item.taskID)
+			}
+			if len(row["kind"]) > 0 {
+				_ = json.Unmarshal(row["kind"], &item.kind)
+			}
+			if len(row["name"]) > 0 {
+				_ = json.Unmarshal(row["name"], &item.name)
+			}
+			if len(row["id"]) > 0 {
+				_ = json.Unmarshal(row["id"], &item.id)
+			}
+			identity := fmt.Sprintf("%d\x00%s\x00%s", item.taskID, item.kind, strings.ToLower(item.name))
+			if previous, exists := seen[identity]; exists {
+				conflicts = append(conflicts, fmt.Sprintf("task=%d kind=%s name=%q（id=%d）与 name=%q（id=%d）",
+					item.taskID, item.kind, previous.name, previous.id, item.name, item.id))
+				continue
+			}
+			seen[identity] = item
+		}
+		if len(conflicts) > 0 {
+			return fmt.Errorf("%w：%s；恢复会改变清理台账名称引用，已停止。请人工合并或改名后重新导出归档",
+				ErrTaskArchiveChannelConflict, strings.Join(conflicts, "；"))
+		}
+		// owner / cleanup_blocked_reason were added after the first archive
+		// format. json_populate_recordset writes NULL for absent columns and
+		// bypasses their NOT NULL defaults, so backfill released archives.
+		for _, row := range rows {
+			for _, field := range []string{"owner", "cleanup_blocked_reason"} {
+				if len(row[field]) == 0 || string(row[field]) == "null" {
+					row[field] = json.RawMessage(`""`)
+				}
+			}
+		}
+		var err error
+		raw, err = json.Marshal(rows)
+		if err != nil {
+			return err
+		}
+	}
 	if (table == "side_question_sessions" || table == "side_question_requests") && len(raw) > 0 {
 		var rows []map[string]json.RawMessage
 		if err := json.Unmarshal(raw, &rows); err != nil {
@@ -488,10 +639,11 @@ func insertArchiveRows(tx *sql.Tx, table string, raw json.RawMessage) error {
 	}
 	allowed := map[string]bool{
 		"exploration_nodes": true, "exploration_edges": true, "exploration_anchors": true,
-		"task_constraints": true, "activity": true, "task_asset_links": true, "task_asset_dimensions": true, "findings": true,
+		"task_constraints": true, "activity": true, "task_asset_links": true, "task_asset_dimensions": true, "finding_cases": true, "findings": true, "finding_retests": true,
 		"llm_records": true, "llm_usage": true, "skill_usage": true, "tool_usage": true,
 		"side_question_sessions": true, "side_question_requests": true,
-		"task_footholds": true, "target_closures": true, "task_authorized_cidrs": true, "task_cyberspace_candidates": true, "task_cyberspace_queries": true, "task_service_defenses": true, "task_credentials": true,
+		"task_footholds": true, "target_closures": true, "task_authorized_cidrs": true, "task_policy_changes": true, "task_cyberspace_candidates": true, "task_cyberspace_queries": true, "task_service_defenses": true, "task_business_health": true, "coverage_ledger": true, "capability_ledger": true, "task_channels": true, "application_models": true, "task_credentials": true,
+		"credential_attempts": true, "credential_attempt_reservations": true,
 		"finding_followups": true,
 	}
 	if !allowed[table] {
@@ -499,6 +651,24 @@ func insertArchiveRows(tx *sql.Tx, table string, raw json.RawMessage) error {
 	}
 	if rawRowCount(raw) == 0 {
 		return nil
+	}
+	if table == "coverage_ledger" || table == "capability_ledger" {
+		rows, err := decodeArchiveRows(raw)
+		if err != nil {
+			return err
+		}
+		for _, row := range rows {
+			status := archiveRowString(row, "status")
+			refs := archiveRowStrings(row, "evidence_refs")
+			reason := archiveRowString(row, "reason")
+			if table == "coverage_ledger" {
+				if err := validateCoverageEvidence(status, refs, reason); err != nil {
+					return fmt.Errorf("archive %s row: %w", table, err)
+				}
+			} else if err := validateCapabilityEvidence(status, refs, reason); err != nil {
+				return fmt.Errorf("archive %s row: %w", table, err)
+			}
+		}
 	}
 	_, err := tx.Exec(`INSERT INTO `+table+` SELECT * FROM json_populate_recordset(NULL::`+table+`,$1::json)`, string(raw))
 	return err

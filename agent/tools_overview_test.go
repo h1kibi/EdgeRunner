@@ -510,3 +510,277 @@ func TestVariantFingerprintIgnoresGenericServers(t *testing.T) {
 		t.Fatalf("service name fallback produced fingerprint %q", fp)
 	}
 }
+
+func TestPlannerOverviewFallsBackToMinimalProjection(t *testing.T) {
+	d := testDB(t)
+	t.Cleanup(func() { d.Close() })
+	task, err := d.CreateTask("oversized protected field", strings.Repeat("超长目标", 20000), nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.DeleteTask(task.ID) })
+	ts := NewToolSet(d.Exploration(task.ExplorationID), "planner")
+	ts.SetTaskID(task.ID)
+	ts.SetEvidenceHealth(func(int64) (db.FindingEvidenceHealth, error) {
+		return db.FindingEvidenceHealth{Total: 2, Matched: 1, Unmatched: 1}, nil
+	})
+	out := ts.plannerOverviewData()
+	if size := overviewJSONSize(out); size > plannerOverviewMaxBytes {
+		t.Fatalf("minimal projection = %d bytes, budget = %d", size, plannerOverviewMaxBytes)
+	}
+	evidence, ok := out["evidence_health"].(map[string]any)
+	if !ok || evidence["total"] != 2 || evidence["query"] != "list_findings" {
+		t.Fatalf("minimal evidence health = %#v", out["evidence_health"])
+	}
+	evidenceCounts, _ := evidence["counts"].(map[string]int)
+	if evidenceCounts["unmatched"] != 1 {
+		t.Fatalf("minimal evidence counts = %#v", evidenceCounts)
+	}
+	projection, ok := out["projection"].(map[string]any)
+	if !ok || projection["mode"] != "minimal" || projection["truncated"] != true || projection["reason"] == "" {
+		t.Fatalf("projection marker = %#v", out["projection"])
+	}
+	taskBlock, ok := out["task"].(map[string]any)
+	if !ok {
+		t.Fatalf("task block = %#v", out["task"])
+	}
+	goal, _ := taskBlock["goal"].(string)
+	if len([]rune(goal)) > 301 {
+		t.Fatalf("minimal goal length = %d runes", len([]rune(goal)))
+	}
+}
+
+// 当受保护的身份列表本身超过预算时，最终投影必须保留每个目标的标识与总数，
+// 避免退化成只剩任务 ID 的不可枚举投影。
+func TestMinimalPlannerOverviewCompactsIdentitiesUnderBudget(t *testing.T) {
+	d := testDB(t)
+	t.Cleanup(func() { d.Close() })
+	task, err := d.CreateTask("oversized identity lists", strings.Repeat("超长目标", 20000), nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.DeleteTask(task.ID) })
+	store := d.Exploration(task.ExplorationID)
+
+	const goalCount = 100
+	for i := range goalCount {
+		if _, err := store.AddNode(db.KindGoal, map[string]any{
+			"text": strings.Repeat("量化验收目标", 40), "index": i,
+		}, 5, "open", "human", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const hintCount = 50
+	for range hintCount {
+		if _, err := store.AddNode(db.KindHint, map[string]any{"text": strings.Repeat("人工提示", 20)}, 5, "active", "human", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const openCount = 30
+	for range openCount {
+		if _, _, err := store.AddIntentWithEdges(map[string]any{
+			"summary": strings.Repeat("待探索方向", 40), "effort": "standard",
+		}, 5, nil, "planner", 0, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const runningCount = 300
+	for range runningCount {
+		id, _, err := store.AddIntentWithEdges(map[string]any{
+			"summary": strings.Repeat("运行中的验证", 40), "effort": "standard",
+		}, 5, nil, "planner", 0, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.SetIntentState(id, "running"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ts := NewToolSet(store, "planner")
+	ts.SetTaskID(task.ID)
+	out := ts.plannerOverviewData()
+	if size := overviewJSONSize(out); size > plannerOverviewMaxBytes {
+		t.Fatalf("minimal projection = %d bytes, budget = %d", size, plannerOverviewMaxBytes)
+	}
+	projection, _ := out["projection"].(map[string]any)
+	if projection["mode"] != "minimal" {
+		t.Fatalf("projection mode = %#v, want minimal", projection["mode"])
+	}
+	identities, ok := out["identities"].(map[string]any)
+	if !ok {
+		t.Fatalf("fallback lost the identity lists: %#v", out)
+	}
+	for key, want := range map[string]int{
+		"goals": goalCount, "hints": hintCount,
+		"open_intents": openCount, "running_intents": runningCount,
+	} {
+		list, _ := identities[key].([]int64)
+		if len(list) != want {
+			t.Fatalf("%s identities = %d, want %d", key, len(list), want)
+		}
+	}
+	counts, _ := out["counts"].(map[string]any)
+	if counts["goals_total"] != goalCount || counts["hints_total"] != hintCount ||
+		counts["open_intents_total"] != openCount || counts["running_intents_total"] != runningCount {
+		t.Fatalf("fallback counts = %#v", counts)
+	}
+	queries, _ := out["queries"].(map[string]string)
+	if queries["goals"] != "list_goals" || queries["hints"] != "node_detail" {
+		t.Fatalf("fallback queries = %#v", queries)
+	}
+}
+
+// 连标识都无法放进预算时必须给出明确错误，不能返回看似完整的最小投影。
+func TestMinimalPlannerOverviewReportsExplicitBudgetError(t *testing.T) {
+	full := map[string]any{
+		"task": map[string]any{"id": int64(7), "status": "running", "goal": strings.Repeat("超长目标", 100)},
+	}
+	for _, key := range []string{"goals", "hints", "open_intents", "running_intents"} {
+		items := make([]map[string]any, 0, 500)
+		for i := range 500 {
+			items = append(items, map[string]any{"id": int64(i + 1), "state": "open", "text": "x"})
+		}
+		full[key] = items
+	}
+	const budget = 1024
+	out := minimalPlannerOverview(full, budget)
+	if size := overviewJSONSize(out); size > budget {
+		t.Fatalf("error projection = %d bytes, budget = %d", size, budget)
+	}
+	projection, _ := out["projection"].(map[string]any)
+	if projection["mode"] != "error" || projection["error"] == "" {
+		t.Fatalf("projection = %#v, want an explicit error", projection)
+	}
+	task, _ := out["task"].(map[string]any)
+	if task["id"] != int64(7) {
+		t.Fatalf("error projection lost the task id: %#v", task)
+	}
+}
+
+// 最小投影仍须保留开放与运行意图的标识、提示总数和按标识枚举的查询入口。
+func TestMinimalPlannerOverviewKeepsIdentitiesAndQueries(t *testing.T) {
+	d := testDB(t)
+	t.Cleanup(func() { d.Close() })
+	task, err := d.CreateTask("minimal identities", strings.Repeat("超长目标", 20000), nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.DeleteTask(task.ID) })
+	store := d.Exploration(task.ExplorationID)
+
+	openID, _, err := store.AddIntentWithEdges(map[string]any{"summary": "验证对象归属"}, 5, nil, "planner", 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runningID, _, err := store.AddIntentWithEdges(map[string]any{"summary": strings.Repeat("运行中的横向验证", 40)}, 5, nil, "planner", 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetIntentState(runningID, "running"); err != nil {
+		t.Fatal(err)
+	}
+	const hintCount = 12
+	for range hintCount {
+		if _, err := store.AddNode(db.KindHint, map[string]any{"text": strings.Repeat("人工提示", 20)}, 5, "active", "human", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ts := NewToolSet(store, "planner")
+	ts.SetTaskID(task.ID)
+	out := ts.plannerOverviewData()
+	if size := overviewJSONSize(out); size > plannerOverviewMaxBytes {
+		t.Fatalf("minimal projection = %d bytes, budget = %d", size, plannerOverviewMaxBytes)
+	}
+	projection, _ := out["projection"].(map[string]any)
+	if projection["mode"] != "minimal" {
+		t.Fatalf("projection mode = %#v", projection["mode"])
+	}
+	open, _ := out["open_intents"].([]map[string]any)
+	if len(open) != 1 || open[0]["id"] != openID {
+		t.Fatalf("minimal open_intents = %#v", out["open_intents"])
+	}
+	running, _ := out["running_intents"].([]map[string]any)
+	if len(running) != 1 || running[0]["id"] != runningID {
+		t.Fatalf("minimal running_intents = %#v", out["running_intents"])
+	}
+	counts, _ := out["counts"].(map[string]any)
+	if counts["hints_total"] != hintCount || counts["hints_truncated"] != true {
+		t.Fatalf("minimal hint counts = %#v", out["counts"])
+	}
+	if counts["open_intents_total"] != 1 || counts["running_intents_total"] != 1 {
+		t.Fatalf("minimal intent totals = %#v", out["counts"])
+	}
+	queries, _ := out["queries"].(map[string]string)
+	for _, key := range []string{"goals", "hints", "open_intents", "running_intents", "findings"} {
+		if queries[key] == "" {
+			t.Fatalf("minimal projection has no query entry for %q: %#v", key, out["queries"])
+		}
+	}
+	if queries["findings"] != "list_findings" {
+		t.Fatalf("findings query = %q, want list_findings", queries["findings"])
+	}
+}
+
+func TestPlannerOverviewShowsEvidenceGaps(t *testing.T) {
+	d := testDB(t)
+	t.Cleanup(func() { d.Close() })
+	task, err := d.CreateTask("evidence projection", "fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.DeleteTask(task.ID) })
+	ts := NewToolSet(d.Exploration(task.ExplorationID), "planner")
+	ts.SetTaskID(task.ID)
+	ts.SetEvidenceHealth(func(taskID int64) (db.FindingEvidenceHealth, error) {
+		if taskID != task.ID {
+			t.Fatalf("task id = %d, want %d", taskID, task.ID)
+		}
+		return db.FindingEvidenceHealth{Total: 3, Matched: 1, Unmatched: 2}, nil
+	})
+	out := ts.plannerOverviewData()
+	block, ok := out["evidence_health"].(map[string]any)
+	if !ok || block["query"] != "list_findings" || block["total"] != 3 {
+		t.Fatalf("evidence health block = %#v", out["evidence_health"])
+	}
+	counts, _ := block["counts"].(map[string]int)
+	if counts["matched"] != 1 || counts["unmatched"] != 2 || counts["not_assessed"] != 0 {
+		t.Fatalf("evidence counts = %#v", counts)
+	}
+	if gap, _ := block["gap"].(string); !strings.Contains(gap, "未在原文中命中") {
+		t.Fatalf("evidence gap = %q", gap)
+	}
+
+	ts.SetEvidenceHealth(func(int64) (db.FindingEvidenceHealth, error) {
+		return db.FindingEvidenceHealth{}, fmt.Errorf("quote ledger unavailable")
+	})
+	out = ts.plannerOverviewData()
+	failed, _ := out["evidence_health"].(map[string]any)
+	if failed["status"] != "query_failed" || failed["query"] != "list_findings" {
+		t.Fatalf("failed evidence block = %#v", failed)
+	}
+}
+
+func TestPlannerOverviewBudgetOverrideClamps(t *testing.T) {
+	ts := NewToolSet(nil, "")
+	if got := ts.plannerOverviewLimit(); got != plannerOverviewMaxBytes {
+		t.Fatalf("default budget = %d", got)
+	}
+	ts.SetPlannerOverviewBudget(4096)
+	if got := ts.plannerOverviewLimit(); got != 4096 {
+		t.Fatalf("override budget = %d", got)
+	}
+	ts.SetPlannerOverviewBudget(1)
+	if got := ts.plannerOverviewLimit(); got != 2048 {
+		t.Fatalf("low clamp = %d", got)
+	}
+	ts.SetPlannerOverviewBudget(999999)
+	if got := ts.plannerOverviewLimit(); got != 131072 {
+		t.Fatalf("high clamp = %d", got)
+	}
+	ts.SetPlannerOverviewBudget(0)
+	if got := ts.plannerOverviewLimit(); got != plannerOverviewMaxBytes {
+		t.Fatalf("reset budget = %d", got)
+	}
+}

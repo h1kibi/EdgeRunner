@@ -2,6 +2,8 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -108,8 +110,14 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 			out := intercept.RedactSecrets(blocksText(ev.ToolResult.Content))
 			lastTool.done(ev.ToolResult.ToolUseID)
 			auditTrace.Complete(ev.ToolResult.ToolUseID, out, ev.ToolResult.IsError)
-			rec(db.Activity{Kind: "tool_result", Tool: toolNames[ev.ToolResult.ToolUseID], ToolUseID: ev.ToolResult.ToolUseID,
-				IsError: ev.ToolResult.IsError, Summary: firstLine(out, 200), Detail: out})
+			activity := db.Activity{Kind: "tool_result", Tool: toolNames[ev.ToolResult.ToolUseID], ToolUseID: ev.ToolResult.ToolUseID,
+				IsError: ev.ToolResult.IsError, Summary: firstLine(out, 200), Detail: out}
+			if ev.ToolResult.IsError {
+				if meta, err := json.Marshal(map[string]any{"error_kind": classifyToolError(out)}); err == nil {
+					activity.Metadata = meta
+				}
+			}
+			rec(activity)
 		case harness.KindText:
 			addDelta("text", ev.Text)
 		case harness.KindThinking:
@@ -209,6 +217,116 @@ func firstLine(s string, max int) string {
 		s = string([]rune(s)[:max]) + "…"
 	}
 	return s
+}
+
+// policyDenialMarkers are the one-line refusals that mean EdgeRunner stopped the
+// call, so the target was never reached. They are matched case-insensitively
+// against the whole rendered result:
+//   - "artex 平台管控" — guard.systemBlockMessage, the prefix of every PreToolUse
+//     block (intercept rules, read-only mode, ProgramProfile allowlist/approval,
+//     business-health pause, emergency stop, cancellation);
+//   - "出站检查" — the egress guard's refusal as every tool prefixes it
+//     ("出站检查拒绝：…", "目标未通过出站检查…");
+//   - "programprofile", "只读模式", "业务健康存在未复核异常", "未配置审批通道",
+//     "紧急停止" — the same gates stated in the reason text, and "ProgramProfile"
+//     as older summaries recorded it.
+//
+// "业务健康" alone is deliberately not a marker: business_health reports its own
+// ledger failures, and those are tool errors, not policy refusals.
+var policyDenialMarkers = []string{
+	"平台管控",
+	"出站检查",
+	"programprofile",
+	"只读模式",
+	"业务健康存在未复核异常",
+	"未配置审批通道",
+	"紧急停止",
+}
+
+// classifyToolError assigns one vocabulary kind (db.ToolError*) to a failed tool
+// result so the health endpoint can separate target denial, missing permission,
+// reachability, parameter mistakes, platform refusals and tool defects instead
+// of treating every error as target resistance.
+//
+// Branch order: a platform refusal first (that call never reached the target, so
+// no status or body evidence can override it), then the structured HTTP status
+// when the result carries http_request's own "HTTP <code>" line, then text
+// fallback. The status wins over body text so a page whose body merely mentions
+// "403" or "timeout" is not reclassified; a status not listed there is unknown
+// rather than body-derived. The caller (captureRunSession) only receives the
+// rendered tool result, not a status field, and the brief forbids changing tool
+// return shapes to expose one, so the status line is the structured source.
+func classifyToolError(text string) string {
+	lower := strings.ToLower(strings.TrimSpace(text))
+	for _, marker := range policyDenialMarkers {
+		if strings.Contains(lower, marker) {
+			return db.ToolErrorPolicyDenied
+		}
+	}
+	if code := toolResultHTTPStatus(text); code != 0 {
+		switch {
+		case code == 401:
+			return db.ToolErrorAuthRejected
+		case code == 403:
+			return db.ToolErrorPermissionDenied
+		case code == 404:
+			return db.ToolErrorNotFound
+		case code == 429:
+			return db.ToolErrorTargetDenied
+		case code >= 500 && code <= 599:
+			return db.ToolErrorDefect
+		default:
+			return db.ToolErrorUnknown
+		}
+	}
+	switch {
+	case lower == "":
+		return db.ToolErrorUnknown
+	case strings.Contains(lower, "context deadline exceeded") || strings.Contains(lower, "timeout") ||
+		strings.Contains(lower, "timed out"):
+		return db.ToolErrorTimeout
+	case strings.Contains(lower, "connection refused") || strings.Contains(lower, "no such host") ||
+		strings.Contains(lower, "network is unreachable") || strings.Contains(lower, "i/o timeout"):
+		return db.ToolErrorTransport
+	case strings.Contains(lower, "invalid json") || strings.Contains(lower, "参数不是合法") ||
+		strings.Contains(lower, "不是合法 json") ||
+		strings.Contains(lower, "bad json") || strings.Contains(lower, "缺少必填") ||
+		strings.Contains(lower, "invalid argument") || strings.Contains(lower, "必须为"):
+		return db.ToolErrorParameter
+	case strings.Contains(lower, "404") || strings.Contains(lower, "not found"):
+		return db.ToolErrorNotFound
+	case strings.Contains(lower, "401") || strings.Contains(lower, "unauthorized"):
+		return db.ToolErrorAuthRejected
+	case strings.Contains(lower, "permission denied") || strings.Contains(lower, "forbidden") ||
+		strings.Contains(lower, "403"):
+		return db.ToolErrorPermissionDenied
+	case strings.Contains(lower, "429") || strings.Contains(lower, "too many requests") ||
+		strings.Contains(lower, "rate limit"):
+		return db.ToolErrorTargetDenied
+	case strings.Contains(lower, "panic") || strings.Contains(lower, "nil pointer") ||
+		strings.Contains(lower, "工具缺陷") || strings.Contains(lower, "tool defect") ||
+		strings.Contains(lower, "internal error"):
+		return db.ToolErrorDefect
+	default:
+		return db.ToolErrorUnknown
+	}
+}
+
+// toolResultHTTPStatus reads the status line http_request writes as its first
+// line ("HTTP <code> <text>"). A result without that line has no structured
+// status and gets text classification instead.
+func toolResultHTTPStatus(text string) int {
+	line, _, _ := strings.Cut(text, "\n")
+	line = strings.TrimSpace(line)
+	const prefix = "HTTP "
+	if !strings.HasPrefix(line, prefix) || len(line) < len(prefix)+3 {
+		return 0
+	}
+	code, err := strconv.Atoi(line[len(prefix) : len(prefix)+3])
+	if err != nil || code < 100 || code > 599 {
+		return 0
+	}
+	return code
 }
 
 // Preserve the recorded session's visible messages, excluding thinking blocks.

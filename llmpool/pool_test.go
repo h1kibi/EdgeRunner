@@ -178,8 +178,8 @@ func TestBackoffLadderGrows(t *testing.T) {
 		}
 		prev = d
 	}
-	if prev < 25*time.Minute {
-		t.Fatalf("ladder tops out at %v, want ~30m", prev)
+	if prev < 9*time.Minute || prev > 11*time.Minute {
+		t.Fatalf("ladder tops out at %v, want ~10m", prev)
 	}
 }
 

@@ -15,10 +15,34 @@ import (
 const maxBatchControlIDs = 100
 
 type taskControlResult struct {
-	ID     string `json:"id"`
-	Paused bool   `json:"paused"`
-	Queued bool   `json:"queued"`
-	Status string `json:"status"`
+	ID                string            `json:"id"`
+	Paused            bool              `json:"paused"`
+	Queued            bool              `json:"queued"`
+	Status            string            `json:"status"`
+	FinishReason      string            `json:"finish_reason,omitempty"`
+	EmergencyStopped  bool              `json:"emergency_stopped,omitempty"`
+	RestartProtected  bool              `json:"restart_protected,omitempty"`
+	Cleanup           []taskCleanupItem `json:"cleanup,omitempty"`
+	CleanupIncomplete bool              `json:"cleanup_incomplete,omitempty"`
+	CleanupError      string            `json:"cleanup_error,omitempty"`
+	// StopError reports a partial stop: the latch and cancellation succeeded,
+	// but at least one persistence, inventory, or audit step did not. The
+	// response still carries the structured state so the UI can show what is
+	// running and what remains to clean up.
+	StopError string `json:"stop_error,omitempty"`
+}
+
+// taskCleanupItem is one target-side resource that still needs confirmation after
+// an emergency stop. It is a pointer to the channel row, not a claim that the
+// resource is gone.
+type taskCleanupItem struct {
+	Kind                 string `json:"kind"`
+	Name                 string `json:"name"`
+	State                string `json:"state"`
+	Location             string `json:"location,omitempty"`
+	Note                 string `json:"cleanup_note,omitempty"`
+	Owner                string `json:"owner,omitempty"`
+	CleanupBlockedReason string `json:"cleanup_blocked_reason,omitempty"`
 }
 
 type intentControlResult struct {

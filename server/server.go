@@ -37,12 +37,18 @@ import (
 // Defaults to "dev" for local builds. Exposed to the frontend via GET /api/health.
 var BuildVersion = "dev"
 
-// Server exposes the ARTEX backend over a JSON HTTP API for the shadcn/ui
+// Server exposes the EdgeRunner backend over a JSON HTTP API for the shadcn/ui
 // frontend.
 type Server struct {
 	m      *Manager
 	engine *Engine
 	ctx    context.Context
+	// toolReg is the startup domain-tool registry. Diagnostic endpoints read it
+	// instead of rebuilding every tool on each request.
+	toolReg map[string]actool.CoreTool
+	// customToolEgress is a test seam for servers without a Manager. Production
+	// always uses m.checkEgressAllowed; a nil Manager with no checker fails closed.
+	customToolEgress func(taskID int64, host string, req *http.Request) (bool, string)
 
 	skillDir string // root directory for skill subdirectories
 	jwtKey   []byte // HS256 signing key loaded from / generated into dataDir/jwt.key
@@ -196,6 +202,19 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	// Wire DB-stored prompt templates into the agents (新版方案 §3.3 / §5a). With no
 	// override row, agents keep their built-in defaults — behavior is unchanged.
 	if m.pg != nil {
+		// Historical findings predate finding_cases; group them once at boot so
+		// the UI does not present them as permanently ungrouped. The work is
+		// bounded and idempotent (case_id IS NULL).
+		go func() {
+			n, err := m.pg.BackfillFindingCases(context.Background(), 5000)
+			if err != nil {
+				log.Printf("[finding_cases] 历史归组未完成: %v", err)
+				return
+			}
+			if n > 0 {
+				log.Printf("[finding_cases] 已为 %d 条历史发现建立根因归组", n)
+			}
+		}()
 		// Evidence refs are validated at the write boundary: traffic ids must exist
 		// in the local recorder; artifact/activity refs are structural plus
 		// task-scoped checks inside the agent layer.
@@ -265,6 +284,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		}
 		wireAgentAugment(m.pg, s.skillDir, s.hostTools) // 可见 skills/MCP + 流量/编排 host 工具装配进 agent 工具集
 		domainReg := buildDomainRegWithManager(m)
+		s.toolReg = domainReg
 		wireTools(m.pg, domainReg, m) // 内置工具表：按 agent 过滤 + 覆盖描述/schema + 注入默认值
 		seedPrompts(m.pg)             // 内置 agent 默认提示词正文播种进 agent_prompts(仅空时)
 		s.seedOrchestrationTools()    // P2 跨任务编排工具 seed 进 tools 表(可按 agent 绑定)
@@ -274,6 +294,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		go s.evidenceStore().RunGC(s.ctx)
 		s.seedPythonInterpreter()     // 自定义脚本工具:开机检测 python 解释器入库(仅空时)
 		go newScheduler(s).Run(s.ctx) // P3 触发器调度(定时/finding/目标事件),仅自定义 agent
+		go s.runCredentialReviewSweep(s.ctx)
 		// 漏洞 IM 推送投递引擎。与 Scheduler 并列但独立：推送的实时性要求(3s)
 		// 与触发器的业务节奏不同，且两者失败互不牵连——推送卡住不该影响 agent 触发。
 		go newNotifier(s).Run(s.ctx)
@@ -530,6 +551,7 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 	s.chatAgent.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	s.chatAgent.SetWebSearch(s.m.WebSearchOpts())
 	s.chatAgent.SetGuard(s.chatGuard())
+	s.chatAgent.SetGuardResolver(s.chatGuardForContext)
 	s.chatAgent.SetNonStreaming(nonStreamingResolver(cfg))
 	s.chatAgent.SetMaxTokens(maxTokensResolver(cfg))
 	s.chatAgent.SetNoaEnabled(s.m.NoaCompactionEnabled) // 实验功能:noa 上下文压缩(每 run 读)
@@ -671,6 +693,7 @@ func (s *Server) chatAgentForProfile(id int64) *agent.ChatAgent {
 	ca.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	ca.SetWebSearch(s.m.WebSearchOpts())
 	ca.SetGuard(s.chatGuard())
+	ca.SetGuardResolver(s.chatGuardForContext)
 	ca.SetNonStreaming(nonStreamingResolver(cfg))
 	ca.SetMaxTokens(maxTokensResolver(cfg))
 	ca.SetNoaEnabled(s.m.NoaCompactionEnabled) // 实验功能:noa 上下文压缩(每 run 读)
@@ -760,6 +783,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/tasks/{id}/coverage-graph", s.taskCoverageGraph)
 	mux.HandleFunc("GET /api/tasks/{id}/routes", s.taskRoutes)
 	mux.HandleFunc("GET /api/tasks/{id}/information", s.taskInformation)
+	mux.HandleFunc("POST /api/tasks/{id}/observation-reviews/clear", s.clearObservationReviews)
 	mux.HandleFunc("GET /api/tasks/{id}/evidence", s.taskEvidence)
 	mux.HandleFunc("GET /api/tasks/{id}/asset-refs", s.taskAssetRefs)
 	mux.HandleFunc("POST /api/tasks/{id}/assets", s.attachTaskAssets)
@@ -770,6 +794,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/tasks/{id}/credentials", s.getTaskCredentials)
 	mux.HandleFunc("POST /api/tasks/{id}/credentials", s.createTaskCredential)
 	mux.HandleFunc("DELETE /api/tasks/{id}/credentials/{cid}", s.deleteTaskCredential)
+	mux.HandleFunc("POST /api/tasks/{id}/credentials/{cid}/reservations/{rid}/resolve", s.resolveCredentialAttemptReservation)
 
 	// 工作空间文件管理器（针对 workDir）
 	mux.HandleFunc("GET /api/workspace/list", s.wsList)
@@ -781,6 +806,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/workspace/upload", s.wsUpload)
 	mux.HandleFunc("GET /api/tasks/{id}/authorized-cidrs", s.taskAuthorizedCIDRs)
 	mux.HandleFunc("PUT /api/tasks/{id}/authorized-cidrs", s.setTaskAuthorizedCIDRs)
+	mux.HandleFunc("GET /api/tasks/{id}/program-profile", s.taskProgramProfile)
+	mux.HandleFunc("PUT /api/tasks/{id}/program-profile", s.setTaskProgramProfile)
+	mux.HandleFunc("GET /api/tasks/{id}/policy-changes", s.taskPolicyChanges)
+	mux.HandleFunc("GET /api/tasks/{id}/channels", s.taskChannels)
+	mux.HandleFunc("GET /api/tasks/{id}/cleanup", s.taskCleanup)
+	mux.HandleFunc("POST /api/tasks/{id}/channels", s.upsertTaskChannel)
+	mux.HandleFunc("POST /api/tasks/{id}/channels/state", s.setTaskChannelState)
 	mux.HandleFunc("GET /api/tasks/{id}/cyberspace/status", s.cyberspaceStatus)
 	mux.HandleFunc("POST /api/tasks/{id}/cyberspace/search", s.cyberspaceSearch)
 	mux.HandleFunc("GET /api/tasks/{id}/cyberspace/candidates", s.cyberspaceListCandidates)
@@ -804,6 +836,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/tasks/{id}/intents/{iid}/messages", s.sendWorkerMessage)
 	mux.HandleFunc("POST /api/tasks/{id}/intents/{iid}/rerun", s.rerunIntent)    // 重跑单条 blocked/exhausted/stopped 意图
 	mux.HandleFunc("POST /api/tasks/{id}/intents/rerun-blocked", s.rerunBlocked) // 批量重跑本任务全部 blocked 意图
+	mux.HandleFunc("POST /api/tasks/{id}/intents/{iid}/dependencies/{gid}/confirm", s.confirmIntentDependency)
 	mux.HandleFunc("POST /api/active", s.setActive)
 
 	mux.HandleFunc("GET /api/llm", s.getLLM)
@@ -827,9 +860,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/exploration/frontier", s.frontier)
 	mux.HandleFunc("GET /api/exploration/findings", s.findings)
 	mux.HandleFunc("GET /api/exploration/findings/groups", s.findingGroups)
+	mux.HandleFunc("GET /api/exploration/findings/case-view", s.findingCaseView)
 	mux.HandleFunc("GET /api/exploration/findings/asset-tree", s.findingAssetTree)
 	mux.HandleFunc("GET /api/exploration/findings/stats", s.findingStats)
 	mux.HandleFunc("GET /api/exploration/findings/export", s.findingsExport)
+	mux.HandleFunc("GET /api/exploration/findings/cases", s.listFindingCases)
+	mux.HandleFunc("POST /api/exploration/findings/cases/{id}/members", s.addFindingCaseMember)
+	mux.HandleFunc("DELETE /api/exploration/findings/cases/{id}/members/{findingID}", s.removeFindingCaseMember)
 	s.registerFindingTraffic(mux)
 	mux.HandleFunc("GET /api/exploration/findings/{id}", s.getFinding)
 	mux.HandleFunc("GET /api/exploration/findings/{id}/lineage", s.findingLineage)
@@ -841,6 +878,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/exploration/findings/{id}", s.deleteFinding)
 	mux.HandleFunc("GET /api/exploration/intents", s.intents)
 	mux.HandleFunc("GET /api/exploration/graph", s.explorationGraph)
+	mux.HandleFunc("GET /api/exploration/attack-path", s.attackPath)
 	mux.HandleFunc("GET /api/exploration/nodes", s.explorationNodes)
 	mux.HandleFunc("GET /api/exploration/activity", s.activity)
 	mux.HandleFunc("GET /api/exploration/activity/history", s.activityHistory)
@@ -933,6 +971,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/agents/{key}/visibility", s.pgSetAgentVisibility)
 	// 内置工具目录（描述/参数默认值可改、按 agent 绑定；key 与 handler 在代码层）
 	mux.HandleFunc("GET /api/tools", s.pgListTools)
+	mux.HandleFunc("GET /api/tools/health", s.toolHealth)
 	mux.HandleFunc("PUT /api/tools/{key}", s.pgUpdateTool)
 	mux.HandleFunc("POST /api/tools/custom", s.pgCreateCustomTool)
 	mux.HandleFunc("POST /api/tools/custom/test", s.pgTestCustomTool)
@@ -1198,7 +1237,9 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Action string `json:"action"`
+		Action   string `json:"action"`
+		Operator string `json:"operator,omitempty"`
+		Reason   string `json:"reason,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
@@ -1219,8 +1260,30 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, 200, result)
+	case "emergency_stop":
+		result, err := s.emergencyStopTask(t, auditOperator(r, req.Operator), req.Reason)
+		if err != nil {
+			// A partial success still latched and cancelled the task. Return the
+			// structured result with the failure attached instead of dropping the
+			// cleanup inventory behind a bare error string.
+			if result.EmergencyStopped {
+				result.StopError = err.Error()
+				writeJSON(w, 200, result)
+				return
+			}
+			writeErr(w, 409, err.Error())
+			return
+		}
+		writeJSON(w, 200, result)
+	case "clear_emergency_stop":
+		result, err := s.clearEmergencyStop(t, auditOperator(r, req.Operator), req.Reason)
+		if err != nil {
+			writeErr(w, 409, err.Error())
+			return
+		}
+		writeJSON(w, 200, result)
 	default:
-		writeErr(w, 400, "action must be pause|resume|stop")
+		writeErr(w, 400, "action must be pause|resume|stop|emergency_stop|clear_emergency_stop")
 	}
 }
 
@@ -1427,6 +1490,46 @@ func (s *Server) rerunBlocked(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"id": t.ID, "reopened": n, "queued": queued})
 }
 
+// confirmIntentDependency records an operator approval for one dependency group.
+// It shares agent.ConfirmIntentDependency with the confirm_intent_dependency tool,
+// so both paths write the same payload approval and task-policy audit row. The
+// actor comes from the authenticated request, never from the model or the body.
+func (s *Server) confirmIntentDependency(w http.ResponseWriter, r *http.Request) {
+	t, ok := s.m.Task(r.PathValue("id"))
+	if !ok {
+		writeErr(w, 404, "task not found")
+		return
+	}
+	taskID, err := strconv.ParseInt(t.ID, 10, 64)
+	if err != nil || taskID <= 0 {
+		writeErr(w, 400, "bad task id")
+		return
+	}
+	iid, err := strconv.ParseInt(r.PathValue("iid"), 10, 64)
+	if err != nil || iid <= 0 {
+		writeErr(w, 400, "bad intent id")
+		return
+	}
+	gid := strings.TrimSpace(r.PathValue("gid"))
+	if gid == "" {
+		writeErr(w, 400, "bad dependency group id")
+		return
+	}
+	var req struct {
+		Reason string `json:"reason"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeErr(w, 400, "bad json: "+err.Error())
+		return
+	}
+	group, err := agent.ConfirmIntentDependency(t.Store, taskID, iid, gid, auditOperator(r, ""), req.Reason)
+	if err != nil {
+		writeErr(w, 409, err.Error())
+		return
+	}
+	writeJSON(w, 200, group)
+}
+
 // getLLM returns the current LLM config (key never exposed).
 func (s *Server) getLLM(w http.ResponseWriter, r *http.Request) {
 	s.cfgMu.Lock()
@@ -1601,6 +1704,11 @@ type createTaskReq struct {
 	AutoPivotScope       *bool    `json:"auto_pivot_scope,omitempty"`
 	PivotCloudMetadata   *bool    `json:"pivot_cloud_metadata,omitempty"`
 	AuthorizedCIDRs      []string `json:"authorized_cidrs,omitempty"`
+	// EngagementType 选择 benchmark 或真实任务语义。HTTP 创建必须显式提供：
+	// 省略会被拒绝，避免无范围边界的任务静默按 benchmark 获得执行权限。
+	EngagementType db.EngagementType `json:"engagement_type,omitempty"`
+	// ProgramProfile 是非秘密的项目范围/节奏元数据。
+	ProgramProfile db.ProgramProfile `json:"program_profile,omitempty"`
 	// InterceptRules 任务级资产拦截/允许规则(创建时录入,存 task_intercept_rules,不进全局表)。
 	InterceptRules []taskInterceptRuleReq `json:"intercept_rules,omitempty"`
 }
@@ -1659,6 +1767,23 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "预授权内网范围无效："+err.Error())
 		return
 	}
+	if strings.TrimSpace(string(req.EngagementType)) == "" {
+		writeErr(w, 400, "必须明确选择任务类型 engagement_type；省略不会默认按 benchmark 授权")
+		return
+	}
+	engagementType, err := db.NormalizeEngagementType(string(req.EngagementType))
+	if err != nil {
+		writeErr(w, 400, "任务类型无效："+err.Error())
+		return
+	}
+	programProfile := req.ProgramProfile
+	if engagementType != db.EngagementBenchmark || !programProfile.IsEmpty() {
+		programProfile, err = db.ValidateProgramProfile(programProfile)
+		if err != nil {
+			writeErr(w, 400, "项目配置无效："+err.Error())
+			return
+		}
+	}
 	t, err := s.m.CreateTaskWithOptions(req.Description, req.Goal, db.TaskCreateOptions{
 		Name: strings.TrimSpace(req.Name), CategoryID: req.CategoryID,
 		SourceTaskIDs: sourceIDs, CompanyIDs: req.CompanyIDs, LLMProfileIDs: req.LLMProfileIDs,
@@ -1667,6 +1792,8 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		InterceptRules:  interceptRules,
 		AuthorizedCIDRs: authorizedCIDRs,
 		AutoPivotScope:  req.AutoPivotScope,
+		EngagementType:  engagementType,
+		ProgramProfile:  programProfile,
 	})
 	if err != nil {
 		if errors.Is(err, db.ErrTaskCategoryInvalid) || errors.Is(err, db.ErrTaskCategoryNotFound) {
@@ -1689,7 +1816,7 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	log.Printf("[task] 新建任务 #%s «%s» 目标: %s", t.ID, t.Description, t.Goal)
-	// 共享的建后流程(seed + 种子意图 + 后台目标分解 + engine.Run),与 spawn_task 复用同一段。
+	// 建后流程(seed + 种子意图 + 后台目标分解 + engine.Run)。
 	// launchTask 内部异步,不阻塞 UI —— 目标分解在后台可见地进行。
 	s.launchTask(t, t.Description+" "+t.Goal, req.SeedFirstIntent != nil && *req.SeedFirstIntent)
 	writeJSON(w, 201, taskDTO(t, s.resolvedTaskStatus(t)))
@@ -2102,11 +2229,39 @@ func (s *Server) taskScopeDelete(w http.ResponseWriter, r *http.Request) {
 func (s *Server) frontier(w http.ResponseWriter, r *http.Request) {
 	t := s.m.ResolveTask(r.URL.Query().Get("task"))
 	if t == nil {
-		writeJSON(w, 200, []any{})
+		writeJSON(w, 200, map[string]any{"items": []any{}, "total": 0, "claimable": 0, "waiting": 0, "truncated": false})
 		return
 	}
-	fr, _ := t.Store.Frontier(atoiDefault(r.URL.Query().Get("limit"), 100))
-	writeJSON(w, 200, taskNodeDTOs(fr))
+	limit := atoiDefault(r.URL.Query().Get("limit"), 100)
+	// items 含全部 open 意图（可领取 + 等待态），由 claimable/waiting 区分口径：
+	// 等待态意图被 Frontier 的时间闸门挡住，但仍是排队中的方向，不能从接口消失。
+	open, err := t.Store.ListOpenIntents(limit)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	total, err := t.Store.CountOpenIntents()
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	waiting, err := t.Store.CountWaitingIntents()
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	claimable := total - waiting
+	if claimable < 0 { // 计数期间 worker 可能已领取，避免出现负数
+		claimable = 0
+	}
+	itemCount := len(open)
+	writeJSON(w, 200, map[string]any{
+		"items":     taskNodeDTOs(open),
+		"total":     total,
+		"claimable": claimable,
+		"waiting":   waiting,
+		"truncated": total > itemCount,
+	})
 }
 
 func (s *Server) findings(w http.ResponseWriter, r *http.Request) {
@@ -2117,7 +2272,7 @@ func (s *Server) findings(w http.ResponseWriter, r *http.Request) {
 	if taskParam == "" {
 		// 带 page/limit → 服务端分页 {items,total,...}；不带 → 裸数组（dashboard 汇总用，
 		// 与 intents 端点的兼容策略一致）。筛选/排序统一下推到 SQL。
-		if q.Get("page") == "" && q.Get("limit") == "" {
+		if q.Get("page") == "" && q.Get("limit") == "" && !q.Has("case_id") {
 			fs, _ := s.m.pg.ListFindings(500)
 			assets := s.resolveFindingAssets(fs)
 			out := make([]FindingDTO, 0, len(fs))
@@ -2129,7 +2284,21 @@ func (s *Server) findings(w http.ResponseWriter, r *http.Request) {
 		}
 		page := findingPaginationParam(q.Get("page"), 1, 0)
 		limit := findingPaginationParam(q.Get("limit"), 20, 200)
-		fs, total, err := s.m.pg.ListFindingsPage(findingFilterFromQuery(q), page, limit)
+		filter := findingFilterFromQuery(q)
+		if q.Has("case_id") {
+			raw := q.Get("case_id")
+			var caseID int64
+			if raw != "ungrouped" {
+				parsed, parseErr := strconv.ParseInt(raw, 10, 64)
+				if parseErr != nil || parsed <= 0 {
+					writeErr(w, 400, "case_id 必须是正整数或 ungrouped")
+					return
+				}
+				caseID = parsed
+			}
+			filter.CaseID = &caseID
+		}
+		fs, total, err := s.m.pg.ListFindingsPage(filter, page, limit)
 		if err != nil {
 			writeErr(w, 500, err.Error())
 			return
@@ -2300,7 +2469,7 @@ func (s *Server) getFinding(w http.ResponseWriter, r *http.Request) {
 //
 //	scope   = filtered（沿用页面筛选）| all（全部）| selected（勾选的 ids）
 //	format  = md-single（整合一份 .md）| md-zip（一漏洞一 .md,打包 zip）
-//	          | csv | json
+//	          | docx（Word 文档）| csv | json
 //	ids     = 逗号分隔的 finding id（scope=selected 时必填）
 //	筛选参数 severity/status/vulnclass/task_id/q/sort 与列表接口一致（scope=filtered 用）。
 func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
@@ -2342,6 +2511,24 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	// Redaction is only real when the task's credentials are loaded. Fail the
+	// export instead of emitting a manifest that claims redacted=true while the
+	// replacer is still nil.
+	loaded := map[int64]bool{}
+	for _, f := range fs {
+		if f.TaskID == nil || *f.TaskID <= 0 {
+			writeErr(w, 400, fmt.Sprintf("发现 #%d 无法确定来源任务，不能保证脱敏密钥范围，拒绝导出", f.ID))
+			return
+		}
+		if loaded[*f.TaskID] {
+			continue
+		}
+		if err := s.m.ensureTaskSecretsLoaded(*f.TaskID); err != nil {
+			writeErr(w, 500, "任务凭据未加载，拒绝导出未脱敏证据："+err.Error())
+			return
+		}
+		loaded[*f.TaskID] = true
+	}
 
 	stage, err := os.MkdirTemp("", "artex-finding-export-")
 	if err != nil {
@@ -2363,10 +2550,18 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 	switch format {
 	case "md-single":
 		setDownload("text/markdown; charset=utf-8", "findings-"+stamp+".md")
-		_, _ = w.Write([]byte(report.FindingsMarkdown(fs, now)))
+		_, _ = w.Write([]byte(s.m.archiveRedactedText(report.FindingsMarkdown(fs, now))))
+	case "docx":
+		data, err := report.FindingsDocx(redactFindingsForExport(fs, s.m.archiveRedactedText), now)
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		setDownload("application/vnd.openxmlformats-officedocument.wordprocessingml.document", "findings-"+stamp+".docx")
+		_, _ = w.Write(data)
 	case "md-zip":
 		path := filepath.Join(stage, "findings.zip")
-		if err := buildFindingsEvidenceZip(path, fs, stage, now); err != nil {
+		if err := buildFindingsEvidenceZip(path, fs, stage, now, s.m.archiveRedactedText); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
@@ -2380,7 +2575,7 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 		http.ServeContent(w, r, "findings.zip", now, file)
 	case "csv":
 		setDownload("text/csv; charset=utf-8", "findings-"+stamp+".csv")
-		_, _ = w.Write(report.FindingsCSV(fs))
+		_, _ = w.Write([]byte(s.m.archiveRedactedText(string(report.FindingsCSV(fs)))))
 	case "json":
 		assets := s.resolveFindingAssets(fs)
 		out := make([]FindingDTO, 0, len(fs))
@@ -2392,9 +2587,12 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 			out = append(out, findingFromDB(f, assets))
 		}
 		setDownload("application/json; charset=utf-8", "findings-"+stamp+".json")
-		enc := json.NewEncoder(w)
-		enc.SetIndent("", "  ")
-		_ = enc.Encode(out)
+		raw, err := json.MarshalIndent(out, "", "  ")
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		_, _ = w.Write([]byte(s.m.archiveRedactedText(string(raw))))
 	default:
 		writeErr(w, 400, "bad format: "+format)
 	}
@@ -2566,6 +2764,9 @@ func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
 	if f == nil {
 		writeErr(w, 404, "finding not found")
 		return
+	}
+	if body.TriageState != nil && strings.TrimSpace(*body.TriageState) == "confirmed" {
+		s.queueConfirmedFollowup(r.Context(), f)
 	}
 	writeJSON(w, 200, findingFromDB(f, s.resolveAssetIDs(f.AssetIDs)))
 }
@@ -4068,6 +4269,38 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"reply": reply, "mode": "rule"})
 }
 
+// cancelTaskConversations cancels chat turns registered under conv-<id> for
+// conversations bound to this task. Task-scoped conversations are separate from
+// the main-agent turn tracked by cancelTaskChat, so an emergency stop must not
+// leave them streaming.
+func (s *Server) cancelTaskConversations(taskID int64, cause error) int {
+	if taskID <= 0 || s.m == nil || s.m.pg == nil {
+		return 0
+	}
+	rows, err := s.m.pg.Query(`SELECT id FROM conversations WHERE task_id=$1`, taskID)
+	if err != nil {
+		log.Printf("[task] #%d 查询任务会话失败: %v", taskID, err)
+		return 0
+	}
+	defer rows.Close()
+	cancelled := 0
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			continue
+		}
+		key := s.convBusyKey(id)
+		s.chatMu.Lock()
+		cancel := s.chatCancel[key]
+		s.chatMu.Unlock()
+		if cancel != nil {
+			cancel(cause)
+			cancelled++
+		}
+	}
+	return cancelled
+}
+
 func (s *Server) cancelTaskChat(taskID string, cause error) bool {
 	s.chatMu.Lock()
 	cancel := s.chatCancel[taskID]
@@ -4135,14 +4368,20 @@ func (s *Server) fallbackChat(t *Task, msg string) string {
 		_, _ = t.Store.AddNode(db.KindHint, map[string]any{"text": text}, 0, "active", "human", nil)
 		return "已记录提示，规划者下次会读到：" + text
 	default:
-		assetCounts, _ := s.m.Assets().CountsByType()
+		assetCounts, assetErr := s.m.Assets().CountsByType()
 		assets := 0
 		for _, c := range assetCounts {
 			assets += c
 		}
-		fnd, _ := t.Store.ListByKind(db.KindFinding, 1000)
-		fr, _ := t.Store.Frontier(1000)
-		return fmt.Sprintf("（规则模式，未配置 LLM）当前态势：资产 %d，待领意图 %d，确认发现 %d。\n可用指令：以\"意图 ...\"注入意图，\"提示 ...\"给规划者提示。", assets, len(fr), len(fnd))
+		fnd, findingErr := t.Store.CountByKind(db.KindFinding)
+		openIntents, openErr := t.Store.CountOpenIntents()
+		waiting, waitingErr := t.Store.CountWaitingIntents()
+		readErr := errors.Join(assetErr, findingErr, openErr, waitingErr)
+		note := ""
+		if readErr != nil {
+			note = "；部分态势读取失败：" + readErr.Error()
+		}
+		return fmt.Sprintf("（规则模式，未配置 LLM）当前态势：资产 %d，待领意图 %d（等待态 %d），发现 %d%s。\n可用指令：以\"意图 ...\"注入意图，\"提示 ...\"给规划者提示。", assets, openIntents, waiting, fnd, note)
 	}
 }
 
@@ -4154,8 +4393,15 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 	}
 	findings, _ := t.Store.ListByKind(db.KindFinding, 1000) // 纯漏洞（事实是独立的 KindFact，不进报告）
 	var evidenceQuotes map[int64][]db.FindingEvidenceQuote
+	evidenceQuotesError := ""
 	if taskID, err := strconv.ParseInt(t.ID, 10, 64); err == nil {
-		evidenceQuotes, _ = s.m.pg.FindingEvidenceQuotesByTask(taskID)
+		var qerr error
+		evidenceQuotes, qerr = s.m.pg.FindingEvidenceQuotesByTask(taskID)
+		if qerr != nil {
+			evidenceQuotesError = qerr.Error()
+		}
+	} else {
+		evidenceQuotesError = "任务 id 无效"
 	}
 	counts := map[string]int{}
 	for _, ty := range []string{"root_domain", "ip", "subdomain", "app", "service", "endpoint"} {
@@ -4166,12 +4412,35 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 	}
 	totalGoals, metGoals := t.goalCounts()
 	lifecycle := t.lifecycleSnapshot()
+	cleanupPage := []db.TaskChannel{}
+	var cleanupSummary *db.TaskChannelSummary
+	cleanupError := ""
+	if taskID, err := strconv.ParseInt(t.ID, 10, 64); err == nil {
+		if summary, serr := s.m.pg.SummarizeTaskChannels(taskID); serr != nil {
+			cleanupError = serr.Error()
+		} else {
+			cleanupSummary = &summary
+		}
+		if channels, cerr := s.m.pg.ListTaskChannelsPage(taskID, 200, 0); cerr != nil {
+			if cleanupError == "" {
+				cleanupError = cerr.Error()
+			}
+		} else {
+			cleanupPage = channels
+		}
+	} else {
+		cleanupError = "任务 id 无效"
+	}
 	md := report.Markdown(report.Input{
 		Title: t.Description, Goal: t.Goal, GeneratedAt: time.Now(),
 		AssetCounts: counts, Findings: findings,
-		GoalStatus:     goalStatusFromCounts(totalGoals, metGoals, t.verifiedDeliveries()),
-		FinishReason:   lifecycle.FinishReason,
-		EvidenceQuotes: evidenceQuotes,
+		GoalStatus:          goalStatusFromCounts(totalGoals, metGoals, t.verifiedDeliveries()),
+		FinishReason:        lifecycle.FinishReason,
+		EvidenceQuotes:      evidenceQuotes,
+		EvidenceQuotesError: evidenceQuotesError,
+		Cleanup:             cleanupPage,
+		CleanupSummary:      cleanupSummary,
+		CleanupError:        cleanupError,
 	})
 	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
 	w.WriteHeader(200)

@@ -3,7 +3,10 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -192,6 +195,7 @@ func credentialRefList(ids []int64) string {
 
 type sessionLoginInput struct {
 	CredentialID     int64           `json:"credential_id"`
+	NetworkZone      string          `json:"network_zone"`
 	Endpoint         string          `json:"endpoint"`
 	Pivot            string          `json:"pivot"`
 	Session          string          `json:"session"`
@@ -201,6 +205,10 @@ type sessionLoginInput struct {
 	TOTPField        string          `json:"totp_field"`
 	TOTPCredentialID int64           `json:"totp_credential_id"`
 	ExtraFields      json.RawMessage `json:"extra_fields"`
+	TokenField       string          `json:"token_field"`
+	TokenHeader      string          `json:"token_header"`
+	TokenPrefix      string          `json:"token_prefix"`
+	VerifyURL        string          `json:"verify_url"`
 	TimeoutSec       int             `json:"timeout_sec"`
 	InsecureTLS      bool            `json:"insecure_tls"`
 	// ParsedURL lets the verified HTTP branch reuse its single URL parse.
@@ -209,9 +217,10 @@ type sessionLoginInput struct {
 
 func (t *ToolSet) sessionLogin() actool.CoreTool {
 	return writeTool("session_login",
-		"用任务账本凭据发起一次受控登录：校验 endpoint 与凭据绑定，按连续两次 401/403 熔断、成功一次标记 ok，可选 TOTP（单独的 totp_credential_id），登录得到的 Cookie 写入任务 Netscape cookie jar 供后续 http_request 复用。发送前执行出站检查与单目标尝试上限；可选经 pivot 转发。口令不出现在结果里。",
+		"用任务账本凭据发起一次受控登录：校验 endpoint 与凭据绑定，401 记为明确拒绝并按连续两次熔断，403/429 可能来自 WAF 或前置代理，记为结果未知且不计认证失败。2xx 响应、Set-Cookie 和调用方指定的 token_field 都受目标控制，不能证明认证成功；只有 verify_url 的独立验证通过（匿名请求被拒绝，Cookie 或令牌单独访问成功）才记成功，且只登记实际通过的能力，否则记为未知并等待复核。可选 TOTP（单独的 totp_credential_id），登录得到的 Cookie 写入任务 Netscape cookie jar 供后续 http_request 复用；发送前执行出站检查与按身份、目标、协议合并计算的上限；network_zone 不拆分预算；可选经 pivot 转发。口令不出现在结果里。",
 		obj(map[string]any{
 			"credential_id":      idp("任务账本凭据 id"),
+			"network_zone":       str("可选：本次登录记录使用的网络区（取 graph_overview/credential_matrix 的 network_zone）；认证预算合并同一目标的所有网络区"),
 			"endpoint":           str("登录地址，必须与凭据的 endpoint 同主机"),
 			"pivot":              str("经哪个跳板（可选）"),
 			"session":            str("Cookie 会话名，默认 default"),
@@ -220,6 +229,10 @@ func (t *ToolSet) sessionLogin() actool.CoreTool {
 			"password_field":     str("口令字段名，默认 password"),
 			"totp_field":         str("动态口令字段名；填写时配合 totp_credential_id"),
 			"totp_credential_id": idp("TOTP 种子的凭据 id"),
+			"token_field":        str("可选：响应 JSON 顶层字段名；字段值仅登记为可注入请求头的凭据，不证明认证成功"),
+			"verify_url":         str("可选：需要登录才能访问的验证地址，必须与登录目标同源（协议、主机与端口一致）；匿名请求返回 401/403 后，Cookie 与令牌分别单独访问，只有成功的对应能力才记为已验证"),
+			"token_header":       str("令牌注入请求头名，默认 Authorization"),
+			"token_prefix":       str("令牌前缀，默认 Authorization 使用 Bearer；其他头默认不加前缀"),
 			"extra_fields":       map[string]any{"type": "object", "description": "附加表单字段"},
 			"timeout_sec":        intp("超时秒数，默认 15"),
 			"insecure_tls":       map[string]any{"type": "boolean", "description": "跳过 TLS 校验"},
@@ -235,7 +248,12 @@ func (t *ToolSet) sessionLogin() actool.CoreTool {
 
 // performSessionLogin is the typed core shared by session_login and
 // credential_verify. Callers validate their own wrapper input once.
-func (t *ToolSet) performSessionLogin(ctx context.Context, a sessionLoginInput) (actool.Result, error) {
+func (t *ToolSet) performSessionLogin(ctx context.Context, a sessionLoginInput) (result actool.Result, resultErr error) {
+	zone, err := db.NormalizeTaskNetworkZone(t.taskID, a.NetworkZone)
+	if err != nil {
+		return actool.Errorf(err.Error()), nil
+	}
+	a.NetworkZone = zone
 	if t.creds == nil {
 		return actool.Errorf("session_login 需要任务凭据服务；当前运行未配置"), nil
 	}
@@ -292,22 +310,11 @@ func (t *ToolSet) performSessionLogin(ctx context.Context, a sessionLoginInput) 
 		}
 		loginPort = parsed
 	}
-	limit := t.credentialAttemptLimit
-	if limit <= 0 {
-		limit = 5
-	}
-	used, err := t.credentialAttemptsUsed(a.CredentialID, loginHost, loginPort, protocol)
-	if err != nil {
-		return actool.Errorf("读取尝试次数失败：" + err.Error()), nil
-	}
-	if used >= limit {
-		return actool.Errorf(fmt.Sprintf("拒绝核验：凭据 #%d 对 %s 已尝试 %d 次，达到单目标上限 %d", a.CredentialID, u.Host, used, limit)), nil
-	}
 	egressCheck := t.checkEgress
 	if t.loginEgressCheck != nil {
 		egressCheck = t.loginEgressCheck
 	}
-	if err := egressCheck(a.Pivot, loginHost, loginPort, u.String()); err != nil {
+	if err := egressCheck(ctx, a.Pivot, loginHost, loginPort, u.String()); err != nil {
 		return actool.Errorf(err.Error()), nil
 	}
 	secret, _, err := t.creds.Decrypt(t.taskID, a.CredentialID)
@@ -323,6 +330,9 @@ func (t *ToolSet) performSessionLogin(ctx context.Context, a sessionLoginInput) 
 	if passField == "" {
 		passField = "password"
 	}
+	if userField == passField {
+		return actool.Errorf("用户名和密码字段不能相同"), nil
+	}
 	if cred.Username != "" {
 		form.Set(userField, cred.Username)
 	}
@@ -333,6 +343,9 @@ func (t *ToolSet) performSessionLogin(ctx context.Context, a sessionLoginInput) 
 			return actool.Errorf("extra_fields 必须是 JSON 对象"), nil
 		}
 		for k, v := range extra {
+			if k == userField || k == passField {
+				return actool.Errorf("extra_fields 不能覆盖用户名或密码字段"), nil
+			}
 			form.Set(k, fmt.Sprint(v))
 		}
 	}
@@ -348,6 +361,9 @@ func (t *ToolSet) performSessionLogin(ctx context.Context, a sessionLoginInput) 
 		field := strings.TrimSpace(a.TOTPField)
 		if field == "" {
 			field = "totp"
+		}
+		if field == userField || field == passField {
+			return actool.Errorf("TOTP 字段不能覆盖用户名或密码字段"), nil
 		}
 		form.Set(field, code)
 	}
@@ -386,18 +402,15 @@ func (t *ToolSet) performSessionLogin(ctx context.Context, a sessionLoginInput) 
 	}
 	session := sanitizeSession(a.Session)
 	cookiePath := ""
-	var jar *recordingCookieJar
+	jar := newRecordingCookieJar()
 	unlock := func() {}
 	if cfg.CookieDir != "" && session != "none" {
 		cookiePath = filepath.Join(cfg.CookieDir, session+".cookies")
 		unlock = lockCookieFile(cookiePath)
-		jar = newRecordingCookieJar()
 		if err := jar.load(cookiePath); err != nil {
 			unlock()
 			return actool.Errorf("读取 Cookie 文件失败：" + err.Error()), nil
 		}
-	} else {
-		jar = newRecordingCookieJar()
 	}
 	defer unlock()
 	reqCtx, cancel := context.WithTimeout(withHTTPProxyURL(ctx, cfg.Proxy), time.Duration(timeout)*time.Second)
@@ -410,38 +423,431 @@ func (t *ToolSet) performSessionLogin(ctx context.Context, a sessionLoginInput) 
 	if req.Header.Get("User-Agent") == "" {
 		req.Header.Set("User-Agent", defaultHTTPUserAgent)
 	}
-	client := newHTTPClient(cfg, a.InsecureTLS, false, jar, "")
+	// A historical session cookie must not authenticate this login: only a
+	// session the target creates for these credentials proves them.
+	loginJar := newRecordingCookieJar()
+	client := newHTTPClient(cfg, a.InsecureTLS, false, loginJar, "", nil)
+	budget, err := t.reserveCredentialAttempt(a.CredentialID, cred.Username, loginHost, loginPort, protocol, a.NetworkZone)
+	if err != nil {
+		return actool.Errorf(err.Error()), nil
+	}
+	defer func() { result = budget.abandonResult(result) }()
 	resp, err := client.Do(req)
 	if err != nil {
-		t.recordCredentialOutcome(a.CredentialID, loginHost, loginPort, protocol, db.AttemptNetErr, "登录请求失败")
-		return actool.Errorf("登录请求失败"), nil
+		detail := classifyHTTPTransportDetail(err)
+		if serr := budget.settle(db.AttemptNetErr, db.AttemptErrorTransport, detail, !failedBeforeAuth(err)); serr != nil {
+			return actool.Errorf("登录请求失败：" + detail + "；" + serr.Error()), nil
+		}
+		return actool.Errorf("登录请求失败：" + detail), nil
 	}
 	defer resp.Body.Close()
 	status := resp.StatusCode
+	// The session file may hold cookies from an earlier login. They are sent to
+	// this login as browser state, but they must not prove it: the probe below
+	// starts from an empty jar and receives only this response's Set-Cookie.
+	probeJar := newRecordingCookieJar()
+	probeJar.SetCookies(u, resp.Cookies())
+	jar.SetCookies(u, resp.Cookies())
+	// Persist the login response before verification. A verify failure or an
+	// early accounting return must not discard the session cookie the target
+	// just issued.
+	if cookiePath != "" {
+		if err := jar.save(cookiePath); err != nil {
+			return actool.Errorf("保存登录 Cookie 失败：" + err.Error()), nil
+		}
+	}
+	cookies := jar.savedNames()
+	header := strings.TrimSpace(a.TokenHeader)
+	if header == "" {
+		header = "Authorization"
+	}
+	prefix := a.TokenPrefix
+	if prefix == "" && strings.EqualFold(header, "Authorization") {
+		prefix = "Bearer "
+	}
+	token := ""
+	tokenCredentialID := int64(0)
+	if status >= 200 && status < 300 && strings.TrimSpace(a.TokenField) != "" {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		token = sessionTokenValue(body, a.TokenField)
+		if token != "" {
+			// The field is stored for later use, not accepted as proof: a public
+			// or rejected page can carry a token-shaped value.
+			stored, err := t.creds.StoreCandidate(t.taskID, db.TaskCredential{
+				Role: "session", Kind: "token", HeaderName: header,
+				Endpoint: u.Hostname(), Protocol: protocol, Health: "unknown",
+			}, prefix+token)
+			if err != nil {
+				if serr := budget.settle(db.AttemptUnknown, db.AttemptErrorToolDefect, "登录返回会话令牌但本地保存失败", true); serr != nil {
+					return actool.Errorf("登录返回会话令牌但保存失败：" + err.Error() + "；" + serr.Error()), nil
+				}
+				return actool.Errorf("登录返回会话令牌但保存失败：" + err.Error()), nil
+			}
+			tokenCredentialID = stored.ID
+		}
+	}
+	// A 2xx body, a Set-Cookie header and a non-empty field named by the caller
+	// are target-controlled and prove nothing about the credential: health
+	// checks, rejected logins and pre-authentication pages answer the same way.
+	// Success requires the independent verify_url request below.
+	authenticated := false
+	verification := httpSessionVerification{
+		Note: "HTTP 2xx 本身不证明认证成功；提供 verify_url 对需要登录的资源做独立验证后才记为成功",
+	}
+	if status >= 200 && status < 300 && strings.TrimSpace(a.VerifyURL) != "" {
+		tokenValue := ""
+		if token != "" {
+			tokenValue = prefix + token
+		}
+		verified, verr := t.verifyHTTPSession(ctx, cfg, a, u, strings.TrimSpace(a.VerifyURL), probeJar, jar, header, tokenValue,
+			time.Duration(timeout)*time.Second, egressCheck)
+		verification = verified
+		if verr != nil {
+			verification.Note = verr.Error()
+		}
+		if verified.CookieVerified {
+			cookies = jar.savedNames()
+		}
+		authenticated = verr == nil && verified.Verified
+	}
 	out := map[string]any{
 		"credential_id": a.CredentialID,
-		"status":        status, "cookies_saved": jar.savedNames(),
+		"status":        status, "cookies_saved": cookies,
 	}
+	if tokenCredentialID > 0 {
+		out["token_credential_id"] = tokenCredentialID
+	}
+	if a.VerifyURL != "" {
+		out["verified"] = authenticated
+		out["cookie_verified"] = verification.CookieVerified
+		out["token_verified"] = verification.TokenVerified
+		if verification.BaselineStatus > 0 {
+			out["verify_baseline_status"] = verification.BaselineStatus
+		}
+		if verification.VerifyStatus > 0 {
+			out["verify_status"] = verification.VerifyStatus
+		}
+		if verification.CookieStatus > 0 {
+			out["verify_cookie_status"] = verification.CookieStatus
+		}
+		if verification.TokenStatus > 0 {
+			out["verify_token_status"] = verification.TokenStatus
+		}
+	}
+	settled := func(status, errorKind, detail string) actool.Result {
+		if serr := budget.settle(status, errorKind, detail, true); serr != nil {
+			return actool.Errorf(serr.Error())
+		}
+		return actool.Result{}
+	}
+	// Only 401 proves the credential was rejected. 403 and 429 can come from a
+	// WAF, gateway or rate limiter before the application authenticates, so they
+	// are recorded as unknown instead of escalating the credential breaker.
 	switch {
-	case status == http.StatusUnauthorized || status == http.StatusForbidden:
-		t.recordCredentialOutcome(a.CredentialID, loginHost, loginPort, protocol, db.AttemptFail, fmt.Sprintf("HTTP %d", status))
+	case status == http.StatusUnauthorized:
 		out["health"] = "auth_failed"
-	case status >= 200 && status < 300:
-		t.recordCredentialOutcome(a.CredentialID, loginHost, loginPort, protocol, db.AttemptOK, "")
+		out["auth_result"] = db.AttemptFail
+		if failed := settled(db.AttemptFail, db.AttemptErrorAuthRejected, fmt.Sprintf("HTTP %d", status)); failed.IsError {
+			return failed, nil
+		}
+	case status == http.StatusForbidden || status == http.StatusTooManyRequests:
+		out["health"] = "unverified"
+		out["auth_result"] = db.AttemptUnknown
+		out["note"] = "目标拒绝或限流可能来自 WAF、网关或前置代理，未证明认证被拒绝；不计入认证失败，等待人工复核"
+		if failed := settled(db.AttemptUnknown, db.AttemptErrorTargetDenied, fmt.Sprintf("HTTP %d 未证明凭据被拒绝", status)); failed.IsError {
+			return failed, nil
+		}
+	case authenticated:
 		out["health"] = "ok"
+		out["auth_result"] = db.AttemptOK
+		if failed := settled(db.AttemptOK, "", ""); failed.IsError {
+			return failed, nil
+		}
+	case status >= 200 && status < 300:
+		out["health"] = "unverified"
+		out["auth_result"] = db.AttemptUnknown
+		out["note"] = verification.Note
+		if failed := settled(db.AttemptUnknown, db.AttemptErrorUnknown, verification.Note); failed.IsError {
+			return failed, nil
+		}
 	default:
-		out["health"] = cred.Health
+		out["health"] = "unverified"
+		out["auth_result"] = db.AttemptUnknown
+		out["note"] = "响应状态无法判定认证结果；未计入认证失败，等待人工复核"
+		if failed := settled(db.AttemptUnknown, db.AttemptErrorUnknown, fmt.Sprintf("HTTP %d 未给出可判定的认证结果", status)); failed.IsError {
+			return failed, nil
+		}
 	}
+	saved := false
 	if cookiePath != "" {
 		if err := jar.save(cookiePath); err != nil {
 			out["cookie_save_error"] = err.Error()
+		} else {
+			saved = true
+		}
+	}
+	if authenticated {
+		capabilities := make([]string, 0, 2)
+		credentialRef := channelCredentialRef(a.CredentialID)
+		if verification.CookieVerified && saved {
+			capabilities = append(capabilities, "http_cookie")
+		}
+		if verification.TokenVerified && tokenCredentialID > 0 {
+			capabilities = append(capabilities, "http_header")
+			credentialRef = channelCredentialRef(tokenCredentialID)
+		}
+		channelID := int64(0)
+		if len(capabilities) > 0 {
+			if channel, err := t.recordChannel(db.TaskChannel{
+				Kind: "account", Name: session, State: "verified", Location: u.Hostname(),
+				Capabilities: capabilities, CleanupRequired: true,
+				CleanupNote:  "凭据失效或任务结束时清理该登录会话",
+				CredentialID: credentialRef,
+			}); err == nil {
+				channelID = channel.ID
+				out["channel_id"] = channel.ID
+			}
+		}
+		// The verified session is a held target-side capability. The account
+		// channel (or the credential when no channel row was written) is the
+		// stable evidence ref; no cookie or token value is copied here.
+		zone := strings.TrimSpace(a.NetworkZone)
+		if a.Pivot != "" && zone == "" {
+			if pivotZone, _, _ := t.footholdZone(a.Pivot, t.pivotInstanceEpoch(a.Pivot)); pivotZone != "" {
+				zone = pivotZone
+			}
+		}
+		if zone == "" && t.as != nil {
+			zone = t.controlAssetZone(loginHost)
+		}
+		if capability, _, capErr := t.httpSessionCapability(loginHost, cred.Username, a.Pivot, zone, a.CredentialID, channelID); capErr != nil {
+			out["capability_registered"] = false
+			out["capability_error"] = capErr.Error()
+			logAccessCapabilityFailure(t.taskID, "http_session", capErr)
+		} else if capability.ID > 0 {
+			out["capability_registered"] = true
+			out["capability_id"] = capability.ID
 		}
 	}
 	return jsonResult(out)
 }
 
+// httpSessionVerification is the outcome of the independent verify_url probes.
+type httpSessionVerification struct {
+	Verified       bool
+	CookieVerified bool
+	TokenVerified  bool
+	VerifyStatus   int
+	BaselineStatus int
+	CookieStatus   int
+	TokenStatus    int
+	Note           string
+}
+
+// verifyHTTPSession proves a login by requesting the caller's verify URL on the
+// login origin: first anonymously, then once with only the login cookie and once
+// with only the login token. Only a resource the anonymous client cannot read
+// and a single credential can read proves that credential. A combined request
+// cannot show which credential granted access, so it proves neither. The probes
+// stay outside the authentication budget, the cookie probe starts from only the
+// cookies this login response set, and redirects are never followed. Cookies
+// renewed by the
+// accepted cookie probe are merged into the session jar, keeping the stored
+// scope and security attributes; cookies set for the anonymous or token-only
+// probes never reach it.
+func (t *ToolSet) verifyHTTPSession(ctx context.Context, cfg HTTPRequestConfig, a sessionLoginInput, login *url.URL, verifyTarget string, probeJar, sessionJar *recordingCookieJar, tokenHeader, tokenValue string, timeout time.Duration, egressCheck func(context.Context, string, string, int, string) error) (httpSessionVerification, error) {
+	vu, err := parseHTTPURL(verifyTarget)
+	if err != nil {
+		return httpSessionVerification{}, fmt.Errorf("verify_url 无效")
+	}
+	if vu.User != nil {
+		return httpSessionVerification{}, fmt.Errorf("verify_url 不能包含用户信息")
+	}
+	loginScheme, loginHost, loginPort, err := httpURLOrigin(login)
+	if err != nil {
+		return httpSessionVerification{}, fmt.Errorf("登录目标无效")
+	}
+	verifyScheme, verifyHost, verifyPort, err := httpURLOrigin(vu)
+	if err != nil {
+		return httpSessionVerification{}, fmt.Errorf("verify_url %v", err)
+	}
+	if verifyScheme != loginScheme {
+		return httpSessionVerification{}, fmt.Errorf("verify_url 必须与登录目标使用相同协议")
+	}
+	if !strings.EqualFold(verifyHost, loginHost) {
+		return httpSessionVerification{}, fmt.Errorf("verify_url 必须与登录目标同主机")
+	}
+	if verifyPort != loginPort {
+		return httpSessionVerification{}, fmt.Errorf("verify_url 必须与登录目标使用相同端口")
+	}
+	if err := egressCheck(ctx, a.Pivot, verifyHost, verifyPort, vu.String()); err != nil {
+		return httpSessionVerification{}, fmt.Errorf("verify_url 被出站检查拒绝：%v", err)
+	}
+	get := func(client *http.Client, withToken bool) (int, []*http.Cookie, error) {
+		reqCtx, cancel := context.WithTimeout(withHTTPProxyURL(ctx, cfg.Proxy), timeout)
+		defer cancel()
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, vu.String(), nil)
+		if err != nil {
+			return 0, nil, err
+		}
+		if withToken && tokenValue != "" {
+			req.Header.Set(tokenHeader, tokenValue)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return 0, nil, err
+		}
+		defer resp.Body.Close()
+		cookies := resp.Cookies()
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+		return resp.StatusCode, cookies, nil
+	}
+	anonymous := newHTTPClient(cfg, a.InsecureTLS, false, newRecordingCookieJar(), "", nil)
+	baseline, _, err := get(anonymous, false)
+	if err != nil {
+		return httpSessionVerification{}, fmt.Errorf("verify_url 匿名请求失败：%s", classifyHTTPTransportDetail(err))
+	}
+	verification := httpSessionVerification{BaselineStatus: baseline}
+	if baseline != http.StatusUnauthorized && baseline != http.StatusForbidden {
+		switch {
+		case baseline >= 200 && baseline < 300:
+			verification.Note = fmt.Sprintf("verify_url 匿名访问返回 HTTP %d，该地址不要求登录，无法证明认证成功", baseline)
+		case baseline >= 300 && baseline < 400:
+			verification.Note = fmt.Sprintf("verify_url 匿名访问返回重定向 HTTP %d，未跟随重定向，不构成明确的未授权对照", baseline)
+		case baseline == http.StatusTooManyRequests || baseline >= 500:
+			verification.Note = fmt.Sprintf("verify_url 匿名访问返回 HTTP %d（限流或服务端错误），不构成明确的未授权对照", baseline)
+		default:
+			verification.Note = fmt.Sprintf("verify_url 匿名访问返回 HTTP %d，不是明确的未授权状态，不构成认证成功的对照", baseline)
+		}
+		return verification, nil
+	}
+	hasCookie := len(probeJar.Cookies(vu)) > 0
+	if hasCookie {
+		cookieClient := newHTTPClient(cfg, a.InsecureTLS, false, probeJar, "", nil)
+		authed, renewed, cookieErr := get(cookieClient, false)
+		if cookieErr != nil {
+			verification.Note = fmt.Sprintf("verify_url Cookie 单独请求失败：%s", classifyHTTPTransportDetail(cookieErr))
+		} else {
+			verification.CookieStatus = authed
+			verification.VerifyStatus = authed
+			verification.CookieVerified = authed >= 200 && authed < 300
+			if verification.CookieVerified {
+				sessionJar.mergeSetCookies(vu, renewed)
+			}
+		}
+	}
+	if tokenValue != "" {
+		tokenClient := newHTTPClient(cfg, a.InsecureTLS, false, newRecordingCookieJar(), "", nil)
+		authed, _, tokenErr := get(tokenClient, true)
+		if tokenErr != nil {
+			note := fmt.Sprintf("verify_url 令牌单独请求失败：%s", classifyHTTPTransportDetail(tokenErr))
+			if verification.Note != "" {
+				verification.Note += "；" + note
+			} else {
+				verification.Note = note
+			}
+		} else {
+			verification.TokenStatus = authed
+			if verification.VerifyStatus == 0 {
+				verification.VerifyStatus = authed
+			}
+			verification.TokenVerified = authed >= 200 && authed < 300
+		}
+	}
+	verification.Verified = verification.CookieVerified || verification.TokenVerified
+	if verification.Verified {
+		return verification, nil
+	}
+	statusDetail := func(label string, status int) string {
+		if status > 0 {
+			return fmt.Sprintf("%s单独访问返回 HTTP %d", label, status)
+		}
+		return label + "单独访问失败"
+	}
+	details := []string{fmt.Sprintf("verify_url 匿名访问返回 HTTP %d", baseline)}
+	if hasCookie {
+		details = append(details, statusDetail("Cookie ", verification.CookieStatus))
+	}
+	if tokenValue != "" {
+		details = append(details, statusDetail("令牌", verification.TokenStatus))
+	}
+	if !hasCookie && tokenValue == "" {
+		details = append(details, "登录响应未提供可单独验证的 Cookie 或令牌")
+	}
+	if verification.Note != "" {
+		details = append(details, verification.Note)
+	}
+	verification.Note = strings.Join(details, "，") + "，未证明认证成功"
+	return verification, nil
+}
+
+// httpURLOrigin returns the scheme, host and effective port that identify an
+// HTTP origin. An explicit default port matches the implicit one.
+func httpURLOrigin(u *url.URL) (string, string, int, error) {
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", "", 0, fmt.Errorf("协议必须是 http 或 https")
+	}
+	host := u.Hostname()
+	if host == "" {
+		return "", "", 0, fmt.Errorf("缺少主机")
+	}
+	port := 80
+	if scheme == "https" {
+		port = 443
+	}
+	if p := u.Port(); p != "" {
+		parsed, err := strconv.Atoi(p)
+		if err != nil || parsed < 1 || parsed > 65535 {
+			return "", "", 0, fmt.Errorf("端口无效")
+		}
+		port = parsed
+	}
+	return scheme, host, port, nil
+}
+
+// classifyHTTPTransportDetail reports the observable transport stage without
+// echoing the URL, credentials or target-controlled text.
+func classifyHTTPTransportDetail(err error) string {
+	if err == nil {
+		return "登录请求失败"
+	}
+	lower := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(lower, "timeout") || strings.Contains(lower, "deadline exceeded"):
+		return "登录请求超时"
+	case strings.Contains(lower, "connection refused"):
+		return "目标拒绝连接"
+	case strings.Contains(lower, "no such host") || strings.Contains(lower, "server misbehaving"):
+		return "目标主机解析失败"
+	case strings.Contains(lower, "tls") || strings.Contains(lower, "certificate"):
+		return "TLS 握手失败"
+	case strings.Contains(lower, "connection reset") || strings.Contains(lower, "broken pipe") || strings.Contains(lower, "eof"):
+		return "连接被目标中断"
+	default:
+		return "登录请求连接失败"
+	}
+}
+
+func sessionTokenValue(body []byte, field string) string {
+	field = strings.TrimSpace(field)
+	if field == "" || len(body) == 0 {
+		return ""
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return ""
+	}
+	value, ok := payload[field].(string)
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(value)
+}
+
 type credentialVerifyInput struct {
 	CredentialID     int64           `json:"credential_id"`
+	NetworkZone      string          `json:"network_zone"`
 	Target           string          `json:"target"`
 	Protocol         string          `json:"protocol"`
 	Pivot            string          `json:"pivot"`
@@ -456,32 +862,41 @@ type credentialVerifyInput struct {
 	TOTPCredentialID int64           `json:"totp_credential_id"`
 	InsecureTLS      bool            `json:"insecure_tls"`
 	TimeoutSec       int             `json:"timeout_sec"`
+	TokenField       string          `json:"token_field"`
+	TokenHeader      string          `json:"token_header"`
+	TokenPrefix      string          `json:"token_prefix"`
+	VerifyURL        string          `json:"verify_url"`
 }
 
 // credentialVerify is the single controlled authentication-matrix entry point.
 // It resolves the protocol from the credential/target (or a unique sibling asset
 // when both are absent), enforces the per-target attempt budget and the
 // credential breaker, then delegates to the typed HTTP login core, performs an
-// SSH handshake, or hands database targets to db_inspect. Secrets never enter
-// the result.
+// SSH handshake, an SMB/WinRM authentication handshake, or hands database
+// targets to db_inspect. Secrets never enter the result.
 func (t *ToolSet) credentialVerify() actool.CoreTool {
 	return writeTool("credential_verify",
-		"用任务账本凭据对单个目标做一次受控认证核验（HTTP 登录、SSH 握手或 mysql/postgres/redis/mssql 连通认证）。目标省略且凭据未登记 endpoint 时，从同族资产推断唯一主机与端口协议，多个候选要求显式 target。凭据熔断与单目标尝试上限生效；数据库核验交给 db_inspect 统一解密、出站检查并回写认证矩阵。仅返回状态，不返回口令。",
+		"用任务账本凭据对单个目标做一次受控认证核验（HTTP登录、SSH握手、mysql/postgres/redis/mssql连通认证，或 smb/winrm的 NTLMv2认证握手）。HTTP只在 verify_url独立验证通过时记为认证成功，仅登记 Cookie或令牌单独验证通过的能力，2xx响应与 token_field本身不构成证明。目标省略且凭据未登记 endpoint时，从同族资产推断唯一主机与端口协议，多个候选要求显式 target。凭据熔断与按身份、目标、协议合并计算的单目标尝试上限生效；network_zone不拆分预算；出站检查拒绝不会发送凭据，也不计入尝试。数据库核验交给 db_inspect统一解密与回写认证矩阵；smb/winrm同样交给 db_inspect的 ping握手：smb只完成 SMB2协商与 NTLMv2会话认证，winrm只完成 /wsman的 Negotiate/NTLMv2握手，不执行任何文件、管道、命令或 WS-Management操作；Kerberos、证书认证与哈希传递不支持。仅返回状态，不返回口令。",
 		obj(map[string]any{
 			"credential_id":      idp("任务账本凭据 id（必填）"),
-			"target":             str("目标：HTTP 用完整 URL，SSH/数据库用主机或 host:port；省略时用凭据 endpoint，再回退到同族资产推断"),
-			"protocol":           map[string]any{"type": "string", "enum": []string{"auto", "http", "https", "ssh", "mysql", "postgres", "redis", "mssql"}, "description": "协议；默认按凭据元数据与目标推断"},
+			"network_zone":       str("可选：本次核验记录使用的网络区（取 graph_overview/credential_matrix的 network_zone）；认证预算合并同一目标的所有网络区"),
+			"target":             str("目标：HTTP用完整 URL，SSH/数据库/Windows用主机或 host:port；省略时用凭据 endpoint，再回退到同族资产推断"),
+			"protocol":           map[string]any{"type": "string", "enum": []string{"auto", "http", "https", "ssh", "mysql", "postgres", "redis", "mssql", "smb", "winrm"}, "description": "协议；默认按凭据元数据与目标推断"},
 			"pivot":              str("经哪个跳板（可选）"),
-			"username":           str("用户名；省略用凭据登记的 username"),
-			"port":               intp("端口；SSH 默认 22，数据库按类型 3306/5432/6379/1433；HTTP 由 URL 决定"),
-			"database":           str("数据库名；省略时取 URL 路径，再回退到 db_inspect 默认库"),
+			"username":           str("用户名；省略用凭据登记的 username。Windows域账号可写 DOMAIN\\user或 user@domain"),
+			"port":               intp("端口；SSH默认22，数据库按类型3306/5432/6379/1433，smb默认445，winrm默认5985；HTTP由 URL决定"),
+			"database":           str("数据库名；省略时取 URL路径，再回退到 db_inspect默认库；smb/winrm忽略"),
 			"username_field":     str("HTTP 用户名字段名，默认 username"),
 			"password_field":     str("HTTP 口令字段名，默认 password"),
 			"extra_fields":       map[string]any{"type": "object", "description": "HTTP 附加表单字段"},
 			"session":            str("HTTP Cookie 会话名，默认 default"),
 			"totp_field":         str("HTTP 动态口令字段名"),
 			"totp_credential_id": idp("HTTP TOTP 种子凭据 id"),
-			"insecure_tls":       map[string]any{"type": "boolean", "description": "HTTP 跳过 TLS 校验"},
+			"token_field":        str("可选：响应 JSON 顶层字段名；字段值仅登记为可注入请求头的凭据，不证明认证成功"),
+			"token_header":       str("令牌注入请求头名，默认 Authorization"),
+			"token_prefix":       str("令牌前缀，默认 Authorization 使用 Bearer"),
+			"verify_url":         str("可选：需要登录才能访问的验证地址，必须与登录目标同源（协议、主机与端口一致）；匿名请求返回 401/403 后，Cookie 与令牌分别单独访问，只有成功的对应能力才记为已验证"),
+			"insecure_tls":       map[string]any{"type": "boolean", "description": "HTTP或 winrm5986跳过 TLS校验"},
 			"timeout_sec":        intp("超时秒数，默认 15，最大 60"),
 		}, "credential_id"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
@@ -495,6 +910,11 @@ func (t *ToolSet) credentialVerify() actool.CoreTool {
 			if err := json.Unmarshal(in, &a); err != nil {
 				return actool.Errorf("credential_verify 参数不是合法 JSON：" + err.Error()), nil
 			}
+			zone, err := db.NormalizeTaskNetworkZone(t.taskID, a.NetworkZone)
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			a.NetworkZone = zone
 			if a.CredentialID <= 0 {
 				return actool.Errorf("credential_id 必填"), nil
 			}
@@ -540,24 +960,28 @@ func (t *ToolSet) credentialVerify() actool.CoreTool {
 				protocol = "ssh"
 			}
 			if inferred != nil {
-				t.seedCredentialUntested(a.CredentialID, inferred.host, inferred.port, credentialMatrixProtocol(protocol, target))
+				// HTTP logins always submit the registered username; SSH and
+				// databases accept an override, which is a different subject.
+				identity := strings.TrimSpace(cred.Username)
+				if protocol != "http" && protocol != "https" {
+					if explicit := strings.TrimSpace(a.Username); explicit != "" {
+						identity = explicit
+					}
+				}
+				t.seedCredentialUntestedDetail(a.CredentialID, identity, inferred.host, inferred.port,
+					credentialMatrixProtocol(protocol, target), a.NetworkZone)
 			}
-			limit := t.credentialAttemptLimit
-			if limit <= 0 {
-				limit = 5
-			}
-
 			switch protocol {
 			case "http", "https":
 				return t.verifyCredentialHTTP(ctx, a, target)
 
 			case "ssh":
-				return t.verifyCredentialSSH(ctx, cred, a, target, limit)
+				return t.verifyCredentialSSH(ctx, cred, a, target)
 
-			case "mysql", "postgres", "redis", "mssql":
-				return t.verifyCredentialDB(ctx, cred, a, target, protocol, limit)
+			case "mysql", "postgres", "redis", "mssql", "smb", "winrm":
+				return t.verifyCredentialDB(ctx, cred, a, target, protocol)
 			default:
-				return actool.Errorf(fmt.Sprintf("不支持的核验协议：%s（可用 auto/http/https/ssh/mysql/postgres/redis/mssql）", protocol)), nil
+				return actool.Errorf(fmt.Sprintf("不支持的核验协议：%s（可用 auto/http/https/ssh/mysql/postgres/redis/mssql/smb/winrm）", protocol)), nil
 			}
 		})
 }
@@ -569,6 +993,7 @@ func (t *ToolSet) verifyCredentialHTTP(ctx context.Context, a credentialVerifyIn
 	}
 	return t.performSessionLogin(ctx, sessionLoginInput{
 		CredentialID:     a.CredentialID,
+		NetworkZone:      a.NetworkZone,
 		Endpoint:         u.String(),
 		Pivot:            a.Pivot,
 		Session:          a.Session,
@@ -577,13 +1002,17 @@ func (t *ToolSet) verifyCredentialHTTP(ctx context.Context, a credentialVerifyIn
 		ExtraFields:      a.ExtraFields,
 		TOTPField:        a.TOTPField,
 		TOTPCredentialID: a.TOTPCredentialID,
+		TokenField:       a.TokenField,
+		TokenHeader:      a.TokenHeader,
+		TokenPrefix:      a.TokenPrefix,
+		VerifyURL:        a.VerifyURL,
 		TimeoutSec:       a.TimeoutSec,
 		InsecureTLS:      a.InsecureTLS,
 		ParsedURL:        u,
 	})
 }
 
-func (t *ToolSet) verifyCredentialSSH(ctx context.Context, cred *db.TaskCredential, a credentialVerifyInput, target string, limit int) (actool.Result, error) {
+func (t *ToolSet) verifyCredentialSSH(ctx context.Context, cred *db.TaskCredential, a credentialVerifyInput, target string) (result actool.Result, resultErr error) {
 	var host string
 	var port int
 	if u, err := url.Parse(target); err == nil && u.Scheme != "" && u.Hostname() != "" {
@@ -613,13 +1042,11 @@ func (t *ToolSet) verifyCredentialSSH(ctx context.Context, cred *db.TaskCredenti
 	if username == "" {
 		return actool.Errorf("SSH 核验需要 username（凭据未登记用户名）"), nil
 	}
-	used, err := t.credentialAttemptsUsed(a.CredentialID, host, port, "ssh")
+	budget, err := t.reserveCredentialAttempt(a.CredentialID, username, host, port, "ssh", a.NetworkZone)
 	if err != nil {
-		return actool.Errorf("读取尝试次数失败：" + err.Error()), nil
+		return actool.Errorf(err.Error()), nil
 	}
-	if used >= limit {
-		return actool.Errorf(fmt.Sprintf("拒绝核验：凭据 #%d 对 %s:%d 已尝试 %d 次，达到单目标上限 %d", a.CredentialID, host, port, used, limit)), nil
-	}
+	defer func() { result = budget.abandonResult(result) }()
 	secret, _, err := t.creds.Decrypt(t.taskID, a.CredentialID)
 	if err != nil {
 		return actool.Errorf("解密凭据失败：" + err.Error()), nil
@@ -632,27 +1059,78 @@ func (t *ToolSet) verifyCredentialSSH(ctx context.Context, cred *db.TaskCredenti
 		timeout = 60
 	}
 	pivotName := strings.TrimSpace(a.Pivot)
-	if err := t.checkEgress(pivotName, host, port, ""); err != nil {
-		t.recordCredentialOutcome(a.CredentialID, host, port, "ssh", db.AttemptNetErr, err.Error())
+	if err := t.checkEgress(ctx, pivotName, host, port, ""); err != nil {
+		// The credential was never sent; a local policy refusal is not an
+		// authentication attempt and must not consume the target budget.
 		return actool.Errorf("credential_verify 被出站检查拒绝：" + err.Error()), nil
 	}
 	keyAuth := strings.HasPrefix(strings.TrimSpace(secret), "-----BEGIN")
 	client, allowedMethods, err := t.verifySSHCredential(ctx, pivotName, host, port, username, secret, time.Duration(timeout)*time.Second)
 	if err != nil {
+		var local *sshLocalAuthError
+		if errors.As(err, &local) {
+			// The private key could not be parsed locally, so no authentication
+			// was launched and the reserved attempt is refunded.
+			if rerr := budget.release(); rerr != nil {
+				return actool.Errorf("SSH 私钥无法在本地解析，未发起认证：" + local.Error() + "；" + rerr.Error()), nil
+			}
+			return actool.Errorf("SSH 私钥无法在本地解析，未发起认证：" + local.Error()), nil
+		}
 		status, detail := classifySSHFailureWithMethods(err, allowedMethods, !keyAuth, keyAuth)
-		t.recordCredentialOutcome(a.CredentialID, host, port, "ssh", status, detail)
+		if serr := budget.settle(status, sshAttemptErrorKind(status), detail, !failedBeforeAuth(err)); serr != nil {
+			return actool.Errorf("SSH 认证核验失败：" + err.Error() + "；" + serr.Error()), nil
+		}
 		return actool.Errorf("SSH 认证核验失败：" + err.Error()), nil
 	}
 	_ = client.Close()
-	t.recordCredentialOutcome(a.CredentialID, host, port, "ssh", db.AttemptOK, "")
-	return jsonResult(map[string]any{
+	out := map[string]any{
 		"credential_id": a.CredentialID,
 		"protocol":      "ssh",
 		"target":        net.JoinHostPort(host, strconv.Itoa(port)),
 		"username":      username,
 		"status":        db.AttemptOK,
 		"health":        "ok",
+	}
+	// Register before recording success: recordAuthProgress anchors the auth_ok
+	// fact through the assets that exist at write time.
+	reg, regErr := t.registerControlPoint(controlPoint{
+		Kind: "ssh", Host: host, Port: port, Service: "ssh", Username: username,
+		Privilege: "user", Pivot: pivotName, PivotEpoch: t.pivotInstanceEpoch(pivotName),
+		Fingerprint: sshEntryFingerprint(username, host, port), Note: "SSH 认证核验成功",
+		CredentialID: a.CredentialID,
 	})
+	if regErr != nil {
+		log.Printf("[credential] SSH 控制点登记失败 task_id=%d host=%s port=%d: %v", t.taskID, host, port, regErr)
+		out["foothold_registered"] = false
+		out["foothold_error"] = regErr.Error()
+	} else {
+		out["foothold_registered"] = true
+		out["foothold_id"] = reg.FootholdID
+		out["network_zone"] = reg.NetworkZone
+		if reg.ViaFootholdID > 0 {
+			out["via_foothold_id"] = reg.ViaFootholdID
+		}
+		applyControlPointCapability(out, reg)
+	}
+	if serr := budget.settle(db.AttemptOK, "", "", true); serr != nil {
+		return actool.Errorf(fmt.Sprintf("SSH 认证已成功但结果未记录：%s", serr.Error())), nil
+	}
+	return jsonResult(out)
+}
+
+// sshAttemptErrorKind maps an SSH failure status onto the stable matrix error
+// class. Transport failures are not authentication rejections.
+func sshAttemptErrorKind(status string) string {
+	switch status {
+	case db.AttemptFail:
+		return db.AttemptErrorAuthRejected
+	case db.AttemptMethodUnsupported:
+		return db.AttemptErrorMethodUnsupported
+	case db.AttemptUnknown:
+		return db.AttemptErrorTargetDenied
+	default:
+		return db.AttemptErrorTransport
+	}
 }
 
 // verifySSHCredential performs one SSH handshake with a verified secret. The
@@ -810,7 +1288,7 @@ func normalizeServiceProtocol(service string, port int) string {
 			return "https"
 		}
 		return "http"
-	case "https", "ssh", "mysql", "redis", "mssql":
+	case "https", "ssh", "mysql", "redis", "mssql", "smb", "winrm":
 		return strings.ToLower(strings.TrimSpace(service))
 	case "postgres", "postgresql":
 		return "postgres"
@@ -836,6 +1314,10 @@ func protocolForPort(port int) string {
 		return "redis"
 	case 1433:
 		return "mssql"
+	case 445:
+		return "smb"
+	case 5985, 5986:
+		return "winrm"
 	}
 	return ""
 }
@@ -856,6 +1338,10 @@ func defaultPortForProtocol(protocol string) int {
 		return 6379
 	case "mssql", "sqlserver":
 		return 1433
+	case "smb":
+		return 445
+	case "winrm":
+		return 5985
 	}
 	return 0
 }
@@ -910,20 +1396,13 @@ func credentialMatrixProtocol(protocol, target string) string {
 // outbound gate, credential decryption and matrix writeback stay in one place.
 // The original db_inspect error is returned unchanged after it records the
 // net_err/auth_fail cell.
-func (t *ToolSet) verifyCredentialDB(ctx context.Context, cred *db.TaskCredential, a credentialVerifyInput, target, kind string, limit int) (actool.Result, error) {
+func (t *ToolSet) verifyCredentialDB(ctx context.Context, cred *db.TaskCredential, a credentialVerifyInput, target, kind string) (actool.Result, error) {
 	host, port, database, err := databaseTarget(target, kind, a.Port)
 	if err != nil {
 		return actool.Errorf(err.Error()), nil
 	}
 	if explicit := strings.TrimSpace(a.Database); explicit != "" {
 		database = explicit
-	}
-	used, err := t.credentialAttemptsUsed(a.CredentialID, host, port, kind)
-	if err != nil {
-		return actool.Errorf("读取尝试次数失败：" + err.Error()), nil
-	}
-	if used >= limit {
-		return actool.Errorf(fmt.Sprintf("拒绝核验：凭据 #%d 对 %s:%d 已尝试 %d 次，达到单目标上限 %d", a.CredentialID, host, port, used, limit)), nil
 	}
 	username := strings.TrimSpace(a.Username)
 	if username == "" {
@@ -941,6 +1420,12 @@ func (t *ToolSet) verifyCredentialDB(ctx context.Context, cred *db.TaskCredentia
 	}
 	if pivot := strings.TrimSpace(a.Pivot); pivot != "" {
 		input["pivot"] = pivot
+	}
+	if zone := strings.TrimSpace(a.NetworkZone); zone != "" {
+		input["network_zone"] = zone
+	}
+	if a.InsecureTLS {
+		input["insecure_tls"] = true
 	}
 	raw, err := json.Marshal(input)
 	if err != nil {

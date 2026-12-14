@@ -1,5 +1,5 @@
 // Package agent wires real LLM-driven planner and work agents (on top of the
-// agent-core SDK) to the dual SQLite graph. See docs/ARTEX-架构设计.md
+// agent-core SDK) to the dual SQLite graph. See docs/EdgeRunner-架构设计.md
 // §4.3 (planner) and §4.4 (work agent).
 //
 // Provider configuration is read from the environment so the system runs with
@@ -145,7 +145,7 @@ const (
 	workerMaxOutputChars  = 12000
 )
 
-// workerExtraCompactableTools folds ARTEX's own bulk-output tools into the
+// workerExtraCompactableTools folds EdgeRunner's own bulk-output tools into the
 // MicroCompact whitelist: their bodies are reference-only (traffic rows, worker
 // traces, background task output) and can be re-read on demand.
 var workerExtraCompactableTools = []string{

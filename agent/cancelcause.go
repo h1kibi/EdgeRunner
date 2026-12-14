@@ -33,6 +33,8 @@ var (
 	// Task-level execution context.
 	AbortPausedByUser = cause("paused_by_user", "用户暂停了任务",
 		"用户通过任务控制接口（POST /api/tasks/{id}/control，action=pause）暂停了任务。本次 Planner/Worker 运行被主动取消；运行中的意图会退回 frontier(open)，恢复任务后重新领取并从头执行")
+	AbortEmergencyStopped = cause("emergency_stopped", "任务被紧急停止",
+		"操作者通过任务控制接口（POST /api/tasks/{id}/control，action=emergency_stop）紧急停止了任务。任务作用域的执行上下文已取消，本地跳板与监听器已关闭；目标侧通道仍需按清理清单人工确认。任务锁定为停止状态，清除紧急停止前不会启动新的动作")
 	AbortPausedByOrchestrator = cause("paused_by_orchestrator", "编排 Agent 暂停了任务",
 		"编排 Agent 调用了 pause_task 工具暂停本任务。本次 Planner/Worker 运行被主动取消；运行中的意图会退回 frontier(open)，恢复后重新执行")
 	AbortTaskDeleted = cause("task_deleted", "任务被删除",
@@ -65,6 +67,8 @@ var (
 	// Main Agent and standalone conversation contexts.
 	AbortChatStoppedByUser = cause("chat_stopped_by_user", "用户停止了本轮对话",
 		"用户点击了停止，主动中止本轮主 Agent 或会话 Agent 运行。已经产生的活动记录会保留，可以继续发送下一条消息")
+	AbortChatEmergencyStop = cause("chat_emergency_stopped", "任务紧急停止中止了主 Agent 对话",
+		"操作者紧急停止了任务，正在运行的主 Agent 对话被同步取消。清除紧急停止前，新的工具调用会被平台拒绝")
 	AbortChatPausedWithTask = cause("chat_paused_with_task", "任务暂停并中止了主 Agent 对话",
 		"用户暂停任务时，正在运行的主 Agent 对话也被同步取消。已经产生的活动记录会保留；恢复任务后不会自动重放本轮消息")
 	AbortChatTurnFinished = cause("chat_turn_finished", "本轮对话已正常结束并释放 context",

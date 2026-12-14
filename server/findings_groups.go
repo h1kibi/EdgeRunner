@@ -51,6 +51,61 @@ func (s *Server) findingAssetTree(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, tree)
 }
 
+// caseGroupView is one root-cause bucket in the case view.
+type caseGroupView struct {
+	Key       string       `json:"key"`
+	CaseID    string       `json:"case_id,omitempty"`
+	VulnClass string       `json:"vulnclass"`
+	Count     int          `json:"count"`
+	Critical  int          `json:"critical"`
+	High      int          `json:"high"`
+	Medium    int          `json:"medium"`
+	Low       int          `json:"low"`
+	Items     []FindingDTO `json:"items"`
+}
+
+// findingCaseView returns root-cause buckets for the current filter, one page at
+// a time. Group counts are exact under the same filter; each bucket carries only
+// its first member page, so a large root cause cannot force the whole result set
+// into one response. Member paging reuses the flat findings endpoint with
+// case_id=<id> or case_id=ungrouped.
+func (s *Server) findingCaseView(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	page := findingPaginationParam(q.Get("page"), 1, 0)
+	limit := findingPaginationParam(q.Get("limit"), 20, 50)
+	memberLimit := findingPaginationParam(q.Get("member_limit"), 20, 200)
+	groups, groupTotal, total, err := s.m.pg.ListFindingCaseGroups(findingFilterFromQuery(q), page, limit, memberLimit)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	var members []*db.DBFinding
+	for _, group := range groups {
+		members = append(members, group.Items...)
+	}
+	assets := s.resolveFindingAssets(members)
+	out := make([]caseGroupView, 0, len(groups))
+	for _, group := range groups {
+		view := caseGroupView{
+			Key: "ungrouped", VulnClass: group.VulnClass, Count: group.Count,
+			Critical: group.Critical, High: group.High, Medium: group.Medium, Low: group.Low,
+		}
+		if group.CaseID != nil {
+			view.CaseID = fmt.Sprintf("%d", *group.CaseID)
+			view.Key = "case:" + view.CaseID
+		}
+		view.Items = make([]FindingDTO, 0, len(group.Items))
+		for _, finding := range group.Items {
+			view.Items = append(view.Items, findingFromDB(finding, assets))
+		}
+		out = append(out, view)
+	}
+	writeJSON(w, 200, map[string]any{
+		"groups": out, "group_total": groupTotal,
+		"total": total, "page": page, "page_size": limit, "member_limit": memberLimit,
+	})
+}
+
 // findingGroups serves the task-group page used by the global findings view.
 // Findings inside a group continue to use the existing flat findings endpoint,
 // preserving dashboard/export clients and giving every expanded group its own

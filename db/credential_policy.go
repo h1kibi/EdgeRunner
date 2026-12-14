@@ -34,16 +34,27 @@ func normalizeCredentialPolicy(p CredentialPolicy) CredentialPolicy {
 	return p
 }
 
-// CredentialAttemptCount returns the recorded attempts for one credential ×
-// target × protocol cell. A missing cell counts as zero.
+// CredentialAttemptCount returns recorded attempts for the credential's
+// registered identity and target across all network zones.
 func (d *DB) CredentialAttemptCount(taskID, credID int64, host string, port int, protocol string) (int, error) {
+	return d.CredentialAttemptCountCell(taskID, credID, host, port, protocol, CredentialCellKey{})
+}
+
+// CredentialAttemptCountCell returns attempts for one identity and target
+// across all network zones. Zone labels do not establish the actual route.
+func (d *DB) CredentialAttemptCountCell(taskID, credID int64, host string, port int, protocol string, key CredentialCellKey) (int, error) {
 	if d == nil || taskID <= 0 || credID <= 0 {
 		return 0, errors.New("credential attempt count requires task and credential id")
 	}
 	var count int
-	err := d.QueryRow(`SELECT COALESCE(attempt_count,0) FROM credential_attempts
-WHERE task_id=$1 AND credential_id=$2 AND target_host=lower($3) AND target_port=$4 AND protocol=lower($5)`,
-		taskID, credID, host, port, protocol).Scan(&count)
+	err := d.QueryRow(`WITH cell AS (
+  SELECT COALESCE(NULLIF($6,''), (SELECT credential_cell_identity(c.username) FROM task_credentials c
+            WHERE c.task_id=$1 AND c.id=$2), '')::text AS identity
+)
+SELECT COALESCE(SUM(a.attempt_count),0) FROM credential_attempts a, cell
+WHERE a.task_id=$1 AND a.credential_id=$2 AND a.target_host=lower(btrim($3)) AND a.target_port=$4
+  AND a.protocol=lower(btrim($5)) AND a.identity=cell.identity`,
+		taskID, credID, host, port, protocol, normalizeCredentialIdentity(key.Identity)).Scan(&count)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, nil
 	}

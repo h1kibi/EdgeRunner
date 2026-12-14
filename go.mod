@@ -171,3 +171,9 @@ require (
 // norma is forked locally to carry the external-settlement request API used by
 // the Watchdog termination path (see third_party/norma/README-fork.md).
 replace github.com/Autumn-27/norma => ./third_party/norma
+
+// go-mitmproxy is forked locally to add the per-dial hook the recording proxy
+// needs: scope checks and address pinning must run on the address actually
+// connected, after DNS, for both the CONNECT tunnel and the separate plaintext
+// client. Upstream has no dialer hook (checked through v1.9.6).
+replace github.com/lqqyt2423/go-mitmproxy => ./third_party/go-mitmproxy

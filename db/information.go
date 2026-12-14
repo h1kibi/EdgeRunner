@@ -230,6 +230,16 @@ type IntentRoute struct {
 	// Effort is the intent's discrete run tier (probe/standard/deep). Empty on
 	// historical intents → NormalizeEffort maps them to standard.
 	Effort string
+	// Risk is the declared operational risk label (low/medium/high/unknown).
+	// It is planning metadata, not an authorization grant.
+	Risk string
+	// Tactics are declared multi-label tags. They are not proof that the tactic
+	// succeeded.
+	Tactics []string
+	// GoalIDs anchors the intent to the task goals it advances.
+	GoalIDs []int64
+	// Dependencies are the declared prerequisite groups (all/any/human).
+	Dependencies []IntentDependencyGroup
 }
 
 func ParseIntentRoute(n *Node) IntentRoute {
@@ -262,6 +272,27 @@ func ParseIntentRoute(n *Node) IntentRoute {
 	r.Budget = infoRouteBudget(raw["budget"])
 	r.BudgetUsed = infoRouteBudgetUsed(raw["route_budget_used"])
 	r.Effort = infoString(raw["effort"])
+	r.Risk = infoString(raw["risk"])
+	r.Tactics = infoStrings(raw["tactics"])
+	if list, ok := raw["goal_ids"].([]any); ok {
+		for _, item := range list {
+			if id := infoInt64(item); id > 0 {
+				r.GoalIDs = append(r.GoalIDs, id)
+			}
+		}
+	}
+	if list, ok := raw["depends_on"].([]any); ok {
+		for _, item := range list {
+			encoded, err := json.Marshal(item)
+			if err != nil {
+				continue
+			}
+			var group IntentDependencyGroup
+			if json.Unmarshal(encoded, &group) == nil && group.ID != "" {
+				r.Dependencies = append(r.Dependencies, group)
+			}
+		}
+	}
 	return r
 }
 

@@ -32,9 +32,10 @@ type ChatAgent struct {
 	proxyCACert    string
 	webSearch      WebSearchOpts
 	guard          *guard.Guard // optional; nil disables intercept hooks for chat
-	nonStreamingFn func() bool  // resolver: use non-streaming (Complete) path? (nil = streaming)
-	noaEnabledFn   func() bool  // resolver: use experimental noa compaction? (nil = off)
-	maxTokensFn    func() int   // resolver: per-reply output cap (nil/0 = send no cap)
+	guardResolver  func(context.Context) *guard.Guard
+	nonStreamingFn func() bool // resolver: use non-streaming (Complete) path? (nil = streaming)
+	noaEnabledFn   func() bool // resolver: use experimental noa compaction? (nil = off)
+	maxTokensFn    func() int  // resolver: per-reply output cap (nil/0 = send no cap)
 }
 
 func NewChatAgent(prov llm.Provider, model, workDir string, tx *transcript.Store, window int) *ChatAgent {
@@ -73,6 +74,13 @@ func (c *ChatAgent) SetWebSearch(o WebSearchOpts) { c.webSearch = o }
 // SetGuard attaches a guard (with user-configured intercept rules) to this chat
 // agent. Must be called before Chat; safe to call multiple times.
 func (c *ChatAgent) SetGuard(g *guard.Guard) { c.guard = g }
+
+// SetGuardResolver lets the host select a task-scoped guard for each run. The
+// resolver is called after the run's trusted RunInfo is attached to ctx; a nil
+// result keeps the static guard.
+func (c *ChatAgent) SetGuardResolver(fn func(context.Context) *guard.Guard) {
+	c.guardResolver = fn
+}
 
 // chatWorkDirSpec returns a working-directory notice appended to every chat
 // agent's system prompt. Mirrors artifactSpec but without pentest-specific
@@ -118,7 +126,7 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	// Pure assistant: DefaultTools as the base; AugmentTools layers in the key's
 	// visible skills/MCP and lets the DB tools table filter/override. DefaultTools
 	// have no tools-table rows, so they always pass through.
-	base := actool.DefaultTools()
+	base := defaultToolsWithUntrustedOutput()
 	// Preserve any TRUSTED task identity the host attached to ctx (a trigger fire runs
 	// on behalf of one task, and the tools used to resolve findings need it to
 	// disambiguate record ids from node ids). Only the session id is ours to set.
@@ -165,8 +173,14 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		NonStreaming: c.nonStreaming(), // 该 profile 选非流式时走 Provider.Complete
 		MaxTokens:    c.maxTokens(),    // 0 = 不发上限,由服务端默认值决定
 	}
-	if c.guard != nil {
-		opts.Hooks = c.guard.Hooks()
+	runGuard := c.guard
+	if c.guardResolver != nil {
+		if resolved := c.guardResolver(ctx); resolved != nil {
+			runGuard = resolved
+		}
+	}
+	if runGuard != nil {
+		opts.Hooks = runGuard.Hooks()
 	}
 	if c.tx != nil { // persist raw human↔AI conversation; one accumulating file per thread
 		opts.Transcript = c.tx

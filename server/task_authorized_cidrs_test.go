@@ -43,7 +43,7 @@ func TestTaskAuthorizedCIDRsHTTP(t *testing.T) {
 		return rec, payload.CIDRs
 	}
 
-	rec, cidrs := call(http.MethodPut, `{"cidrs":["10.0.0.0/8","10.0.0.0/8"]}`)
+	rec, cidrs := call(http.MethodPut, `{"cidrs":["10.0.0.0/8","10.0.0.0/8"],"reason":"initial scope"}`)
 	if rec.Code != http.StatusOK || len(cidrs) != 1 || cidrs[0] != "10.0.0.0/8" {
 		t.Fatalf("PUT status=%d cidrs=%v body=%s", rec.Code, cidrs, rec.Body.String())
 	}
@@ -51,7 +51,7 @@ func TestTaskAuthorizedCIDRsHTTP(t *testing.T) {
 	if rec.Code != http.StatusOK || len(cidrs) != 1 || cidrs[0] != "10.0.0.0/8" {
 		t.Fatalf("GET status=%d cidrs=%v body=%s", rec.Code, cidrs, rec.Body.String())
 	}
-	rec, _ = call(http.MethodPut, `{"cidrs":["not-a-cidr"]}`)
+	rec, _ = call(http.MethodPut, `{"cidrs":["not-a-cidr"],"reason":"invalid"}`)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("invalid PUT status=%d body=%s", rec.Code, rec.Body.String())
 	}
@@ -68,6 +68,8 @@ func TestTaskAuthorizedCIDRsHTTP(t *testing.T) {
 		`{"cidrs":[" "]}`,
 		`{"cidrs":{}}`,
 		`{"cidrs":[],"cidrs":[]}`,
+		`{"cidrs":[]}`,
+		`{"cidrs":[],"reason":" "}`,
 		`{"cidrs":[],"unknown":true}`,
 		`{"cidrs":["10.1.0.0/16"`,
 		`{"cidrs":[]} {"cidrs":[]}`,
@@ -80,17 +82,32 @@ func TestTaskAuthorizedCIDRsHTTP(t *testing.T) {
 			t.Fatalf("PUT %q changed stored scope: status=%d cidrs=%v", body, rec.Code, cidrs)
 		}
 	}
-	if rec, _ := call(http.MethodPut, `{"cidrs":[]}`+strings.Repeat(" ", maxAuthorizedCIDRsBody)); rec.Code != http.StatusRequestEntityTooLarge {
+	if rec, _ := call(http.MethodPut, `{"cidrs":[],"reason":"oversized"}`+strings.Repeat(" ", maxAuthorizedCIDRsBody)); rec.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("oversized PUT status=%d body=%s", rec.Code, rec.Body.String())
 	}
 	if rec, cidrs := call(http.MethodGet, ""); rec.Code != http.StatusOK || len(cidrs) != 1 || cidrs[0] != "10.0.0.0/8" {
 		t.Fatalf("oversized PUT changed stored scope: status=%d cidrs=%v", rec.Code, cidrs)
 	}
-	if rec, _ := call(http.MethodPut, `{"cidrs":[]}`); rec.Code != http.StatusOK {
+	if rec, _ := call(http.MethodPut, `{"cidrs":[],"reason":"explicit clear"}`); rec.Code != http.StatusOK {
 		t.Fatalf("explicit clear status=%d body=%s", rec.Code, rec.Body.String())
 	}
 	if rec, cidrs := call(http.MethodGet, ""); rec.Code != http.StatusOK || cidrs == nil || len(cidrs) != 0 {
 		t.Fatalf("explicit clear left scope: status=%d cidrs=%v", rec.Code, cidrs)
+	}
+	taskID, _ := strconv.ParseInt(task.ID, 10, 64)
+	changes, err := m.PG().ListTaskPolicyChanges(taskID, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(changes) != 2 {
+		t.Fatalf("policy changes = %d, want 2 (initial set + clear)", len(changes))
+	}
+	if changes[0].Reason != "explicit clear" || changes[0].Operator == "" ||
+		len(changes[0].Before) != 1 || len(changes[0].After) != 0 {
+		t.Fatalf("clear change = %+v", changes[0])
+	}
+	if changes[1].Reason != "initial scope" || len(changes[1].Before) != 0 || len(changes[1].After) != 1 {
+		t.Fatalf("initial change = %+v", changes[1])
 	}
 }
 
@@ -103,7 +120,7 @@ func TestCreateTaskCarriesAuthorizedCIDRs(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	s := &Server{ctx: ctx, m: m, engine: NewEngine(m), taskAgents: map[string]*taskAgentBundle{}}
-	body := `{"description":"envelope via create","goal":"scope","authorized_cidrs":["10.0.0.0/8","10.0.0.0/8"]}`
+	body := `{"description":"envelope via create","goal":"scope","engagement_type":"benchmark","authorized_cidrs":["10.0.0.0/8","10.0.0.0/8"]}`
 	req := httptest.NewRequest(http.MethodPost, "/api/tasks", strings.NewReader(body))
 	rec := httptest.NewRecorder()
 	s.createTask(rec, req)
@@ -131,7 +148,7 @@ func TestCreateTaskCarriesAuthorizedCIDRs(t *testing.T) {
 		t.Fatalf("created envelope = %v", cidrs)
 	}
 
-	bad := httptest.NewRequest(http.MethodPost, "/api/tasks", strings.NewReader(`{"description":"bad","goal":"scope","authorized_cidrs":["not-a-cidr"]}`))
+	bad := httptest.NewRequest(http.MethodPost, "/api/tasks", strings.NewReader(`{"description":"bad","goal":"scope","engagement_type":"benchmark","authorized_cidrs":["not-a-cidr"]}`))
 	badRec := httptest.NewRecorder()
 	s.createTask(badRec, bad)
 	if badRec.Code != http.StatusBadRequest {

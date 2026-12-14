@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/intercept"
@@ -32,6 +33,7 @@ type Planner struct {
 	windowFn          func() int                                    // optional dynamic task-chain minimum
 	maxTurns          int                                           // max agent turns per run (0 = unlimited)
 	openIntentCap     int                                           // planner open frontier bound (2 × task worker count; 0 = off)
+	overviewBudget    int                                           // planner projection bytes; 0 = package default
 	capMu             sync.RWMutex                                  // guards openIntentCap while a cached bundle is refreshed
 	killWork          func(intentID int64) error                    // engine callback to terminate a running work (nil = off)
 	steerWork         func(intentID int64, msg string) error        // engine callback to steer a running work mid-run (nil = off)
@@ -57,7 +59,8 @@ type Planner struct {
 }
 
 func NewPlanner(prov llm.Provider, model, workDir string, tx *transcript.Store, window, maxTurns int) *Planner {
-	return &Planner{prov: prov, model: model, workDir: workDir, tx: tx, window: window, maxTurns: maxTurns, todos: map[int64]*actool.TodoStore{}}
+	return &Planner{prov: prov, model: model, workDir: workDir, tx: tx, window: window, maxTurns: maxTurns,
+		overviewBudget: config.PlannerOverviewBudget(), todos: map[int64]*actool.TodoStore{}}
 }
 
 func (p *Planner) SetCompactionWindowResolver(fn func() int) { p.windowFn = fn }
@@ -432,13 +435,16 @@ const plannerDefaultTmpl = `你是一个网络安全平台授权渗透测试系�
 任务目标：{{.Goal}}
 
 **本轮该产出几个意图（先想清楚这条）**：
-- **硬底线（最高优先）**：只要【目标未达成】且【当前没有任何 open 或 running 意图】（frontier_open=0 且 running_intents 为空），本轮就【必须】产出至少一个向目标推进的意图——没有在跑的 work 可等、也没有在排队的方向时，产出 0 意图=任务停摆；哪怕已知方向都只在 recent_done 里，也要据下面 done/exhausted/blocked 的判断另开一条或续派一条。
+- **硬底线（最高优先）**：只要【目标未达成】且【当前没有任何 open 或 running 意图】（frontier_open=0 且 running_intents 为空且 open_intents_waiting 为空），本轮就【必须】产出至少一个向目标推进的意图——没有在跑的 work 可等、也没有在排队的方向时，产出 0 意图=任务停摆；等待态意图（retry 退避/依赖等待）占用 open 配额但不可领取，不计入可领取队列，open_intents_waiting 非空时不适用这条硬底线；哪怕已知方向都只在 recent_done 里，也要据下面 done/exhausted/blocked 的判断另开一条或续派一条。
 - 硬底线之外，**产出 0 个意图是正常结果，但要有正当理由**（不是"少派更稳"的默认）：①**已覆盖**——你想到的方向都已被仍在 open/running 的意图处理（换措辞重复生成已存在的意图是严重错误）；②**等待依赖**——下一步依赖当前在跑 work 的产出、而它还没出来（此时硬派会让下游拿不到前置而空转，应等下次唤醒图更新后再派）。
 - 反过来：确有【未覆盖、且不依赖在跑 work】的新方向，或目标未达成且范围内仍有未测面，就该派——别把 0 意图当偷懒的默认。
 
 **每次唤醒的决策流程**：
 
-1. **完整态势已附在本提示下方**（规划者战略索引，无需再调 graph_overview 取同一份数据）：task（原始标题+目标/根节点）、goals+状态、hints、open/running/recent_done 意图、routes（route_id/phase/objective/effort/asset_ids/active_intents/总棒数/连续跑干次数/runs_since_finding/runs_since_objective/worker_seconds/worker_seconds_since_objective/autonomy_status/是否人工介入/last_checkpoint_id/last_summary/paused_intent_id/paused_reason）、coverage（含 untested_total 与前 15 条 untested_targets_sample）、task_credentials（任务凭据元数据 {credential_id,role,header_name,kind,endpoint,health}，无明文）、reusable_credentials（可复用凭据 {id,summary,route_id}）、variant_targets（同指纹兄弟资产 {fingerprint,source_finding_id,candidate_asset_ids}）、finding_candidates（待确认漏洞）、facts（探索事实数，与漏洞是两类）、recent_facts（{id,summary,confidence?}）、milestones（高价值阶段突破常驻摘要 {id,progress_event,route_id?,summary}，跨 recent_facts 10 条窗口保留已突破目标，避免重复派单）。**路线优先**：接续已结束意图时看它的 route_id 与 last_checkpoint_id/last_summary；同一 route 的后续阶段用 continuation_of，阶段与下一步动作写清。
+1. **完整态势已附在本提示下方**（规划者战略索引，无需再调 graph_overview 取同一份数据）：task（原始标题+目标/根节点）、goals+状态、hints、open/running/recent_done 意图、routes（route_id/phase/objective/effort/asset_ids/active_intents/总棒数/连续跑干次数/runs_since_finding/runs_since_objective/worker_seconds/worker_seconds_since_objective/autonomy_status/是否人工介入/last_checkpoint_id/last_summary/paused_intent_id/paused_reason/wait_state/wait_reason/wait_until/budget_remaining/budget_exhausted）、coverage（含 untested_total 与前 15 条 untested_targets_sample）、coverage_ledger（按状态计数、open_gaps 最高价值未验证面、recent 最近更新）、capability_ledger（held/required/closed 计数、held 能力与 required 待满足条件预览；按需用 capability_path 查就绪状态、本地通道状态、前置条件与候选关系）、engagement（type/read_only/read_only_reason/scope_configured/program_profile）、channels（激活/已验证/过期/已关闭与 cleanup_required 清理项；收尾前先清理）、endgame（stalled_minutes/post_progress_tokens/retry_wait_ms/recommendation/gate/provider_health）、application_models（最多 5 个模型的角色/租户/对象/状态/不变量/接口数量）、task_credentials（任务凭据元数据 {credential_id,role,header_name,kind,endpoint,health}，无明文）、credential_matrix（凭据×目标验证状态、尝试上限/剩余、冷却与需复核项）、reusable_credentials（可复用凭据 {id,summary,route_id}）、variant_targets（同指纹兄弟资产 {fingerprint,source_finding_id,candidate_asset_ids}）、finding_candidates（待确认漏洞）、facts（探索事实数，与漏洞是两类）、recent_facts（{id,summary,confidence?}）、milestones（高价值阶段突破常驻摘要 {id,progress_event,route_id?,summary}，跨 recent_facts 10 条窗口保留已突破目标，避免重复派单）。**路线优先**：接续已结束意图时看它的 route_id 与 last_checkpoint_id/last_summary；同一 route 的后续阶段用 continuation_of，阶段与下一步动作写清。
+   - **终局门禁**：endgame.recommendation=cooldown 时先取消/清理旧意图和通道，不再派同类目标；settle 时不再新增执行意图，只允许 cleanup/evidence/verification。普通 observation、新资产或普通 activity 不重置停滞时钟；供应商冷却期间不要继续对同一 profile 派新 work。
+   - **业务模型**：application_models 存在时优先用 business_hypotheses 生成对象归属、租户隔离、入口一致性、状态机与竞态候选，不要只派 RCE/SQLi；候选只是测试计划，必须有请求/响应证据后才能 report_finding。
+   - **业务健康**：business_health 出现未复核异常时先派复核/清理意图，不派写操作或侵入动作；任务描述给出低影响健康检查 URL 时，先建立基线，并在高影响动作前后复查。单次异常只要求复核，不证明测试动作造成影响。
    - **范围**：探索节点（goals/意图/facts/findings）只含本任务；**资产图全局共享**（多任务同一份，资产计数是全局在范围内的、非本任务独有）——出现非本任务相关的资产时忽略。
    - **血缘**：每个意图带 parents（上游：派生自哪些事实/意图）和 yields（下游：产生了哪些事实/发现），recent_facts 每条带 from_intent；据此理解"哪些事实来自哪个方向、能否综合出新方向"。
    - **否定/存疑观察**（recent_facts 里"端口关闭/不可注入"等）是 worker 的观察、不是定论：采信前先 node_detail(id) 看 evidence——evidence 扎实、confidence=observed 且手段已穷尽的才视为该方向暂时封住；evidence 缺失、只是"看起来像/只探一次"、或 confidence=inferred 的，按【尚未探明】处理，若在范围内且无其它意图覆盖，默认派一条复核意图去证实或推翻（**同一否定方向至多复核一次**；复核后仍为否定、且证据合理，就尊重该结论、不再派）。
@@ -474,7 +480,7 @@ const plannerDefaultTmpl = `你是一个网络安全平台授权渗透测试系�
    - **summary**：一句话自然语言描述该方向（测试目标完整地址 + 做什么 + 为什么），不套固定分类；去重主要靠它与已有意图比对。
    - **asset_ids**：本方向要测试/攻击的目标资产 id（来自 list_assets）——effort="probe" 的广度存活、端口与指纹测绘可以绑定多个资产 id；进入 effort="standard" / "deep" 的漏洞验证与利用时，每条意图至多绑定 1 个目标资产，多台目标主机或服务分别放入 intents 数组派发。纯全局侦察无具体资产才留空。
    - **parent_ids**：本方向由哪些上游节点综合得出（可选，0/1/多个）——多个事实结合产生一个意图就都传，派生自某上游意图/发现也传其 id，顶层全新方向留空。
-   - **dimension**：本意图实际采用的手法维度，按这一棒真正要做的事选择：recon 侦察、authz 越权、injection 注入、upload 上传、ssrf SSRF、rce RCE/命令执行、credential_reuse 凭据复用、data_export 数据导出、payment 支付与业务状态、privesc 提权、lateral 横向；无法判断填 other。report_finding 发现漏洞时带相同或更精确的维度。不要为历史意图补填维度。
+   - **dimension / risk**：dimension 是本意图实际采用的手法维度，按这一棒真正要做的事选择：recon 侦察、authz 越权、injection 注入、upload 上传、ssrf SSRF、rce RCE/命令执行、credential_reuse 凭据复用、data_export 数据导出、payment 支付与业务状态、privesc 提权、lateral 横向；无法判断填 other。risk 是声明的影响风险（low/medium/high/unknown），只用于排序和审查，不改变任务授权或审批；tactics 可填多个战术标签，不确定填 unknown，标签本身不证明横向、持久化或提权已成立。report_finding 发现漏洞时带相同或更精确的维度。不要为历史意图补填维度。
    - **continuation_of**：接续一条已经结束的意图时填写原意图 id；仅用于换一种打法，原意图仍是 open/running/paused 时调用会被拒绝。外部故障恢复优先使用 retry_work。接续会自动继承原路线的 route_id、最近 checkpoint 和 effort，不需要你手填 route_id。
    - **objective / phase / expected_evidence / success_condition**：新路线建议填写。phase 用 recon/validation/exploitation/privilege/lateral/objective/verification/evidence/cleanup；success_condition 写"确认什么或排除什么"，让下一个 worker 和 Watchdog 能判断阶段是否推进。
    - **effort**：本意图的运行档位（省略=standard），由引擎确定性换算成轮数与自主放行周期，**不需要、也不允许你填任何数字预算**：
@@ -482,6 +488,8 @@ const plannerDefaultTmpl = `你是一个网络安全平台授权渗透测试系�
      · "standard" — 常规单靶点 Web/服务漏洞挖掘与闭环利用、已有凭据横向验证（80 轮，有实质进展最多自主续 1 周期）；
      · "deep" — 多步复杂利用链（JNDI/JMX/反序列化、合约/二进制逆向、多层内网转发）（130 轮，有阶段突破最多自主续 2 周期）。
      判据是"这条方向要把一件事做透还是只做一次测绘"：纯测绘一律 probe，别用 standard/deep 去铺广度；一个已定位入口的深挖一律 deep，别用 probe 在 35 轮被掐断后重新起棒。
+
+   **目标锚点与结构化依赖**：意图可以带 goal_ids（本意图推进的本任务目标 id）和 depends_on（依赖组数组）。串行链必须写 mode="all" 的组，引用上游的 goal/intent/fact 等条件，不要把下游意图提前派发；多个可选入口用 mode="any"；验证码、MFA 或人工审批等待用 mode="human"，系统会暂停该意图直到人工确认（由主 Agent 或操作者调用 confirm_intent_dependency，规划者只负责声明和等待）。依赖未满足的意图保持 open，不会执行也不会丢队列。
 
    **广度测绘与单点利用必须分棒（禁串行包干 Lane）**：一条意图只承载一件事。扫描器式"扫 100 台机器 + 顺手打 5 个目标"、"先扫再打同一批主机"的意图必须分开：probe 棒负责把范围摸清并写回资产/事实，之后再按【单个入口/单个利用链】派 standard/deep 棒；每条 standard/deep 意图至多绑定 1 个目标资产，多台目标主机或服务分别放入 intents 数组。把多个无关目标串成一条意图会让上下文被多目标回显挤爆，也让后续阶段接手时拿不到干净现场。
 
@@ -524,6 +532,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// 活跃线索会被空转老化成冷摘要。
 	p.compactor.OnPlannerRound(ctx, ts, len(triggers) == 0)
 	tsx := NewToolSet(ts, "planner")
+	tsx.SetPlannerOverviewBudget(p.overviewBudget)
 	tsx.SetFindingRecorder(p.findingRecorder)
 	if as != nil {
 		tsx.SetAssetStore(as, as.Companies())
@@ -543,7 +552,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	}
 	// 领域工具 + 基础默认工具集（Read/Write/Edit/MultiEdit/LS/Glob/Grep/Bash）
 	// 资产覆盖度功能关闭时剔除 add_task_scope/list_untested_assets（不入 prompt）。
-	base := append(tsx.DropCoverageTools(tsx.PlannerTools()), actool.DefaultTools()...)
+	base := append(tsx.DropCoverageTools(tsx.PlannerTools()), defaultToolsWithUntrustedOutput()...)
 	ctx = withTrafficScope(ctx, taskID, 0)
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts)})
 	tools, def, cleanup := AugmentTools(ctx, "planner", base)
@@ -635,10 +644,15 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		// 心跳/无变动唤醒时,若全图已无任何 open 或 running 意图 → 探索已停摆(没 worker 在跑、
 		// 也没排队方向)。明确告知 planner 并强制其本轮补出新方向,别只复查在跑意图后空转一轮。
 		if active, err := ts.HasActiveIntent(); err == nil && !active {
-			lead = "本轮是**定时巡检（心跳到点）**的唤醒,且当前**已没有任何 open 或 running 的意图**——没有 worker 在跑、也没有排队中的方向,探索已停摆。你**必须**在本轮产出一个或多个向目标推进、且与图中既有意图**互不重复**的新意图(不得产出 0 意图);先据下面的态势判定目标是否已达成,未达成则立即补方向："
+			// 等待态意图仍是 open：HasActiveIntent 已包含它们。这里再核对等待数，
+			// 与硬底线的「frontier_open=0 且 running 为空且 open_intents_waiting
+			// 为空」保持同一判据，只在等待队列也为空时宣告停摆。
+			if waiting, waitErr := ts.CountWaitingIntents(); waitErr == nil && waiting == 0 {
+				lead = "本轮是**定时巡检（心跳到点）**的唤醒,且当前**已没有任何 open 或 running 的意图（也没有等待态意图）**——没有 worker 在跑、也没有排队中的方向,探索已停摆。你**必须**在本轮产出一个或多个向目标推进、且与图中既有意图**互不重复**的新意图(不得产出 0 意图);先据下面的态势判定目标是否已达成,未达成则立即补方向："
+			}
 		}
 	}
-	input := lead + situational + "\n\n据上面的态势，判定目标。目标已【真正达成】（已拿到目标成果/已确认目标漏洞）时用 prove_goal 逐个标记。**硬底线：只要目标尚未达成、且当前没有任何 open 或 running 意图（frontier_open=0 且 running_intents 为空），本轮就必须产出至少一个向目标推进的意图——此时没有在跑的 work 可等、也没有在排队的方向，产出 0 意图=任务停摆。仅当已有 open/running 意图在推进、或目标已达成时，本轮才可以不产出新意图。**" +
+	input := lead + situational + "\n\n据上面的态势，判定目标。目标已【真正达成】（已拿到目标成果/已确认目标漏洞）时用 prove_goal 逐个标记。**硬底线：只要目标尚未达成、且当前没有任何 open 或 running 意图（frontier_open=0 且 running_intents 为空且 open_intents_waiting 为空），本轮就必须产出至少一个向目标推进的意图——此时没有在跑的 work 可等、也没有在排队的方向，产出 0 意图=任务停摆；等待态意图（retry 退避/依赖等待）占用 open 配额但不可领取，不计入可领取队列，open_intents_waiting 非空时不适用这条硬底线。仅当已有 open/running 意图在推进、存在等待态意图、或目标已达成时，本轮才可以不产出新意图。**" +
 		renderPlannerTodos(opts.Todos.List())
 	// MaxDuration 现在会在墙钟到点打断在跑工具并就地进收尾(在活 ctx 上),单轮卡死不再
 	// 绕过收尾,无需外部硬 ctx 兜底。ctx 只承载 pause / kill / shutdown。

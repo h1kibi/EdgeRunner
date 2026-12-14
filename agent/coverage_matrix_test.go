@@ -38,6 +38,11 @@ func (f *dimensionFixture) addWebAsset(t *testing.T) {
 	if _, err := f.as.UpsertHTTPService(db.UpsertHTTPServiceReq{URL: "https://shop.example.test/", TaskID: f.task.ID}); err != nil {
 		t.Fatal(err)
 	}
+	// insert_assets records the scope alongside the asset; the matrix uses that
+	// scope as its denominator, so the fixture must do the same.
+	if _, err := f.as.AddAgentScope(f.task.ID, "root_domain", "example.test", "fixture scope", "manual"); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func dimensionMatrix(t *testing.T, ts *ToolSet) map[string]any {
@@ -374,6 +379,11 @@ func TestDimensionCoverageOutputBounded(t *testing.T) {
 	if _, err := f.as.UpsertIP(db.UpsertIPReq{IP: "10.20.30.40", TaskID: f.task.ID}); err != nil {
 		t.Fatal(err)
 	}
+	// The same literal is used by insert_assets tests; leaving a task-scoped IP
+	// row makes their zone-less side-effect lookup nondeterministic.
+	t.Cleanup(func() {
+		_, _ = f.d.Exec(`DELETE FROM assets WHERE type='ip' AND ip='10.20.30.40'`)
+	})
 	matrix := dimensionMatrix(t, f.ts)
 	raw, err := json.Marshal(matrix)
 	if err != nil {
@@ -434,5 +444,39 @@ func TestDimensionCoverageUsesPerAssetOverrides(t *testing.T) {
 	row := matrixRow(t, matrix, DimensionRecon)
 	if row == nil || row["applicable_assets"] != len(assets) {
 		t.Fatalf("recon row = %+v", row)
+	}
+}
+
+// The matrix denominator follows the task scope plus direct sources, the same
+// basis as graph_overview.coverage. An asset owned only by another task still
+// counts when it falls inside this task's scope.
+func TestDimensionCoverageUsesScopeDenominator(t *testing.T) {
+	f := newDimensionFixture(t)
+	other, err := f.d.CreateTask("scope owner", "other task", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.d.DeleteTask(other.ID) })
+	if _, err := f.as.UpsertHTTPService(db.UpsertHTTPServiceReq{
+		URL: "https://scope-only.example.test/", TaskID: other.ID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.as.AddAgentScope(f.task.ID, "root_domain", "example.test", "test scope", "manual"); err != nil {
+		t.Fatal(err)
+	}
+	coverage, err := f.as.TaskCoverageWithSources(f.task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if coverage.Denominator == 0 {
+		t.Fatal("fixture scope matched no assets")
+	}
+	matrix := dimensionMatrix(t, f.ts)
+	if got, want := matrix["assets"], coverage.Denominator; got != want {
+		t.Fatalf("matrix assets=%v want scope denominator=%d", got, want)
+	}
+	if row := matrixRow(t, matrix, DimensionAuthz); row == nil || row["status"] != "untested" {
+		t.Fatalf("authz row = %#v", row)
 	}
 }

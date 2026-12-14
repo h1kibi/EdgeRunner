@@ -188,18 +188,19 @@ func VerifyBridgeRequest(token, value string, now time.Time) (action, target str
 }
 
 type httpBridgeDriver struct {
-	url    string
-	token  string
-	header string
-	lang   string
-	mode   string
-	max    int
-	parent *Session
-	client *http.Client
-	close  sync.Once
-	mu     sync.Mutex
-	active map[net.Conn]struct{}
-	caps   DriverCapabilities
+	url      string
+	dialAddr string
+	token    string
+	header   string
+	lang     string
+	mode     string
+	max      int
+	parent   *Session
+	client   *http.Client
+	close    sync.Once
+	mu       sync.Mutex
+	active   map[net.Conn]struct{}
+	caps     DriverCapabilities
 }
 
 func newHTTPBridgeDriver(ctx context.Context, spec Spec, parent *Session) (*httpBridgeDriver, error) {
@@ -245,14 +246,15 @@ func newHTTPBridgeDriver(ctx context.Context, spec Spec, parent *Session) (*http
 		return nil, fmt.Errorf("half 目前仅支持 php 桥，%s 模板未实现半双工动作", lang)
 	}
 	d := &httpBridgeDriver{
-		url:    spec.BridgeURL,
-		token:  token,
-		header: BridgeHeaderName(token),
-		lang:   lang,
-		mode:   mode,
-		max:    max,
-		parent: parent,
-		active: make(map[net.Conn]struct{}),
+		url:      spec.BridgeURL,
+		dialAddr: strings.TrimSpace(spec.DialAddr),
+		token:    token,
+		header:   BridgeHeaderName(token),
+		lang:     lang,
+		mode:     mode,
+		max:      max,
+		parent:   parent,
+		active:   make(map[net.Conn]struct{}),
 	}
 	transport := &http.Transport{
 		Proxy:                 nil,
@@ -268,11 +270,17 @@ func newHTTPBridgeDriver(ctx context.Context, spec Spec, parent *Session) (*http
 }
 
 func (d *httpBridgeDriver) dialUnderlying(ctx context.Context, network, addr string) (net.Conn, error) {
+	// The bridge URL keeps the hostname for TLS SNI and the Host header; the
+	// socket goes to the address the outbound policy already checked.
+	dialAddr := d.dialAddr
+	if dialAddr == "" {
+		dialAddr = addr
+	}
 	if d.parent != nil && d.parent.Driver() != nil {
-		return d.parent.Driver().DialContext(ctx, network, addr)
+		return d.parent.Driver().DialContext(ctx, network, dialAddr)
 	}
 	var dialer net.Dialer
-	return dialer.DialContext(ctx, network, addr)
+	return dialer.DialContext(ctx, network, dialAddr)
 }
 
 func (d *httpBridgeDriver) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {

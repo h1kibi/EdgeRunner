@@ -117,4 +117,12 @@ func TestInterceptDetailHTTP(t *testing.T) {
 	if r := do(http.MethodPost, decisionPath, `{"decision":"allowed"}`, true); r.Code != 409 {
 		t.Fatalf("duplicate decision: %d", r.Code)
 	}
+	r = do(http.MethodGet, path, "", true)
+	var decided db.InterceptDetail
+	if r.Code != 200 || json.Unmarshal(r.Body.Bytes(), &decided) != nil {
+		t.Fatalf("decided detail: %d %s", r.Code, r.Body.String())
+	}
+	if decided.DecidedBy != sharedAdminAuditLabel {
+		t.Fatalf("decided_by = %q, want %q", decided.DecidedBy, sharedAdminAuditLabel)
+	}
 }

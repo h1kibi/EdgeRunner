@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -72,16 +73,7 @@ func (t *ToolSet) webRecon() actool.CoreTool {
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
-			host := base.Hostname()
-			port := base.Port()
-			if port == "" {
-				port = map[bool]string{true: "443", false: "80"}[strings.EqualFold(base.Scheme, "https")]
-			}
-			portNum, _ := strconv.Atoi(port)
 			pivotName := strings.TrimSpace(a.Pivot)
-			if err := t.checkEgress(pivotName, host, portNum, base.String()); err != nil {
-				return actool.Errorf("web_recon 被出站检查拒绝：" + err.Error()), nil
-			}
 			timeout := time.Duration(a.TimeoutMS) * time.Millisecond
 			if timeout <= 0 {
 				timeout = 8 * time.Second
@@ -93,13 +85,29 @@ func (t *ToolSet) webRecon() actool.CoreTool {
 			if maxJS > 20 {
 				maxJS = 20
 			}
+			// One run issues many requests, so pacing and the destination check run
+			// per request here. A pooled connection outlives the DNS answer and the
+			// policy that authorized it: after a rule change or a DNS change it may
+			// still point at an address the current policy forbids. Keep-alive is
+			// therefore off, and every request dials the address dialTarget resolves
+			// and authorizes at that moment.
 			client := &http.Client{
 				Timeout: timeout,
-				Transport: &http.Transport{
-					DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-						return t.dialTarget(ctx, pivotName, network, addr)
+				Transport: &webEgressTransport{
+					base: &http.Transport{
+						DisableKeepAlives: true,
+						DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+							rawURL, _ := ctx.Value(webDialURLKey{}).(string)
+							return t.dialTarget(ctx, pivotName, network, addr, rawURL)
+						},
+						TLSClientConfig: &tls.Config{InsecureSkipVerify: a.InsecureTLS},
 					},
-					TLSClientConfig: &tls.Config{InsecureSkipVerify: a.InsecureTLS},
+					check: func(ctx context.Context, req *http.Request) error {
+						if err := t.checkEgress(ctx, pivotName, req.URL.Hostname(), webURLPort(req.URL), req.URL.String()); err != nil {
+							return &webEgressDeniedError{err: err}
+						}
+						return nil
+					},
 				},
 				CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 			}
@@ -141,6 +149,9 @@ func (t *ToolSet) webRecon() actool.CoreTool {
 				}
 				body, code, ctype, ferr := webReconFetch(ctx, client, u.String(), base.String())
 				if ferr != nil {
+					if reason, denied := webEgressDenial(ferr); denied && strings.EqualFold(u.Hostname(), base.Hostname()) {
+						return actool.Errorf("web_recon 被出站检查拒绝：" + reason), nil
+					}
 					continue
 				}
 				fetched = append(fetched, fetchResult{path: u.Path, url: u.String(), body: body, code: code, ctype: ctype})
@@ -219,6 +230,60 @@ func (t *ToolSet) webRecon() actool.CoreTool {
 			}
 			return jsonResult(summary)
 		})
+}
+
+// webDialURLKey carries the request URL from RoundTrip to the transport's dial,
+// so the dial-time policy check sees the same URL rules as the request check.
+type webDialURLKey struct{}
+
+// webEgressTransport runs the task's egress check once per HTTP request, before
+// the request is sent. One web_recon run issues dozens of requests; checking only
+// at entry would pace and authorize a fraction of them.
+type webEgressTransport struct {
+	base  http.RoundTripper
+	check func(ctx context.Context, req *http.Request) error
+}
+
+func (p *webEgressTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if err := p.check(req.Context(), req); err != nil {
+		return nil, err
+	}
+	ctx := context.WithValue(req.Context(), webDialURLKey{}, req.URL.String())
+	return p.base.RoundTrip(req.WithContext(ctx))
+}
+
+// webEgressDeniedError marks one request refused by the task's egress policy, so
+// the tool reports the refusal instead of silently skipping the URL.
+type webEgressDeniedError struct{ err error }
+
+func (e *webEgressDeniedError) Error() string { return e.err.Error() }
+func (e *webEgressDeniedError) Unwrap() error { return e.err }
+
+func webEgressDenial(err error) (string, bool) {
+	var denied *webEgressDeniedError
+	if errors.As(err, &denied) {
+		return denied.err.Error(), true
+	}
+	return "", false
+}
+
+// webURLPort returns the port the request is sent to, using the scheme default
+// when the URL omits it.
+func webURLPort(u *url.URL) int {
+	if u == nil {
+		return 0
+	}
+	if text := u.Port(); text != "" {
+		port, err := strconv.Atoi(text)
+		if err == nil {
+			return port
+		}
+		return 0
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return 443
+	}
+	return 80
 }
 
 func webReconFetch(ctx context.Context, client *http.Client, target, referer string) ([]byte, int, string, error) {
@@ -475,31 +540,117 @@ func firstWebClues(in []map[string]any, limit int) []map[string]any {
 	return in
 }
 
-// captureWebReconClues stores secret-like clues as credential candidates after
-// verifying they appear verbatim in the clue text.
-func (t *ToolSet) captureWebReconClues(endpoint string, clues []map[string]any) int {
-	if t.creds == nil || t.taskID <= 0 {
-		return 0
+// webConnectionClue is one parsed connection string. Redacted always carries a
+// masked userinfo so artifacts and summaries never hold the plaintext password.
+type webConnectionClue struct {
+	Redacted  string
+	Username  string
+	Password  string
+	Scheme    string
+	Endpoint  string
+	HasSecret bool
+}
+
+func parseWebConnectionString(value string) (webConnectionClue, bool) {
+	raw := strings.TrimSpace(value)
+	if raw == "" {
+		return webConnectionClue{}, false
 	}
+	prefix := ""
+	if strings.HasPrefix(strings.ToLower(raw), "jdbc:") {
+		prefix = raw[:len("jdbc:")]
+		raw = raw[len("jdbc:"):]
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" {
+		return webConnectionClue{}, false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if i := strings.IndexByte(scheme, '-'); i > 0 {
+		scheme = scheme[:i]
+	}
+	clue := webConnectionClue{Redacted: prefix + u.String(), Scheme: scheme, Endpoint: u.Host}
+	if u.User == nil {
+		return clue, true
+	}
+	clue.Username = u.User.Username()
+	password, ok := u.User.Password()
+	if !ok || password == "" {
+		return clue, true
+	}
+	masked := *u
+	masked.User = url.UserPassword(clue.Username, "***")
+	redacted := masked.String()
+	redacted = strings.NewReplacer("%2A%2A%2A", "***", "%2a%2a%2a", "***").Replace(redacted)
+	clue.Redacted = prefix + redacted
+	clue.Password = password
+	clue.HasSecret = true
+	return clue, true
+}
+
+// captureWebReconClues stores secret-like clues and connection-string userinfo
+// as credential candidates. Every connection string is replaced with its masked
+// form before the caller writes the artifact, including when no credential
+// service is available.
+func (t *ToolSet) captureWebReconClues(endpoint string, clues []map[string]any) int {
 	captured := 0
 	for _, c := range clues {
-		if c["kind"] != "secret_like" {
-			continue
-		}
-		value, _ := c["value"].(string)
-		if value == "" || !db.VerifyCredentialInSourceText(value, value) {
-			continue
-		}
-		field, _ := c["field"].(string)
-		_, err := t.creds.StoreCandidate(t.taskID, db.TaskCredential{
-			Role: "web", Kind: "token", Username: "", Endpoint: endpoint,
-			Protocol: "http", Health: "unknown",
-		}, value)
-		if err == nil {
-			captured++
-			c["captured_as_credential"] = true
-			c["field"] = field
+		switch c["kind"] {
+		case "secret_like":
+			captured += t.captureWebSecretClue(endpoint, c)
+		case "connection_string":
+			captured += t.captureWebConnectionClue(endpoint, c)
 		}
 	}
 	return captured
+}
+
+func (t *ToolSet) captureWebSecretClue(endpoint string, c map[string]any) int {
+	if t.creds == nil || t.taskID <= 0 {
+		return 0
+	}
+	value, _ := c["value"].(string)
+	if value == "" || !db.VerifyCredentialInSourceText(value, value) {
+		return 0
+	}
+	field, _ := c["field"].(string)
+	stored, err := t.creds.StoreCandidate(t.taskID, db.TaskCredential{
+		Role: "web", Kind: "token", Username: "", Endpoint: endpoint,
+		Protocol: "http", Health: "unknown",
+	}, value)
+	if err != nil {
+		return 0
+	}
+	c["captured_as_credential"] = true
+	c["credential_id"] = stored.ID
+	c["secret_hint"] = stored.SecretHint
+	c["field"] = field
+	// The plaintext must not travel to the model or the artifact once the
+	// ledger holds the encrypted value.
+	delete(c, "value")
+	return 1
+}
+
+func (t *ToolSet) captureWebConnectionClue(endpoint string, c map[string]any) int {
+	value, _ := c["value"].(string)
+	parsed, ok := parseWebConnectionString(value)
+	if !ok || !parsed.HasSecret {
+		return 0
+	}
+	c["value"] = parsed.Redacted
+	c["connection_scheme"] = parsed.Scheme
+	if t.creds == nil || t.taskID <= 0 {
+		return 0
+	}
+	stored, err := t.creds.StoreCandidate(t.taskID, db.TaskCredential{
+		Role: "web", Kind: "password", Username: parsed.Username,
+		Endpoint: parsed.Endpoint, Protocol: parsed.Scheme, Health: "unknown",
+	}, parsed.Password)
+	if err != nil {
+		return 0
+	}
+	c["captured_as_credential"] = true
+	c["credential_id"] = stored.ID
+	c["secret_hint"] = stored.SecretHint
+	return 1
 }

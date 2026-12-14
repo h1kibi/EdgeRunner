@@ -93,3 +93,28 @@ func TestOASTListenPrecedence(t *testing.T) {
 		t.Fatal("ARTEX_OAST_DISABLED=1 did not disable the listener")
 	}
 }
+
+func TestPlannerOverviewBudgetPrecedenceAndClamp(t *testing.T) {
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(cfg, []byte(`{"planner":{"overview_budget_bytes":20000}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ARTEX_CONFIG", cfg)
+	t.Setenv("ARTEX_PLANNER_OVERVIEW_BYTES", "")
+	if got := PlannerOverviewBudget(); got != 20000 {
+		t.Fatalf("config budget = %d", got)
+	}
+	t.Setenv("ARTEX_PLANNER_OVERVIEW_BYTES", "30000")
+	if got := PlannerOverviewBudget(); got != 30000 {
+		t.Fatalf("env budget = %d", got)
+	}
+	t.Setenv("ARTEX_PLANNER_OVERVIEW_BYTES", "1")
+	if got := PlannerOverviewBudget(); got != 2048 {
+		t.Fatalf("low clamp = %d", got)
+	}
+	t.Setenv("ARTEX_PLANNER_OVERVIEW_BYTES", "9999999")
+	if got := PlannerOverviewBudget(); got != 131072 {
+		t.Fatalf("high clamp = %d", got)
+	}
+}

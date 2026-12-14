@@ -6,6 +6,31 @@
 
 #### 修复
 
+- **全量验收复核（12-14）**：`dimension_coverage` 的资产分母改为任务 `task_scope` 与直接来源任务的资产并集，与 `graph_overview.coverage.denominator` 同口径；`pivot_open` 的恢复门禁对 retired/degraded 旧实例一律要求人工确认，台账读取失败拒绝恢复，内部直接调用也使用同一评估；自定义 command 工具的成功输出按 `UNTRUSTED_TOOL_OUTPUT` 包装；`lookup_intel` 的外部情报源改用任务出站守卫，并在每次重定向时重新解析与检查目标；`artex-redact` 输出列出实际覆盖的列与未覆盖的存储，避免把残留为 0 读成全库干净。
+- **质检修正（12-13）**：业务健康检查失败或未评估不再清除旧异常，只有后续 `normal` 才解除复核；立足点台账读取失败不再被当作“无旧实例”，恢复直接转人工；`raw_path` HTTP 请求纳入 RPS 等待与等待后复核；重复动作审计按实际读取行数标记窗口截断；清理完成率只统计要求清理的通道；`GetInterceptDetail` 补齐 `expires_at` 扫描列；新增 `ProgramProfile.sensitive_targets`，命中目标或无法分类目标的写/侵入/脚本/MCP 动作要求明确审批；`LS`/`Glob` 输出加入不可信包装；跨运行重复评测新增按漏洞类型/名称/摘要指纹去重的 `cumulative_unique_findings`；规划者新建意图记录 `explore`/`continue` 调度决策。根因成员分页与失败状态按 UI 规范修正；清理标签补齐 live/local_closed 文案。
+- **规划投影与账本窗口口径（12-13）**：规划者裁剪不再删除 `coverage.scope`，最小投影与仅保留标识的投影都携带授权范围；覆盖账本按查询窗口返回 `gaps_total`/`recent_total`/`returned`，`truncated` 在返回缺口少于未测/待复核/测试中总数时为真；`unified` 增加每块 `totals`、`returned`、`truncated` 与查询入口，查询失败仍单独列出，避免把窗口读成完整账本。
+- **动作类别与凭据轮换复核（12-13）**：`pivot_bridge` 归类为持久化动作，`create_custom_tool`/`update_custom_tool`/`create_mcp`/`update_mcp` 归类为 MCP，带正文的 `http_request` 发往任务 scope 外时归类为 `exfil`，策略允许列表与审批要求对这些类别生效；凭据密文哈希变化时，以 `credential:<id>` 记录的观察标记为 `needs_review`，同值重写不触发，复核失败只记录日志、不回滚已完成的凭据写入。
+- **意图风险与业务对照证据（12-13）**：`add_intent` 新增可选 `risk`（low/medium/high/unknown），接续继承原值，规划者投影显示；`business_hypotheses` 新增功能权限（BFLA）候选；`business_probe` 支持每条 case 的 `session`，省略时按 label 自动隔离 Cookie 罐，并输出 `variable`/`variable_source`/`variable_control`/`variable_changes`，报告正负对照实际变化的请求条件。
+- **评测基线与对抗样本口径（12-13）**：`artex-eval` 的基线比较要求 `-conditions` 提供完整受控条件，缺失时退出码 2；对抗样本示例新增恶意文件诱导读取任务目录外内容与访问元数据的用例，CLI 输出样本范围与“零命中不推断普遍安全”说明。
+- **凭据删除后的观察复核（12-13）**：删除任务凭据后，以 `credential:<id>` 身份记录的观察及其依赖结论标记为 `needs_review`，旧正文、来源与时间保留；删除响应返回 `review_marked`，复核失败返回脱敏的 `review_error`，删除本身不回滚。
+- **业务健康台账归档恢复（12-13）**：任务归档包含 `task_business_health`，恢复后保留基线、复查状态、证据引用与时间；旧归档缺少该表时按空集恢复。旧归档的清理通道缺少 `owner`/`cleanup_blocked_reason` 时恢复为默认空值，不再因非空约束失败。
+- **旧结算失败标记与 ICU 启动诊断（12-13）**：升级时每个旧 `credential_attempts.settlement_failed` 标记单独写入一条 `unsettled` 预留，不再因同一单元格存在更早的 `settled`、`refunded`、`pending`、`resolved` 或 `unsettled` 预留而跳过；迁移与删列在同一事务内，回滚保留原标记和原行，重复执行因列已删除而不会重复插入。`db.Open` 在应用 schema 前检查 PostgreSQL 是否提供 ICU 排序规则 `und-x-icu` 且 `server_encoding=UTF8`，缺失时返回包含检查 SQL、官方镜像与 `--with-icu` 编译要求的启动错误，不回退到默认排序规则。文档明确最低支持 PostgreSQL 16，并给出自建环境检查方法。
+- **认证身份迁移合并（12-13）**：升级时按运行时同一规则规范化空 `identity` 与旧超长、含制表符或不换行空格等非普通空白的身份，统一去空白并按 200 个 Unicode 码点截断。回填撞上已规范化单元格时合并尝试次数并改挂全部预留引用；结果和 `updated_at` 统一取同一条记录，有尝试次数的行优先于待验证行，都可能尝试时较新者胜出。次数相加溢出则中止升级，不删除记录掩盖冲突。补充真实 PostgreSQL 回归测试覆盖碰撞、较新结果、空白与长度、预算和重复迁移。
+- **证据包完整性与清理台账并发约束（12-13）**：`md-zip` 导出的每个证据 manifest 升级为 `artex-evidence/v3`，保留原始正文哈希并新增 `http_sha256` 覆盖 `.http` 的完整头部与正文；离线校验器默认拒绝仅含正文哈希的 `artex-evidence/v1`，`-allow-v1` 显式接受历史包并醒目提示请求与响应头部不受保护；校验器拒绝规范化后重复的 ZIP 路径，要求 manifest 的绑定、导出目录、快照哈希与实际 `.bin`、`.http` 内容一致，并明确内部哈希无法对抗同时改写条目与 manifest 的整体篡改，仍需外部摘要或签名。清理台账的 `(task_id, kind, lower(name))` 改为数据库唯一索引，并发登记只会成功一条；旧库与旧归档中仅大小写不同的重名行不再自动改名，迁移与恢复检测到冲突即停止并列出冲突行，要求人工合并或改名，避免破坏既有名称引用。
+- **子任务创建与授权继承（12-13）**：`spawn_task` 创建通道暂时禁用，调用返回授权继承不可用错误且不创建任务。子任务未继承 `AutoPivotScope`，并使用一次性策略快照，父任务收紧授权后仍可能按旧策略执行；父子关联写入失败也被忽略。授权继承覆盖全部执行通道前不开放创建，避免授权扩大。
+- **凭据矩阵与工具认证（12-12）**：验证矩阵新增 `auth_unknown` 状态以及 `identity`、`error_kind` 字段，尝试预算按凭据、登录身份、目标、协议与信任区分别计算，同一地址在不同信任区、同一凭据以不同用户名或身份域使用时互不占用预算。401 计为明确拒绝；403、429、2xx 响应、5xx 与无法判定认证结果的数据库错误记为未知并进入人工复核，不计入认证失败，也不降级依赖通道。HTTP 登录只有 `verify_url` 的独立验证通过（匿名请求被拒绝、会话请求成功）才记认证成功，2xx 响应、Set-Cookie 与 `token_field` 字段值都不构成成功证明；令牌保存失败发生在认证之后时，预留的尝试仍按未知结算并计数。认证结算写入失败时向调用方返回错误，并把该凭据标记为未结算，阻止后续认证直至人工复核。数据库认证拒绝只按驱动错误类型与明确拒绝代码判定，未知文本不升级为认证失败；每次预留的认证只使用一条已认证连接，Redis 关闭自动重试，信任区未知时预算计入该目标全部信任区的历史。尝试次数在发送凭据前原子预留并在失败时结算或退回，旧记录中没有信任区的历史尝试在预算查询中保守计入，长用户名按同一上限截断存储与查询。`db_inspect`、`ssh_exec`、`pivot_open` 在出站检查拒绝时不发送凭据、不写入矩阵且不消耗尝试次数；`ssh_exec` 与 `pivot_open` 的 SSH 认证在握手成功后立即记录，命令或文件操作失败不再掩盖已证明的认证结果。`db_inspect` 未给用户名时使用凭据登记的用户名；错误类别区分认证拒绝、认证方式不支持、传输失败、目标拒绝、权限不足、参数错误与工具缺陷。`db_inspect` 的 secrets 模式与 web_recon 的命中在加密登记后只返回 `credential_id`、列/字段与掩码提示，不再回显明文。普通日志、活动与归档只替换已登记秘密；任意命令输出、目标响应、只读查询结果与未登记秘密不做猜测性脱敏，命令执行通道的秘密暴露面按实际工具限制标注。
+
+- **认证预留独立结算与异常退出恢复（12-12）**：每次发送凭据前的原子预留写入独立的 `credential_attempt_reservations` 行，结算与退回按预留 id 精确更新，一次成功结算不再清除其他在途认证的未结算标记。预留默认租期 10 分钟并记录发起进程；同一进程内的并发预留互不阻断，其他进程或重启前的 `pending` 预留以及任何 `unsettled` 预留都会保守阻断该凭据。结算写入失败时尽力把该预留标记为 `unsettled`，标记写入也失败时预留保持 `pending`，租期结束后由启动与周期巡检转为 `unsettled`。人工复核通过 `POST /api/tasks/{id}/credentials/{cid}/reservations/{rid}/resolve` 记录操作者、原因与时间，把该预留转为 `resolved` 后同进程的下一次认证会重新查询数据库并解除本地阻断；仍在租期内的预留不能被提前复核。退回失败会返回给调用方，未退回的预留保留为可审计的恢复记录，不会静默释放预算。任务归档与恢复携带认证矩阵和预留行，恢复时把归档屏障前遗留的 `pending` 预留转为 `unsettled`；升级时旧的 `settlement_failed` 单元格迁移为 `unsettled` 预留并删除该布尔列。新增真实 PostgreSQL 并发结算、数据库中断、进程重建、退款失败与复核规则测试。
+
+- **紧急停止与审批记录（12-12）**：任务控制新增 `emergency_stop` 与 `clear_emergency_stop`，紧急停止必须填写原因，先写入任务级停止锁后再取消 Planner/Worker/主 Agent 运行，并在每次工具调用前拒绝新动作；受控跳板、监听器与任务进程由运行时关闭，活动通道转入 `cleanup_required`，清理清单同时写入响应与 `task_policy_changes`（操作者、时间、原因、停止前后清单）。停止锁按最新审计记录在重启后恢复，清除记录可防止旧停止记录复活；终态任务仍可紧急停止其主 Agent 工具调用。人工审批新增 `decided_by` 与审批期限审计字段。脚本、外部进程与 MCP 内部网络行为无法逐请求限速或核对目的地，界面继续标注为部分受控。
+
+- **验证目标与限速预约（12-12）**：`pivot_open` 的显式 `verify_target` 在建立会话前通过当前策略的范围、服务端口、阻断/允许规则与 RPS 检查，被拒绝的目标不会发起隧道连接；出站检查每次读取当前 `ProgramProfile`，工具与代理不再使用任务启动时的范围快照；限速槽位过期后从当前时间重新预约，RPS 变化按上次预约重新计算间隔，取消或等待后复核失败的预约立即释放，后续请求不再排队等待空槽。
+- **执行边界与评测口径复核（12-09）**：出站检查每次读取当前 `ProgramProfile`，不再使用 30 秒缓存，策略变更立即影响下一次判定；限速等待结束后重新读取策略并复核时间窗，直连与跳板在等待后重新执行目的地检查，规则或范围变更不能沿用等待前的准入结果。`artex-eval` 的比率差值同时检查基线与候选的样本状态，任一侧未评估时只给出 `not_assessed` 与两侧分子分母，不输出数值差值；工作包比较报告基线缺失任务、当前缺失任务与任务身份不一致，工作包报告在存在 `not_assessed` 时不再标记整体通过并单独列出未评估项，CLI 以退出码 1 表示不变量失败、3 表示仍有未评估检查。规划者投影裁剪时保留覆盖与能力账本的状态计数、未评估状态、截断标志与查询入口，只丢弃明细列表；截断投影带 `mode=trimmed` 标记，最终序列化体积仍不超过 12,288 字节。
+- **授权边界与评测口径（12-09）**：`ProgramProfile` 新增 `services`、`allowed_actions`、`approval_required`、`emergency_contact`，时间窗、服务端口、RPS 与动作类别在出站检查或 guard 处执行，审批类别复用现有审批队列；`tasks.max_concurrency` 限制任务的 worker 槽位；预授权内网范围变更必须填写原因，操作者、时间、变更前后值写入 `task_policy_changes` 并随归档恢复；规划者投影在受保护字段仍超限时返回带原因的 `mode=minimal` 最小投影；`artex-eval` 的比率新增分子、分母与 `assessed/not_assessed`，并统计覆盖分层与策略拒绝；工作包检查新增 WP0 执行边界不变量。
+- **证据与验收口径收紧（12-08）**：报告引用原文命中只证明引用存在，不再改变分诊状态或生成续跳；高危/严重复现必须由上报者提供完整请求、响应、预期与证明，历史活动摘要生成的复现行按未完成读取并在交付物中标明；HTTP 登录仅在 2xx 且会话 Cookie 被接受并成功保存后记认证成功，缺 Cookie 的 2xx 保持待复核且不登记会话通道；`ingest_scan` 在去重查询失败时先失败，不写资产与事实；工作包评测新增 `pass/fail/not_assessed`，待清理通道仅在任务结束后判失败；并行测试改用每进程独立数据库 schema；发现页按根因改为服务端根因分页与桶内成员分页，请求失败就地显示…
+- **验收口径与呈现补强（12-08）**：历史意图缺少 `dimension` 时由启动迁移标为 `unknown`，覆盖矩阵计入 `unknown_intents`，不按摘要猜测；登记满一小时仍无认证结果的凭据单元由启动与周期巡检持久化为 `needs_review`，不再计入 `untested`；HTTP 登录支持从响应 JSON 顶层字段提取令牌并登记为可注入请求头的凭据；高危/严重复现在 benchmark 任务中也强制要求完整步骤，新增 `-reproduction-audit` 重算历史完成率；model_error 重试改为按 `retry_unix` 放回 frontier，退避期间释放 worker 槽位并持久化重试次数；工作包 `pass` 仅在 `status=pass` 时为真，`artex-eval -workpackages -baseline` 可对状态做基线比较并在差异时返回非零；根因视图的计数、严重度分布与首页成员来自同一只读快照，分页导航具有独立可访问名称，成员数变化不再重置用户所在页；测试数据库在 PostgreSQL 不可用时直接失败，不再回退到未隔离 schema。
+- **12-07 优化验收补强**：覆盖账本把方向记为 `tested_negative` 或 `ruled_out` 时，必须附证据引用或包含命令、范围、退出码、耗时与产物的完整扫描记录，只有说明文字不能关闭方向；凭据验证单元按 `network_zone` 隔离，同地址在不同信任区各自保留认证结果，登记满一小时仍无结果的凭据进入人工复核；`channel_list` 与规划者通道概览改用完整计数和分页，清理清单与通道关闭查找不再受 500 行窗口限制；`ingest_scan` 强制提供扫描范围，并记录扫描时间来源与截断覆盖；高危/严重漏洞的复现完成要求请求、响应、预期与证明齐全，必须由上报者提供，活动摘要不再自动生成复现；A/B 报告校验任务集合；新增 `GET /api/tools/health` 报告工具目录与运行时差集，发现页按根因视图由服务端分页根因桶与桶内成员；`credential_verify`、`session_login`、`ssh_exec`、`db_inspect` 可显式传 `network_zone` 固定验证单元，评测 CLI 新增 `-inventory`/`-solved` 读取题单与 flag 进度。
+- **长链与评测补强（12-08）**：人工确认分诊后生成续跳；凭据失效把关联通道与立足点标记为 `degraded` 并登记 `credential_reuse` 的 `required` 能力，通道台账新增 `credential_id` 并在归档恢复时先恢复凭据；`channel_list` 支持 `(updated_at,id)` 游标分页；新增 `whitebox_scan`（Go 入口到危险调用的候选链）与 `lookup_intel`（本地情报只返回 hint）；`artex-eval -workpackages` 输出逐工作包不变量检查；`network_zone` 限定为 `global` 或当前任务前缀；发现页“按根因”改为服务端根因分页与桶内成员分页；白盒分析补充 PHP/JS/TS/Python 词法候选与 Go 函数内污点标记，`artex-eval -whitebox-cases` 可按固定源码变体评测；证据引用核验只更新命中记录，不改变分诊状态，也不生成续跳；登录仅在 2xx 且会话 Cookie 被接受并成功保存后登记认证成功与 `account` 通道；新增 429 熔断后立即切换的耗时测试，以及租户订单/导出/状态重放的真实 HTTP 对照测试；planner 概览新增 `targets/hypotheses/capabilities` 统一投影；`lookup_intel` 支持 `ARTEX_INTEL_FEED_URL` 与可选 Bearer 令牌读取外部 JSON 情报，并与任务内索引合并去重。
 - **前端工程基线与 L2 可重复性**：`web/` 全仓按 Biome 规则规范化格式与行尾，补齐控件与标签关联、键盘操作、空捕获和 Promise 处理；`npm run check` 目前为 0 error、exit 0，仍有非阻断 warning。四容器 L2 测试固定将 localhost/lvh.me 排除在开发者环境代理之外，避免 `HTTP_PROXY` 把桥接健康检查送到外部代理造成 502；L1 与 L2 当前均通过。
 - **证据引用、续跳与授权边界补齐**：报告引用只要有一条 `unmatched`，同一事务把已确认漏洞降为待复核并同步节点 payload，`prove_goal` 不再接受该漏洞；自动续跳在任务级锁内完成 open 上限检查与意图创建，意图完成时把排队中的续跳记录置为 `done`；未填写预授权内网范围时不再拦截内网；填写后仅允许范围内的内部地址。记录代理新增防御观察钩子，Bash/curl 等未经 `http_request` 的请求同样执行 WAF 预检、串行限速与响应归因，`http_request` 与预检请求通过内部标记避免重复观察，标记不会到达目标。
 - **目标假完成与启动授权**：环境已停止、平台 409 或 already finished 不再能证明目标；开放式目标只累计已验证交付并保持未完成；复合目标必须逐条证明全部验收条目。`goal_met` 默认拒绝未完成目标并列出清单，只有显式人工强制结束才允许收尾，且不会伪造目标证明。
@@ -18,6 +43,16 @@
 
 #### 新增的功能
 
+- **只读 dry-run、可调投影预算与完整不可信边界（12-13）**：`ProgramProfile.dry_run` 不再直接拒绝，而是强制归并为只读动作（写、认证、侵入、脚本、MCP、持久化、外发、跳板均在 guard 拒绝，审批等待后再次复核；本地台账/收尾工具保持可用；规划者投影字节预算可由 `planner.overview_budget_bytes` 或 `ARTEX_PLANNER_OVERVIEW_BYTES` 配置并夹在 2048-131072，planner 构造时读取；不可信工具输出包装扩展到 `python_exec`、`waf_check`、`response_diff`、`net_probe`、`tcp_send`、`listener_sessions`、`ingest_scan`、`whitebox_scan`、`lookup_intel`；调度器在人工交接 `need_human` 时写入 `scheduler_decision=human_review`，在规划者收尾与超时/预算收尾时写入 `scheduler_decision` 活动记录。新增 `artex-redact`：按任务与显式替换表审计/清理历史 activity 与 LLM 记录，默认 dry-run，应用必须确认已有数据库备份，替换后复核残留命中并写入 `secret_redaction` 审计。
+- **恢复门禁、不可信工具输出与清理交付（12-13）**：`pivot_open` 对超过 30 分钟未验证的 active/degraded 旧立足点实例直接拒绝，入口指纹与旧实例不一致时关闭刚建立的会话并拒绝，两处都写 `need_human` 事实并让意图转入 paused；目标侧 `http_request`、Bash、`ssh_exec`、`db_inspect` 与 `business_probe` 的成功输出在工具边界统一加 `UNTRUSTED_TOOL_OUTPUT` 来源包装；任务 Markdown 报告新增“清理与残留”一节，列出待确认资源、责任人、无法清理原因与本地关闭/目标侧已清理的区别，台账读取失败不再显示为空；归档 `aggregate_stats` 增加 `cleanup` 汇总（总数、待确认、已清理、关闭、缺责任人、阻塞数），完整 `task_channels` 行仍随归档保存。
+- **自主访问能力与后渗透清理台账（12-13）**：成功建立 SSH/数据库控制点与经独立验证的 HTTP 会话后，自动登记 `held` 能力，记录实际执行通道（direct/`pivot:<name>`）、入口实例、使用的凭据条件与可回查证据；同一执行范围重复使用不刷新验证时间，避免空转被计为进展。攻击路径新增 `requires`、`via_channel`、`via_instance` 关系与实例/最近验证时间，主体限定条件为 observed、名称匹配为 inferred。新增 `channel_register`/`channel_state` 工具，按操作者与原因审计目标侧账号、文件、进程、监听器与跳板的登记和清理确认，清理状态仍由原有通道状态机约束；规划者投影增加 `required` 能力预览与下一步条件入口。
+- **意图依赖与长链汇合（12-13）**：`add_intent` 新增 `goal_ids` 与 `depends_on`，依赖组支持 `all`/`any`/`human`，引用目标、能力、凭据、通道、立足点、事实、意图或人工确认。调度器领取前解析依赖，未满足时意图保持 `open` 并写入 `dependency_status`/等待时间，不执行也不丢队列；`intent_dependencies` 返回逐条状态与原因，`confirm_intent_dependency` 供主 Agent 或人工确认 human 组。规划者投影显示 `goal_ids`、已声明依赖、`dependency_state`、未满足组与 `task_mode`（objective/coverage）。
+- **`business_probe` 对象归属判定（12-13）**：支持应用模型或显式 JSON 字段解析对象 id、owner、tenant，指定拥有者正对照与无权限负对照，输出 `unauthorized_access_observed`/`control_consistent`/`not_proven`/`unassessed` 及参数、证据引用和缺失项；响应截断、请求失败或归属字段不足时保持未评估，仍不自动写 finding。
+- **业务健康异常门控（12-13）**：未复核业务健康异常时，guard 只暂停写、侵入、持久化与外发类动作，读、认证、通道管理与业务健康复查保持可用；审批等待后会重新检查异常。主 Agent 可直接建立基线、复查和查看台账，规划者与 Worker 提示词加入高影响动作前后复查要求。
+- **六层评测与重复运行汇总（12-13）**：评测套件改为单工具与策略、业务应用、多主机、多目标长任务、对抗输入、授权真实任务六层，`whitebox` 保留为可选。报告新增受控条件，比较时除 `change` 外必须一致；新增重复运行汇总（单次、波动、累计去重）与有效发现、漏报、路径阶段、业务异常、任务成本、人工工时指标，所有比率保留分子、分母与 `not_assessed` 状态。工作包评测增加 WP5 依赖冲突/过期与 WP8 业务健康复核检查。
+- **任务授权、清理审计与证据评测（12-13）**：任务详情新增“授权与清理”页，可在界面维护 `ProgramProfile` 的范围、排除项、服务、动作类别、审批类别、时间窗、速率、并发与紧急联系人，变更必须填写原因；新增 `GET /api/tasks/{id}/policy-changes` 展示执行策略、预授权范围、紧急停止与清理确认的操作者、时间、原因和前后值。新增清理台账接口 `GET/POST /api/tasks/{id}/channels` 与 `POST /api/tasks/{id}/channels/state`，人工登记目标侧账号、文件、进程、跳板或监听器，并以操作者与原因确认“已清理”；状态变更与审计在同一事务提交，审计失败不改变台账。`graph_overview` 新增 `evidence_health`（引用总数、命中、未命中、未评估与缺口说明），最小投影仍保留计数与查询入口。`artex-eval` 新增报告引用计数与 `evidence_quote_match_rate`，`-evidence-audit` 按任务输出引用命中/未命中/未评估并以退出码区分失败与未评估；`-workpackages` 的 WP7 新增“报告引用命中”检查。`artex-evidence-verify` 同时校验清单绑定身份、请求/响应哈希和两侧正文是否齐全。
+- **能力路径查询与关系断言（12-12）**：能力账本新增实际执行通道 `channel`、入口实例与 `preconditions`，未记录通道保留为 `unknown`；`record_capability` 接收这些字段，旧归档恢复时补默认值。新增 `capability_path` 只读工具（Planner 与 Worker），按主体或能力返回 held/required/closed、最近验证时间、本地传输状态与逐条前置条件判定；`transport_closed` 只说明本地会话关闭或空闲回收，`degraded` 表示当前可达性未知，凭据失效作为独立前置条件呈现，均可回查证据引用。攻击路径边新增 `assertion`：结构化引用为 `observed`，认证成功为 `verified`，仅名称或地址匹配的立足点、通道与能力主体关系为 `inferred`，候选关系不再以完整置信度冒充已验证路径。规划者投影的账本块给出 `query`、总数、返回数与截断标志，账本读取失败单独标记为 `query_failed`，不再与空账本混同。
+- **条件化观察与失效复核（12-12）**：`record_fact` 新增 `object`、`identity`、`channel`、`instance`、`action`、`result` 与 `invalidates_ids`，观察条件写入 `observation_context`。新观察可通过 `invalidates_ids` 把旧事实/漏洞及其依赖结论标为 `needs_review`，旧正文、来源与时间保留；目标收口与立足点实例替换按 `target`/`instance` 条件标记相关观察。复核状态进入 `graph_overview`、`list_facts` 与 Worker 的相关事实提示，只影响排序和审查，不自动封锁新的合理尝试；暂时故障不会自动否定旧观察。
 - **任务描述凭据入库与按凭据注入请求头**：创建任务时在落库/入图前解析描述/目标中的显式凭据字段、HTTP 风格自定义请求头与 `凭据<uuid>`，加密写入 `task_credentials`，描述与根事实改写为 `credential:<id>`；明文不进入 tasks、explorations、根事实、planner/worker prompt。凭据新增可选 `header_name`，`credential_list`、规划者/Worker 态势只投影 id、角色、类型、目标、健康等元数据。`http_request` 新增 `credential_id` 与 `credential_header`，由服务端解密后按登记的头名注入，结果不回显明文；带凭据请求禁止跟随重定向，避免跨域泄露。
 - **资产维度维护与空间搜索用量**：新增任务级 `task_asset_dimensions` 与 `PUT /api/tasks/{id}/assets/{assetID}/dimensions`，可按资产维护适用测试维度，覆盖缺失时回退资产类型启发式；归档导出/恢复包含该表。空间搜索新增 `task_cyberspace_queries`，记录每次实际供应商调用的状态、结果数、耗时、失败与限流，任务状态接口和搜索回执返回累计用量，任务详情“空间搜索”页展示累计查询、失败、超时、限流与最近单次结果数；候选仍不产生资产或执行权限。
 - **被动空间搜索候选（`cyberspace`、`task_cyberspace_candidates`）**：新增 FOFA 与 Shodan 两个被动搜索来源，密钥只在 `config.json` 的 `cyberspace.*.key` 中配置，空密钥不发起请求。任务详情新增“空间搜索”页，按任务范围或人工输入的根域/查询拉取候选，只保存来源、目标、服务/端口、归属证据、DNS 证据与供应商更新时间；同根域且地址位于任务范围、或范围内的直连地址可标为自动接受，CDN/WAF 地址记为 `related_ip`，跨根域、CNAME 终点与弱归属证据保持待确认。批准/拒绝只修改候选状态并记录操作者与原因，不创建资产、意图或执行权限；候选表进入归档导出与恢复，旧归档缺表按空集恢复。
@@ -1125,7 +1160,7 @@
 
 #### 新增的功能
 
-- 新增 `reset-password.sh` 重置管理员（用户名固定 `ARTEX`）密码：支持 local / docker 两种部署，连接信息可显式指定或自动从 `--dsn`/`$ARTEX_PG_DSN`/`config.json` 读取；在库内用 `pgcrypto` 生成与后端登录兼容的 bcrypt 哈希并写回 `settings.auth.password_hash`，重置后无需重启服务。密码经环境变量传入、不进入进程 argv，并做转义防注入。
+- 新增 `reset-password.sh` 重置管理员（用户名固定 `EdgeRunner`）密码：支持 local / docker 两种部署，连接信息可显式指定或自动从 `--dsn`/`$ARTEX_PG_DSN`/`config.json` 读取；在库内用 `pgcrypto` 生成与后端登录兼容的 bcrypt 哈希并写回 `settings.auth.password_hash`，重置后无需重启服务。密码经环境变量传入、不进入进程 argv，并做转义防注入。
 
 ### 贡献者
 
@@ -1371,13 +1406,13 @@
 - [@Autumn-27](https://github.com/Autumn-27)
 - [@neouks](https://github.com/neouks)
 
-[Unreleased]: https://github.com/Autumn-27/ARTEX/compare/v0.3.10...HEAD
-[0.3.10]: https://github.com/Autumn-27/ARTEX/compare/v0.3.9...v0.3.10
-[0.3.9]: https://github.com/Autumn-27/ARTEX/compare/v0.3.8...v0.3.9
-[0.3.8]: https://github.com/Autumn-27/ARTEX/compare/v0.3.7...v0.3.8
-[0.3.7]: https://github.com/Autumn-27/ARTEX/compare/v0.3.6...v0.3.7
-[0.3.6]: https://github.com/Autumn-27/ARTEX/compare/v0.3.5...v0.3.6
-[0.3.5]: https://github.com/Autumn-27/ARTEX/compare/v0.3.4...v0.3.5
-[0.3.4]: https://github.com/Autumn-27/ARTEX/compare/v0.3.3...v0.3.4
-[0.3.3]: https://github.com/Autumn-27/ARTEX/compare/v0.3.2...v0.3.3
-[0.3.2]: https://github.com/Autumn-27/ARTEX/compare/v0.3.1...v0.3.2
+[Unreleased]: https://github.com/h1kibi/EdgeRunner/compare/v0.3.10...HEAD
+[0.3.10]: https://github.com/h1kibi/EdgeRunner/compare/v0.3.9...v0.3.10
+[0.3.9]: https://github.com/h1kibi/EdgeRunner/compare/v0.3.8...v0.3.9
+[0.3.8]: https://github.com/h1kibi/EdgeRunner/compare/v0.3.7...v0.3.8
+[0.3.7]: https://github.com/h1kibi/EdgeRunner/compare/v0.3.6...v0.3.7
+[0.3.6]: https://github.com/h1kibi/EdgeRunner/compare/v0.3.5...v0.3.6
+[0.3.5]: https://github.com/h1kibi/EdgeRunner/compare/v0.3.4...v0.3.5
+[0.3.4]: https://github.com/h1kibi/EdgeRunner/compare/v0.3.3...v0.3.4
+[0.3.3]: https://github.com/h1kibi/EdgeRunner/compare/v0.3.2...v0.3.3
+[0.3.2]: https://github.com/h1kibi/EdgeRunner/compare/v0.3.1...v0.3.2

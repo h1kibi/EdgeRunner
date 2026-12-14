@@ -37,11 +37,17 @@ func TestBuiltinToolSeeds(t *testing.T) {
 	if ts, ok := byKey["add_task_scope"]; !ok || len(ts.Agents) == 0 {
 		t.Errorf("add_task_scope not seeded / has no agent binding: %v", ts.Agents)
 	}
-	if !defaultUnbound["ssrf_encode"] {
-		t.Errorf("ssrf_encode must be marked defaultUnbound")
+	if defaultUnbound["ssrf_encode"] {
+		t.Errorf("ssrf_encode must be bound by default now that a real handler exists")
 	}
-	if se, ok := byKey["ssrf_encode"]; ok && len(se.Agents) != 0 {
-		t.Errorf("ssrf_encode agents = %v, want empty default bindings", se.Agents)
+	if se, ok := byKey["ssrf_encode"]; !ok || len(se.Agents) == 0 || se.Agents[0] != "worker" {
+		t.Errorf("ssrf_encode agents = %v, want worker default binding", se.Agents)
+	}
+	for _, key := range []string{"upload_probe", "injection_probe"} {
+		seed, ok := byKey[key]
+		if !ok || len(seed.Agents) == 0 || seed.Desc == "" {
+			t.Errorf("%s seed = %+v, want a worker binding and a description", key, seed)
+		}
 	}
 	// SDK generic tools (incl. sleep, now part of DefaultTools) are deliberately NOT
 	// seeded — every agent owns them; they flow through ToolResolve untouched.

@@ -115,3 +115,52 @@ func TestMarkdownMarksMissingReproductionIncomplete(t *testing.T) {
 		t.Fatalf("missing reproduction was not marked incomplete:\n%s", markdown)
 	}
 }
+
+func TestMarkdownRendersCleanupInventory(t *testing.T) {
+	summary := &db.TaskChannelSummary{Total: 3, CleanupRequired: 2, Closed: 1, Cleaned: 1, Active: 1}
+	markdown := Markdown(Input{
+		Title: "cleanup", GeneratedAt: time.Unix(1700000000, 0),
+		CleanupSummary: summary,
+		Cleanup: []db.TaskChannel{
+			{Kind: "account", Name: "svc-backup", State: "cleaned", Owner: "operator-a", CleanupNote: "账号已删除"},
+			{Kind: "bridge_file", Name: "upload.php", State: "closed", CleanupRequired: true, Owner: "operator-b",
+				CleanupBlockedReason: "目标侧目录只读", CleanupNote: "删除上传文件"},
+			{Kind: "process", Name: "socat-1", State: "active", CleanupRequired: true,
+				CleanupNote: "停止进程 | 并确认无子进程"},
+		},
+	})
+	if !strings.Contains(markdown, "## 清理与残留") {
+		t.Fatalf("missing cleanup section:\n%s", markdown)
+	}
+	for _, want := range []string{
+		"已确认清理：**1**", "待确认清理：**2**", "closed 不等于 cleaned",
+		"upload.php", "operator-b", "目标侧目录只读", "socat-1", "未指定",
+		"停止进程 \\| 并确认无子进程",
+	} {
+		if !strings.Contains(markdown, want) {
+			t.Fatalf("cleanup report missing %q:\n%s", want, markdown)
+		}
+	}
+	if strings.Contains(markdown, "| account | svc-backup |") {
+		t.Fatalf("cleaned resource listed as pending:\n%s", markdown)
+	}
+}
+
+func TestMarkdownTableCellEscapesPipesAndLineBreaks(t *testing.T) {
+	got := mdCell("  a|b\r\nc\rd  ")
+	const want = `a\|b  c d`
+	if got != want {
+		t.Fatalf("mdCell = %q, want %q", got, want)
+	}
+}
+
+func TestMarkdownCleanupEmptyAndFailureAreDistinct(t *testing.T) {
+	empty := Markdown(Input{Title: "empty", GeneratedAt: time.Unix(1700000000, 0)})
+	if !strings.Contains(empty, "未登记目标侧资源") {
+		t.Fatalf("empty cleanup report = %s", empty)
+	}
+	failed := Markdown(Input{Title: "failed", GeneratedAt: time.Unix(1700000000, 0), CleanupError: "db down"})
+	if !strings.Contains(failed, "清理台账读取失败") || !strings.Contains(failed, "不能据此认为没有残留") {
+		t.Fatalf("failed cleanup report = %s", failed)
+	}
+}

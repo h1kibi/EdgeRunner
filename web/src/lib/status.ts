@@ -109,6 +109,7 @@ const finishReason: Record<string, StatusMeta> = {
   timeout: { label: "时限到期", tone: "amber" },
   budget_exhausted: { label: "预算耗尽", tone: "violet" },
   user_stopped: { label: "人工停止", tone: "slate" },
+  emergency_stopped: { label: "紧急停止", tone: "red" },
   manual_finish: { label: "人工收尾", tone: "blue" },
   failed: { label: "执行故障", tone: "red" },
   unknown: { label: "未知", tone: "neutral" },

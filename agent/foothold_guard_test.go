@@ -306,6 +306,98 @@ func TestFootholdGuardSkipsFingerprintMismatch(t *testing.T) {
 	}
 }
 
+func TestFootholdInstanceChangeMarksOldSessionEvidence(t *testing.T) {
+	d := testDB(t)
+	defer d.Close()
+	task, err := d.CreateTask("foothold instance review", "fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(task.ID)
+	store := d.Exploration(task.ExplorationID)
+	manager := pivot.NewManager(pivot.Config{})
+	defer manager.Shutdown()
+	openTestFootholdSession(t, manager, "p")
+	session, ok := manager.Get("p")
+	if !ok || session == nil {
+		t.Fatal("pivot test session missing")
+	}
+	liveEpoch := session.StartedAt.UnixNano()
+	oldEpoch := liveEpoch - 1
+
+	add := func(summary string, ctx db.ObservationContext) int64 {
+		t.Helper()
+		id, err := store.AddNode(db.KindFact, map[string]any{
+			"fact_type": db.FactTypeObservation, "summary": summary, "observation_context": ctx,
+		}, 5, "confirmed", "worker", nil)
+		if err != nil {
+			t.Fatalf("add observation %q: %v", summary, err)
+		}
+		return id
+	}
+	oldCanonical := add("old canonical instance", db.ObservationContext{
+		Target: "10.0.0.5", Object: "order:1", Identity: "user:a", Channel: "http",
+		Instance: db.PivotObservationInstance("p", oldEpoch),
+	})
+	oldBare := add("old bare session name", db.ObservationContext{
+		Target: "10.0.0.5", Channel: "http", Instance: "p",
+	})
+	oldPrefixed := add("old prefixed session name", db.ObservationContext{
+		Target: "10.0.0.5", Channel: "pivot", Instance: "pivot:p",
+	})
+	newInstance := add("new session instance", db.ObservationContext{
+		Target: "10.0.0.5", Channel: "http", Instance: db.PivotObservationInstance("p", liveEpoch),
+	})
+	otherSession := add("other session", db.ObservationContext{
+		Target: "10.0.0.5", Channel: "http", Instance: db.PivotObservationInstance("q", oldEpoch),
+	})
+	dependent, err := store.AddNode(db.KindFact, map[string]any{
+		"fact_type": db.FactTypeClaim, "summary": "claim built on the old session",
+		"observation_ids": []int64{oldCanonical},
+	}, 5, "confirmed", "worker", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, err := store.AddNode(db.KindFact, map[string]any{
+		"fact_type": db.FactTypeObservation, "summary": "pivot p opened",
+	}, 5, "confirmed", "worker", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	row := db.TaskFoothold{
+		TaskID: task.ID, AssetID: 7, PivotName: "p", State: "active",
+		InstanceEpoch: oldEpoch, SourceFactID: &source,
+	}
+	footholds := &fakeFootholdStore{rows: []db.TaskFoothold{row}}
+	ts := NewToolSet(store, "")
+	ts.SetTaskID(task.ID)
+	ts.SetFootholdStore(footholds)
+	ts.SetPivotManager(manager)
+
+	self, assets := ts.footholdSelfTargets()
+	if len(self) != 0 || len(assets) != 0 {
+		t.Fatalf("stale instance still counted as self: self=%v assets=%v", self, assets)
+	}
+	for _, id := range []int64{oldCanonical, oldBare, oldPrefixed, dependent, source} {
+		state, reason, trigger := db.ReviewState(mustNode(t, store, id))
+		if state != db.ObservationReviewNeedsReview {
+			t.Fatalf("node %d review state = %q, want needs_review", id, state)
+		}
+		if !strings.Contains(reason, "立足点实例已变化") || trigger != 0 {
+			t.Fatalf("node %d review reason=%q trigger=%d", id, reason, trigger)
+		}
+	}
+	for _, id := range []int64{newInstance, otherSession} {
+		if state, _, _ := db.ReviewState(mustNode(t, store, id)); state == db.ObservationReviewNeedsReview {
+			t.Fatalf("another instance's observation %d was marked for review", id)
+		}
+	}
+	oldNode := mustNode(t, store, oldCanonical)
+	if strings.TrimSpace(db.ParseFactPayload(oldNode.Payload).Summary) != "old canonical instance" {
+		t.Fatalf("old observation payload was rewritten: %s", oldNode.Payload)
+	}
+}
+
 func TestFootholdGuardKeepsMatchingIdentity(t *testing.T) {
 	manager := pivot.NewManager(pivot.Config{})
 	defer manager.Shutdown()

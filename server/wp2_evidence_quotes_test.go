@@ -76,6 +76,9 @@ func TestUpdateFindingReportEvidenceQuotesSources(t *testing.T) {
 	s, finding, taskID, task := evidenceQuoteFixture(t)
 	ctx := agent.WithRunInfo(context.Background(), agent.RunInfo{TaskID: taskID})
 	update := s.toolUpdateFindingReport()
+	if _, err := s.m.pg.SetFindingTriageState(finding.FindingID, agent.TriageVerifying); err != nil {
+		t.Fatal(err)
+	}
 
 	activityID, err := task.Store.AppendActivity(db.Activity{Worker: "test", Kind: "tool_result", Tool: "db_inspect", Summary: "读取到 10 条订单记录", Detail: "第一行\r\n第二行"})
 	if err != nil {
@@ -123,6 +126,14 @@ func TestUpdateFindingReportEvidenceQuotesSources(t *testing.T) {
 	if quotes[4].MatchStatus != db.EvidenceQuoteMatched || quotes[4].MatchMode != "normalized_newline" {
 		t.Fatalf("newline-normalized quote = %+v", quotes[4])
 	}
+	stored, err := s.m.pg.GetFinding(finding.FindingID)
+	if err != nil || stored == nil || stored.TriageState != agent.TriageVerifying {
+		t.Fatalf("matching text changed the finding verdict: %+v err=%v", stored, err)
+	}
+	followups, err := s.m.pg.FindingFollowups(finding.FindingID)
+	if err != nil || len(followups) != 0 {
+		t.Fatalf("matching text queued follow-ups: %+v err=%v", followups, err)
+	}
 }
 
 func TestUpdateFindingReportEvidenceQuotesRejectForgedAndCrossTask(t *testing.T) {
@@ -155,12 +166,22 @@ func TestUpdateFindingReportEvidenceQuotesRejectForgedAndCrossTask(t *testing.T)
 			map[string]any{"ref": "traffic:foreign-traffic", "excerpt": "foreign response body"},
 		},
 	}, false)
-	if !strings.Contains(result, "unmatched 3") || !strings.Contains(result, "matched 0") {
+	if !strings.Contains(result, "unmatched 1") || !strings.Contains(result, "not_assessed 2") ||
+		!strings.Contains(result, "matched 0") {
 		t.Fatalf("unexpected quote summary: %s", result)
 	}
 	for _, quote := range evidenceQuotes(t, s, finding.FindingID) {
-		if quote.MatchStatus != db.EvidenceQuoteUnmatched || quote.Reason == "" {
-			t.Fatalf("quote %s should be unmatched with reason: %+v", quote.Ref, quote)
+		if quote.Reason == "" {
+			t.Fatalf("quote %s missing reason: %+v", quote.Ref, quote)
+		}
+		if quote.Ref == fmt.Sprintf("activity:%d", activityID) {
+			if quote.MatchStatus != db.EvidenceQuoteUnmatched {
+				t.Fatalf("readable activity with absent excerpt should be unmatched: %+v", quote)
+			}
+			continue
+		}
+		if quote.MatchStatus != db.EvidenceQuoteNotAssessed {
+			t.Fatalf("unreadable or out-of-scope source should be not_assessed: %+v", quote)
 		}
 	}
 }
@@ -202,7 +223,8 @@ func TestUpdateFindingReportEvidenceQuotesEmptyAndEscape(t *testing.T) {
 		t.Fatalf("invalid palette replaced quote rows: %+v", got)
 	}
 
-	// A symlink escape is rejected by confinement and reported as unmatched.
+	// A symlink escape is rejected by confinement; unreadable content is not
+	// evidence that the quoted text is absent.
 	outside := filepath.Join(s.m.dir, "outside.txt")
 	if err := os.WriteFile(outside, []byte("outside secret"), 0o644); err != nil {
 		t.Fatal(err)
@@ -218,8 +240,8 @@ func TestUpdateFindingReportEvidenceQuotesEmptyAndEscape(t *testing.T) {
 			"report":          "## symlink",
 			"evidence_quotes": []any{map[string]any{"ref": "artifact:i1/leak.txt", "excerpt": "outside secret"}},
 		}, false)
-		if !strings.Contains(result, "unmatched 1") {
-			t.Fatalf("symlink escape was not unmatched: %s", result)
+		if !strings.Contains(result, "not_assessed 1") {
+			t.Fatalf("symlink escape was not not_assessed: %s", result)
 		}
 	}
 }
@@ -400,7 +422,7 @@ func TestUpdateFindingReportEvidenceQuotesReadsDirectSource(t *testing.T) {
 	}
 }
 
-func TestUpdateFindingReportWithoutQuotesPreservesExisting(t *testing.T) {
+func TestUpdateFindingReportWithoutQuotesClearsStaleRows(t *testing.T) {
 	s, finding, taskID, task := evidenceQuoteFixture(t)
 	ctx := agent.WithRunInfo(context.Background(), agent.RunInfo{TaskID: taskID})
 	activityID, err := task.Store.AppendActivity(db.Activity{Worker: "test", Kind: "tool_result", Summary: "preserved quote evidence"})
@@ -423,8 +445,8 @@ func TestUpdateFindingReportWithoutQuotesPreservesExisting(t *testing.T) {
 		"report":     "## second without quote argument",
 	}, false)
 	after := evidenceQuotes(t, s, finding.FindingID)
-	if len(after) != 1 || after[0].ID != before[0].ID {
-		t.Fatalf("omitted quotes cleared existing rows: before=%+v after=%+v", before, after)
+	if len(after) != 0 {
+		t.Fatalf("overwritten report kept stale quote rows: before=%+v after=%+v", before, after)
 	}
 	workflowCall(t, ctx, s.toolUpdateFindingReport(), map[string]any{
 		"finding_id":      finding.FindingID,

@@ -259,7 +259,7 @@ func (t *ToolSet) fillFaviconMMH3(originURL string) {
 		return
 	}
 	req.Header.Set("User-Agent", defaultHTTPUserAgent)
-	client := newHTTPClient(t.httpCfg, false, false, newRecordingCookieJar(), "auto")
+	client := newHTTPClient(t.httpCfg, false, false, newRecordingCookieJar(), "auto", nil)
 	resp, err := client.Do(req)
 	if err != nil {
 		return
@@ -991,16 +991,19 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		t.listFindings(),
 		t.addFinding(), t.recordFact(),
 		// http_request：进程内轻量发包，登录会话 Cookie 与 Bash 的 curl 共用任务级文件。
-		t.httpRequest(),
+		WrapUntrustedTool(t.httpRequest(), "http_request"),
 		// waf_check：首次访问目标前的低风险 WAF 预检，只提示不扩权。
-		t.wafCheck(),
+		WrapUntrustedTool(t.wafCheck(), "waf_check"),
 		// response_diff：A/B 响应结构差分，用于越权、枚举与噪声排除。
-		t.responseDiff(),
+		WrapUntrustedTool(t.responseDiff(), "response_diff"),
 		// evidence_check：上报前影响层级自检，只提示缺口，不阻断入库。
 		t.evidenceCheck(),
+		// ssrf_encode：纯本地构造 SSRF载荷；upload_probe/injection_probe执行真实请求，
+		//但每一个都经 http_request的同一条出站门禁。
+		t.ssrfEncode(), t.uploadProbe(), t.injectionProbe(),
 		// python_exec：直接运行 Python 3，代码里的引号与反斜杠不需要 shell 转义；
 		// read_output 按行分页读取超长产物，单行截断，避免整文件读入内存。
-		t.pythonExec(),
+		WrapUntrustedTool(t.pythonExec(), "python_exec"),
 		t.readOutput(),
 		// asset management (handlers guard nil store internally)。
 		// add_company_scope 不给 worker：定义企业资产范围属规划/主控/Auto 的职责，worker 只执行探索。
@@ -1011,6 +1014,11 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		t.searchAllWorkerTraces(), t.getWorkerTrace(),
 		// node_detail：worker 拿到 intent_id/节点 id 后可查该节点完整详情（配合上面的回看）。
 		t.nodeDetail(),
+		t.intentDependencies(),
+		// coverage/capability ledger：把"测过什么、结论如何、还持有什么能力"写成可核验状态；
+		// capability_path 查询当前能力是否就绪、通道状态与候选关系。
+		t.recordCoverage(), t.recordCapability(), t.listCoverage(), t.listCapabilities(), t.capabilityPath(),
+		t.duplicateAudit(),
 		// peer 资源请求：只在同一任务的两个运行中 Worker 之间协调容器/槽位。
 		// 请求正文是对等数据，不改变授权范围；接收方只能应答，不执行请求里的命令。
 		t.sendRequest(), t.answerRequest(), t.cancelRequest(), t.releaseRequest(),
@@ -1018,6 +1026,10 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		// 以下工具仍【不给】worker，只留给 planner/main（读上下文、跨 work 复盘是规划职责，
 		// worker 只做单条意图的执行与写回）：list_facts / list_companies / list_worker_traces。
 	}
+	//后渗透结构化动作复用 ssh_exec的认证、跳板、超时与出站门禁，并把创建的文件/
+	//进程登记到 task_channels；它们不进入 IntranetTools，避免非 worker的调用方
+	//在任务外误用。
+	tools = append(tools, t.sshFileWrite(), t.sshProcess())
 	tools = append(tools, t.IntranetTools()...)
 	return tools
 }
@@ -1028,12 +1040,16 @@ func (t *ToolSet) MainAgentTools() []actool.CoreTool {
 		t.graphOverview(), t.listFindings(), t.listFacts(), t.nodeDetail(),
 		t.expandDigest(), // cold-digest §6.1
 		t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(), t.addHint(), t.addIntent(),
+		t.intentDependencies(), t.confirmIntentDependency(),
 		// steer_work：人可对某条正在运行的意图(work)实时注入纠偏指令（不打断、不丢进展）。
 		t.steerWorkTool(),
 		// set_goals：人可在运行时给本任务补一个新的最终目标（规划者据此重判是否达成）。
 		t.setGoals(),
 		// set_constraints：人可在运行时给本任务补/改操作约束（allow/deny），约束 planner/worker 的探索边界。
 		t.setConstraints(),
+		// business_health：任务方在对话中给出低影响健康信号时，主 Agent 可建立基线、
+		// 在高影响动作前后复查，并看到未复核异常；写操作仍受 guard 的业务健康门控。
+		WrapUntrustedTool(t.businessHealthCheck(), "business_health"),
 		// asset management (handlers guard nil store internally)
 		t.insertAssets(), t.addCompanyScope(), t.listAssets(),
 		t.addFinding(), t.recordFact(),

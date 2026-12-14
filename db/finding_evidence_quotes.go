@@ -18,6 +18,13 @@ const (
 	EvidenceQuoteNotAssessed = "not_assessed"
 )
 
+// Demotion reasons keep a demonstrably absent quote distinct from a source that
+// could not be read. The latter says nothing about whether the text exists.
+const (
+	evidenceQuoteUnmatchedReason   = "报告证据引用未在原文中命中"
+	evidenceQuoteNotAssessedReason = "报告证据引用无法核验（来源缺失或不可访问），不能据此认为原文存在或不存在"
+)
+
 func ValidEvidenceQuoteStatus(status string) bool {
 	switch status {
 	case EvidenceQuoteMatched, EvidenceQuoteUnmatched, EvidenceQuoteNotAssessed:
@@ -81,21 +88,30 @@ VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,
 			}
 		}
 		// A confirmed finding may not keep its verdict when the report cites
-		// evidence that is absent from the source. Demote it to verifying in the
-		// same transaction; prove_goal already rejects non-confirmed findings.
-		var unmatched int
-		if err := tx.QueryRow(`SELECT COUNT(*) FROM finding_evidence_quotes
-WHERE finding_id=$1 AND match_status=$2`, findingID, EvidenceQuoteUnmatched).Scan(&unmatched); err != nil {
+		// evidence that is absent from the source or could not be assessed at all.
+		// Demote it to verifying in the same transaction; prove_goal already rejects
+		// non-confirmed findings. A forged reference that becomes not_assessed must
+		// not preserve the confirmed verdict.
+		var unmatched, notAssessed int
+		if err := tx.QueryRow(`SELECT
+ COUNT(*) FILTER (WHERE match_status=$2),
+ COUNT(*) FILTER (WHERE match_status=$3)
+FROM finding_evidence_quotes WHERE finding_id=$1`,
+			findingID, EvidenceQuoteUnmatched, EvidenceQuoteNotAssessed).Scan(&unmatched, &notAssessed); err != nil {
 			return err
 		}
-		if unmatched > 0 {
+		if unmatched > 0 || notAssessed > 0 {
+			reason := evidenceQuoteUnmatchedReason
+			if unmatched == 0 {
+				reason = evidenceQuoteNotAssessedReason
+			}
 			var nodeID *int64
 			err := tx.QueryRow(`UPDATE findings
 SET triage_state='verifying',
     triage_evidence_version=evidence_version,
-    triage_reason='报告证据引用未在原文中命中'
+    triage_reason=$2
 WHERE id=$1 AND triage_state='confirmed'
-RETURNING node_id`, findingID).Scan(&nodeID)
+RETURNING node_id`, findingID, reason).Scan(&nodeID)
 			if err != nil && err != sql.ErrNoRows {
 				return err
 			}
@@ -103,8 +119,8 @@ RETURNING node_id`, findingID).Scan(&nodeID)
 				if _, err := tx.Exec(`UPDATE exploration_nodes
 SET payload = jsonb_set(
       jsonb_set(payload, '{triage_state}', to_jsonb('verifying'::text), true),
-      '{triage_reason}', to_jsonb('报告证据引用未在原文中命中'::text), true)
-WHERE id=$1`, *nodeID); err != nil {
+      '{triage_reason}', to_jsonb($2::text), true)
+WHERE id=$1`, *nodeID, reason); err != nil {
 					return err
 				}
 			}
@@ -129,6 +145,32 @@ func (d *DB) findingEvidenceQuotes(query string, args ...any) ([]FindingEvidence
 		out = append(out, q)
 	}
 	return out, rows.Err()
+}
+
+// FindingEvidenceHealth is the task-level report-quote aggregate used by the
+// planner projection. It counts quote rows, not findings: one finding may cite
+// several excerpts and only some may be assessed.
+type FindingEvidenceHealth struct {
+	Total       int
+	Matched     int
+	Unmatched   int
+	NotAssessed int
+}
+
+func (d *DB) FindingEvidenceHealth(taskID int64) (FindingEvidenceHealth, error) {
+	var out FindingEvidenceHealth
+	if d == nil || taskID <= 0 {
+		return out, errors.New("evidence health requires a task id")
+	}
+	err := d.QueryRow(`SELECT COUNT(*),
+ COUNT(*) FILTER (WHERE q.match_status=$2),
+ COUNT(*) FILTER (WHERE q.match_status=$3),
+ COUNT(*) FILTER (WHERE q.match_status=$4)
+FROM finding_evidence_quotes q
+JOIN findings f ON f.id=q.finding_id
+WHERE f.task_id=$1`, taskID, EvidenceQuoteMatched, EvidenceQuoteUnmatched, EvidenceQuoteNotAssessed).Scan(
+		&out.Total, &out.Matched, &out.Unmatched, &out.NotAssessed)
+	return out, err
 }
 
 // FindingEvidenceQuotes lists the current report's quote checks for one finding.
@@ -198,7 +240,7 @@ func restoreFindingEvidenceQuotesTx(tx *sql.Tx, snapshot *TaskArchiveSnapshot) e
 SELECT finding_id,COALESCE(evidence_version,0),COALESCE(ref,''),COALESCE(excerpt,''),
        COALESCE(match_status,$1),COALESCE(match_mode,''),COALESCE(content_hash,''),COALESCE(reason,''),
        COALESCE(created_at,now())
-FROM json_populate_record(NULL::finding_evidence_quotes,$2::json)`, EvidenceQuoteUnmatched, string(raw)); err != nil {
+FROM json_populate_record(NULL::finding_evidence_quotes,$2::json)`, EvidenceQuoteNotAssessed, string(raw)); err != nil {
 			return err
 		}
 	}

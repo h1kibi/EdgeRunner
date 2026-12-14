@@ -111,7 +111,7 @@ func (l *AuthLimiter) Check(taskID int64, host, path string) (bool, string) {
 		cooldown = time.Second
 	}
 	return false, fmt.Sprintf(
-		"%s同一登录面在 %s 窗口内出现 %d 次相同响应，认证请求已暂停 %s。该响应由 ARTEX 平台生成，不对目标发起请求。",
+		"%s同一登录面在 %s 窗口内出现 %d 次相同响应，认证请求已暂停 %s。该响应由 EdgeRunner 平台生成，不对目标发起请求。",
 		authLimiterNotice,
 		l.window.Round(time.Second),
 		len(entry.attempts),

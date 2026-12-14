@@ -102,6 +102,7 @@ type Result struct {
 	Denied      bool     `json:"denied,omitempty"`
 	ConnectMS   int64    `json:"connect_ms,omitempty"`
 	Banner      string   `json:"banner,omitempty"`
+	Protocol    string   `json:"protocol,omitempty"`
 	TLSSubject  string   `json:"tls_subject,omitempty"`
 	TLSSANs     []string `json:"tls_sans,omitempty"`
 	HTTPStatus  int      `json:"http_status,omitempty"`
@@ -260,7 +261,7 @@ func (p *prober) probeBatch(ctx context.Context, hosts []string, ports []int, ba
 		denied := make(map[int]string)
 		allowed := make([]int, 0, len(ports))
 		for _, port := range ports {
-			if err := p.checkGuard(host, port); err != nil {
+			if err := p.checkGuard(ctx, host, port); err != nil {
 				denied[port] = err.Error()
 				continue
 			}
@@ -316,7 +317,7 @@ func (p *prober) probeBatch(ctx context.Context, hosts []string, ports []int, ba
 
 func (p *prober) probeOne(ctx context.Context, host string, port int) Result {
 	result := Result{Target: host, Port: port, State: StateClosed}
-	if err := p.checkGuard(host, port); err != nil {
+	if err := p.checkGuard(ctx, host, port); err != nil {
 		result.Denied = true
 		result.State = StateDeniedByPolicy
 		result.Error = err.Error()
@@ -334,7 +335,12 @@ func (p *prober) probeOne(ctx context.Context, host string, port int) Result {
 	result.Open = true
 	result.State = StateOpen
 	result.ConnectMS = time.Since(start).Milliseconds()
-	result.Banner = readBanner(conn, p.bannerSize, p.timeout)
+	if protocol, banner, ok := identifyWindowsService(conn, port, p.timeout); ok {
+		result.Protocol = protocol
+		result.Banner = banner
+	} else {
+		result.Banner = readBanner(conn, p.bannerSize, p.timeout)
+	}
 	_ = conn.Close()
 
 	tlsOK := false
@@ -369,12 +375,17 @@ func (p *prober) probeOne(ctx context.Context, host string, port int) Result {
 	return result
 }
 
-func (p *prober) checkGuard(host string, port int) error {
+// guardRequest builds the policy input shared by the pre-dial check and the
+// address check that runs just before the socket is opened.
+func (p *prober) guardRequest(host string, port int) egress.CheckRequest {
 	mode := egress.ModeDirect
-	if p.req.Driver != nil {
+	// A custom dialer means a pivot when the probe belongs to a task or carries
+	// an explicit allow rule. A bare task-less probe uses direct policy, which
+	// keeps private targets fail-closed instead of treating them as authorized.
+	if p.req.Driver != nil && (p.req.TaskID > 0 || len(p.req.AllowRules) > 0) {
 		mode = egress.ModePivot
 	}
-	decision := p.req.Guard.Check(egress.CheckRequest{
+	return egress.CheckRequest{
 		Mode:               mode,
 		TaskID:             p.req.TaskID,
 		Host:               host,
@@ -384,9 +395,26 @@ func (p *prober) checkGuard(host string, port int) error {
 		AutoPivotScope:     p.req.AutoPivotScope,
 		PivotCloudMetadata: p.req.PivotCloudMetadata,
 		AllowBoundedProbe:  p.req.AllowBoundedProbe,
-	})
+	}
+}
+
+func (p *prober) checkGuard(ctx context.Context, host string, port int) error {
+	// Direct probes resolve locally and are checked against those addresses. A
+	// pivot-side name would be resolved by the remote endpoint, so ResolveAndCheck
+	// refuses it instead of reporting an address policy that was never evaluated.
+	decision, _ := p.req.Guard.ResolveAndCheck(ctx, p.guardRequest(host, port))
 	if !decision.Allowed {
 		return fmt.Errorf("出站检查拒绝：%s", decision.Reason)
+	}
+	paced, err := p.req.Guard.Wait(ctx, p.req.TaskID)
+	if err != nil {
+		return err
+	}
+	if paced {
+		decision, _ = p.req.Guard.ResolveAndCheck(ctx, p.guardRequest(host, port))
+		if !decision.Allowed {
+			return fmt.Errorf("限速等待后出站复核拒绝：%s", decision.Reason)
+		}
 	}
 	return nil
 }
@@ -410,18 +438,66 @@ func classifyDialState(err error) string {
 }
 
 func (p *prober) dial(ctx context.Context, host string, port int) (net.Conn, error) {
-	if err := p.checkGuard(host, port); err != nil {
+	if err := p.checkGuard(ctx, host, port); err != nil {
 		return nil, err
 	}
 	if p.dials.Add(1) > MaxDials {
 		return nil, fmt.Errorf("拨号次数超过上限 %d", MaxDials)
 	}
-	addr := net.JoinHostPort(host, strconv.Itoa(port))
+	portText := strconv.Itoa(port)
 	if p.req.Driver != nil {
-		return p.req.Driver.DialContext(ctx, "tcp", addr)
+		// The pre-dial check already refused a name that the remote would resolve.
+		// A name that passed the direct check is resolved here too, so the tunnel
+		// receives the checked address instead of resolving it remotely.
+		if _, literal := egress.NormalizeIP(host); literal {
+			return p.req.Driver.DialContext(ctx, "tcp", net.JoinHostPort(host, portText))
+		}
+		ips, err := p.req.Guard.ResolveHost(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		var lastErr error
+		for _, ip := range ips {
+			conn, dialErr := p.req.Driver.DialContext(ctx, "tcp", net.JoinHostPort(ip.String(), portText))
+			if dialErr == nil {
+				return conn, nil
+			}
+			lastErr = dialErr
+		}
+		if lastErr == nil {
+			lastErr = fmt.Errorf("目标 %s 没有可拨号地址", host)
+		}
+		return nil, lastErr
 	}
-	var dialer net.Dialer
-	return dialer.DialContext(ctx, "tcp", addr)
+	// Resolve once, check the exact addresses, then dial those addresses. A
+	// second DNS answer after the policy check cannot redirect the socket.
+	ips, err := p.req.Guard.ResolveHost(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	req := p.guardRequest(host, port)
+	req.Mode = egress.ModeDirect
+	req.ResolvedIPs = ips
+	decision, checked := p.req.Guard.ResolveAndCheck(ctx, req)
+	if !decision.Allowed {
+		return nil, fmt.Errorf("出站检查拒绝：%s", decision.Reason)
+	}
+	if len(checked) == 0 {
+		checked = ips
+	}
+	var lastErr error
+	for _, ip := range checked {
+		var dialer net.Dialer
+		conn, dialErr := dialer.DialContext(ctx, "tcp", net.JoinHostPort(ip.String(), portText))
+		if dialErr == nil {
+			return conn, nil
+		}
+		lastErr = dialErr
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("目标 %s 没有可拨号地址", host)
+	}
+	return nil, lastErr
 }
 
 func (p *prober) tlsProbe(ctx context.Context, host string, port int) (string, []string, *tls.Conn, error) {
@@ -530,6 +606,139 @@ func sanitizeBanner(data []byte) string {
 		}
 	}
 	return strings.TrimSpace(builder.String())
+}
+
+// identifyWindowsService recognizes RDP (3389) and the MSRPC endpoint mapper
+// (135) through their real handshake, not a guessed port label. Both exchanges
+// run on the already-authorized connection from probeOne; no extra dial is made.
+func identifyWindowsService(conn net.Conn, port int, timeout time.Duration) (string, string, bool) {
+	switch port {
+	case 3389:
+		return identifyRDPService(conn, timeout)
+	case 135:
+		return identifyMSRPCService(conn, timeout)
+	}
+	return "", "", false
+}
+
+// rdpNegotiationRequest is an X.224 Connection Request with an RDP Negotiation
+// Request for TLS/standard RDP security. The response proves the peer speaks
+// TPKT/X.224 RDP; it does not authenticate or start a session.
+func identifyRDPService(conn net.Conn, timeout time.Duration) (string, string, bool) {
+	_ = conn.SetDeadline(time.Now().Add(timeout))
+	request := []byte{
+		0x03, 0x00, 0x00, 0x13, // TPKT: version3, length19
+		0x0e, 0xe0, 0x00, 0x00, 0x00, 0x00, 0x00, // X.224 Connection Request
+		0x01, 0x00, 0x08, 0x00, 0x03, 0x00, 0x00, 0x00, // RDP Negotiation Request
+	}
+	if _, err := conn.Write(request); err != nil {
+		return "", "", false
+	}
+	body, err := readTPKT(conn, MaxBannerBytes)
+	if err != nil || len(body) < 2 || body[1] != 0xd0 { //0xd0 = X.224 Connection Confirm
+		return "", "", false
+	}
+	banner := sanitizeBanner(body)
+	if banner == "" {
+		banner = fmt.Sprintf("RDP TPKT协商响应（%d字节）", len(body))
+	}
+	return "rdp", banner, true
+}
+
+// identifyMSRPCService performs the COTP connect plus a DCE/RPC bind for the
+// endpoint-mapper interface. A bind_ack proves the port is the MSRPC endpoint
+// mapper used by WMI/DCOM; no WMI query or activation is attempted.
+func identifyMSRPCService(conn net.Conn, timeout time.Duration) (string, string, bool) {
+	_ = conn.SetDeadline(time.Now().Add(timeout))
+	cotpRequest := []byte{0x03, 0x00, 0x00, 0x0b, 0x06, 0xe0, 0x00, 0x00, 0x00, 0x01, 0x00}
+	if _, err := conn.Write(cotpRequest); err != nil {
+		return "", "", false
+	}
+	cotp, err := readTPKT(conn, MaxBannerBytes)
+	if err != nil || len(cotp) < 2 || cotp[1] != 0xd0 { //0xd0 = COTP Connection Confirm
+		return "", "", false
+	}
+	if _, err := conn.Write(dceEndpointMapperBind()); err != nil {
+		return "", "", false
+	}
+	bind, err := readTPKT(conn, MaxBannerBytes)
+	if err != nil || len(bind) < 3 || bind[0] != 5 {
+		return "", "", false
+	}
+	//0x0c = bind_ack,0x0d = bind_nak. A bind_nak still proves DCE/RPC.
+	if bind[2] != 0x0c && bind[2] != 0x0d {
+		return "", "", false
+	}
+	banner := sanitizeBanner(bind)
+	if banner == "" {
+		banner = fmt.Sprintf("DCE/RPC endpoint mapper bind响应（%d字节）", len(bind))
+	}
+	return "wmi", banner, true
+}
+
+// readTPKT reads one TPKT frame and returns its payload (the bytes after the
+// four-byte TPKT header).
+func readTPKT(conn net.Conn, limit int) ([]byte, error) {
+	var header [4]byte
+	if _, err := io.ReadFull(conn, header[:]); err != nil {
+		return nil, err
+	}
+	if header[0] != 0x03 {
+		return nil, fmt.Errorf("not a TPKT frame")
+	}
+	length := int(header[2])<<8 | int(header[3])
+	if length < 4 || length > limit {
+		return nil, fmt.Errorf("invalid TPKT length %d", length)
+	}
+	body := make([]byte, length-4)
+	if _, err := io.ReadFull(conn, body); err != nil {
+		return nil, err
+	}
+	return body, nil
+}
+
+// dceEndpointMapperBind builds a DCE/RPC bind for the endpoint mapper interface
+// (e1af8308-5d1f-11c9-91a4-08002b14a0fa v3.0) with the NDR32 transfer syntax.
+func dceEndpointMapperBind() []byte {
+	abstractSyntax := []byte{
+		0x08, 0x83, 0xaf, 0xe1, // data1
+		0x1f, 0x5d, // data2
+		0xc9, 0x11, // data3
+		0x91, 0xa4, 0x08, 0x00, 0x2b, 0x14, 0xa0, 0xfa, // data4
+		0x03, 0x00, 0x00, 0x00, // version3.0
+	}
+	transferSyntax := []byte{
+		0x04, 0x5d, 0x88, 0x8a, 0xeb, 0x1c, 0xc9, 0x11,
+		0x9f, 0xe8, 0x08, 0x00, 0x2b, 0x10, 0x48, 0x60,
+		0x02, 0x00, 0x00, 0x00, // NDR32 version2.0
+	}
+	const headerLen, bindBodyLen, contextItemLen = 16, 12, 44
+	total := headerLen + bindBodyLen + contextItemLen
+	pdu := make([]byte, total)
+	pdu[0] = 5    // version
+	pdu[1] = 0    // minor version
+	pdu[2] = 0x0b // bind
+	pdu[3] = 0x03 // first + last fragment
+	pdu[4] = 0x10 // little-endian data representation
+	pdu[8] = byte(total)
+	pdu[9] = byte(total >> 8)
+	pdu[10] = 0 // auth length
+	pdu[11] = 0
+	pdu[12] = 1 // call id =1
+	body := pdu[headerLen:]
+	body[0], body[1] = 0xb8, 0x10 // max xmit fragment4280
+	body[2], body[3] = 0xb8, 0x10 // max recv fragment4280
+	body[8] = 1                   // one presentation context
+	context := pdu[headerLen+bindBodyLen:]
+	context[2], context[3] = 1, 0 // one transfer syntax
+	copy(context[4:], abstractSyntax)
+	copy(context[4+len(abstractSyntax):], transferSyntax)
+	tpkt := make([]byte, 4+total)
+	tpkt[0] = 3
+	tpkt[2] = byte(len(tpkt) >> 8)
+	tpkt[3] = byte(len(tpkt))
+	copy(tpkt[4:], pdu)
+	return tpkt
 }
 
 func readHTTPResponse(conn net.Conn, host string, timeout time.Duration) (int, string, string, error) {

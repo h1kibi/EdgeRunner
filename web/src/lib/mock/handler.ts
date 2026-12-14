@@ -21,13 +21,18 @@ import type {
   FindingTraffic,
   FindingTrafficBinding,
   IntentAsset,
+  ProgramProfile,
   ScopeRow,
   Task,
   TaskArchive,
   TaskAssetMutation,
   TaskAssetScopeMutation,
   TaskCategory,
+  TaskChannel,
+  TaskChannelState,
+  TaskCleanupItem,
   TaskLLMResolution,
+  TaskPolicyChange,
   TaskScopeRow,
   TaskTemplate,
   TrafficEvidenceRole,
@@ -44,6 +49,25 @@ const mockInterceptPending = structuredClone(D.interceptPending);
 const mockInterceptDetails = structuredClone(D.interceptDetails);
 const mockTasks = structuredClone(D.tasks);
 const mockTaskAuthorizedCidrs = new Map<string, string[]>();
+const mockTaskProgramProfiles = new Map<string, ProgramProfile>();
+const mockTaskPolicyChanges = new Map<string, TaskPolicyChange[]>();
+let mockPolicyChangeSeq = 1;
+
+function recordMockPolicyChange(taskID: string, kind: string, reason: string, before: string[], after: string[]) {
+  const rows = mockTaskPolicyChanges.get(taskID) ?? [];
+  rows.unshift({
+    id: mockPolicyChangeSeq++,
+    task_id: Number(taskID) || 0,
+    kind,
+    operator: "console",
+    reason,
+    before,
+    after,
+    created_at: new Date().toISOString(),
+  });
+  mockTaskPolicyChanges.set(taskID, rows);
+}
+const mockTaskChannels = new Map<string, TaskChannel[]>();
 const mockFindings = structuredClone(D.findings);
 const mockLLMRecords = structuredClone(D.llmRecords);
 const mockTaskTemplates = structuredClone(D.taskTemplates);
@@ -945,6 +969,20 @@ function sendMockWorkerMessage(
   };
 }
 
+function mockTaskCleanup(id: string): TaskCleanupItem[] {
+  return (mockTaskChannels.get(id) ?? [])
+    .filter((item) => item.cleanup_required && item.state !== "cleaned")
+    .map((item) => ({
+      kind: item.kind,
+      name: item.name,
+      state: item.state,
+      location: item.location,
+      cleanup_note: item.cleanup_note,
+      owner: item.owner,
+      cleanup_blocked_reason: item.cleanup_blocked_reason,
+    }));
+}
+
 function controlMockTask(id: string, action: "pause" | "resume"): BatchControlItem {
   const task = mockTasks.find((item) => item.id === id);
   if (!task) return { id, ok: false, error: "任务不存在" };
@@ -1186,18 +1224,108 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (seg.length === 3 && seg[0] === "tasks" && seg[2] === "authorized-cidrs") {
     const id = seg[1];
     if (!mockTasks.some((task) => task.id === id)) throw new Error("任务不存在");
-    if (m === "GET") return { cidrs: [...(mockTaskAuthorizedCidrs.get(id) ?? [])] };
+    if (m === "GET") return { cidrs: [...(mockTaskAuthorizedCidrs.get(id) ?? [])], last_change: null };
     if (m === "PUT") {
+      const before = mockTaskAuthorizedCidrs.get(id) ?? [];
       const cidrs = normalizeMockCidrs(b.cidrs);
       mockTaskAuthorizedCidrs.set(id, cidrs);
-      return { cidrs: [...cidrs] };
+      recordMockPolicyChange(id, "authorized_cidrs", String(b.reason ?? "预授权范围变更"), before, cidrs);
+      return { cidrs: [...cidrs], last_change: null };
     }
+  }
+  if (seg.length === 3 && seg[0] === "tasks" && seg[2] === "program-profile") {
+    const id = seg[1];
+    const task = mockTasks.find((item) => item.id === id);
+    if (!task) throw new Error("任务不存在");
+    if (m === "GET") {
+      return {
+        program_profile: mockTaskProgramProfiles.get(id) ?? task.program_profile ?? {},
+        read_only: Boolean(task.read_only),
+        read_only_reason: task.read_only_reason ?? "",
+        last_change: null,
+      };
+    }
+    if (m === "PUT") {
+      const before = mockTaskProgramProfiles.get(id) ?? task.program_profile ?? {};
+      const profile = (b.profile ?? {}) as ProgramProfile;
+      mockTaskProgramProfiles.set(id, profile);
+      recordMockPolicyChange(
+        id,
+        "program_profile",
+        String(b.reason ?? "执行策略变更"),
+        [JSON.stringify(before)],
+        [JSON.stringify(profile)],
+      );
+      return {
+        program_profile: profile,
+        read_only: Boolean(task.read_only),
+        read_only_reason: task.read_only_reason ?? "",
+        last_change: null,
+      };
+    }
+  }
+  if (seg.length === 3 && seg[0] === "tasks" && seg[2] === "policy-changes") {
+    return { changes: mockTaskPolicyChanges.get(seg[1]) ?? [] };
+  }
+  if (seg.length === 3 && seg[0] === "tasks" && seg[2] === "cleanup" && m === "GET") {
+    return { cleanup: mockTaskCleanup(seg[1]), cleanup_incomplete: false };
+  }
+  if (seg.length === 3 && seg[0] === "tasks" && seg[2] === "channels" && m === "GET") {
+    const items = mockTaskChannels.get(seg[1]) ?? [];
+    const count = (state: TaskChannelState) => items.filter((item) => item.state === state).length;
+    return {
+      summary: {
+        total: items.length,
+        active: count("active"),
+        verified: count("verified"),
+        capability_unverified: count("capability_unverified"),
+        expired: count("expired"),
+        closed: count("closed"),
+        cleanup_required: items.filter((item) => item.cleanup_required && item.state !== "cleaned").length,
+        cleaned: count("cleaned"),
+      },
+      items,
+      total: items.length,
+    };
+  }
+  if (seg.length === 3 && seg[0] === "tasks" && seg[2] === "channels" && m === "POST") {
+    const id = seg[1];
+    const now = new Date().toISOString();
+    const item: TaskChannel = {
+      id: Date.now(),
+      task_id: Number(id) || 0,
+      kind: (b.kind ?? "account") as TaskChannel["kind"],
+      name: String(b.name ?? ""),
+      state: (b.state ?? "active") as TaskChannelState,
+      location: String(b.location ?? ""),
+      capabilities: Array.isArray(b.capabilities) ? (b.capabilities as string[]) : [],
+      cleanup_required: Boolean(b.cleanup_required),
+      cleanup_note: String(b.cleanup_note ?? ""),
+      created_at: now,
+      updated_at: now,
+    };
+    mockTaskChannels.set(id, [item, ...(mockTaskChannels.get(id) ?? [])]);
+    return { channel: item, change: null };
+  }
+  if (seg.length === 4 && seg[0] === "tasks" && seg[2] === "channels" && seg[3] === "state" && m === "POST") {
+    const id = seg[1];
+    const items = mockTaskChannels.get(id) ?? [];
+    const item = items.find((channel) => channel.kind === b.kind && channel.name === b.name);
+    if (!item) throw new Error("清理台账条目不存在");
+    item.state = (b.state ?? item.state) as TaskChannelState;
+    item.updated_at = new Date().toISOString();
+    if (b.note) item.cleanup_note = String(b.note);
+    if (item.state === "cleaned") item.cleanup_required = false;
+    return { channel: item, change: null };
   }
   if (path === "/tasks" && m === "GET") {
     sortMockTasks();
     return { tasks: mockTasks.map(publicMockTask), active: mockActiveTask };
   }
   if (path === "/tasks" && m === "POST") {
+    if (!String(b.engagement_type ?? "").trim()) {
+      throw new Error("必须明确选择任务类型 engagement_type");
+    }
     let suffix = 1;
     while (mockTasks.some((item) => item.id === `t-new-${suffix}`)) suffix++;
     const id = `t-new-${suffix}`;
@@ -1533,11 +1661,45 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     };
   }
   if (seg[0] === "tasks" && seg.length === 3 && seg[2] === "control" && m === "POST") {
+    const task = mockTasks.find((item) => item.id === seg[1]);
+    if (!task) throw new Error("任务不存在");
+    if (b.action === "emergency_stop") {
+      const reason = String(b.reason ?? "").trim();
+      if (!reason) throw new Error("紧急停止必须填写原因");
+      task.status = "done";
+      task.finish_reason = "emergency_stopped";
+      task.paused = false;
+      task.queued = false;
+      task.emergency_stopped = true;
+      task.emergency_reason = reason;
+      task.emergency_operator = String(b.operator ?? "console");
+      const channels = mockTaskChannels.get(seg[1]) ?? [];
+      for (const channel of channels) {
+        if (channel.state !== "cleaned") {
+          channel.state = "cleanup_required";
+          channel.cleanup_required = true;
+        }
+      }
+      return {
+        id: seg[1],
+        status: "done",
+        finish_reason: "emergency_stopped",
+        emergency_stopped: true,
+        restart_protected: true,
+        cleanup: mockTaskCleanup(seg[1]),
+        cleanup_incomplete: false,
+      };
+    }
+    if (b.action === "clear_emergency_stop") {
+      task.emergency_stopped = false;
+      task.emergency_reason = "";
+      task.emergency_operator = "";
+      return { id: seg[1], status: task.status };
+    }
     const action = b.action === "resume" ? "resume" : "pause";
     const result = controlMockTask(seg[1], action);
     if (!result.ok) throw new Error(result.error ?? "任务状态已变化");
-    const task = mockTasks.find((item) => item.id === seg[1]);
-    return { id: seg[1], paused: Boolean(task?.paused), queued: Boolean(task?.queued), status: task?.status ?? "" };
+    return { id: seg[1], paused: Boolean(task.paused), queued: Boolean(task.queued), status: task.status };
   }
   if (seg[0] === "tasks" && seg[2] === "chat" && seg[3] === "status") return { running: false };
   if (seg[0] === "tasks" && seg[2] === "chat" && seg[3] === "stop") return { status: "stopped" };
@@ -2130,8 +2292,54 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     // 列表:GET /traffic
     return mockTrafficSummary(findingID);
   }
+  // 根因归并:列出任务的根因、把发现加入其他根因或移出当前根因(demo 内存态)。
+  if (path === "/exploration/findings/cases" && m === "GET") {
+    const taskID = q.get("task") ?? "";
+    const id = Number(taskID);
+    if (!Number.isInteger(id) || id <= 0) throw new Error("task 必须为正整数");
+    const cases = new Map<string, string>();
+    for (const finding of mockFindings) {
+      if (finding.task_id !== taskID) continue;
+      const caseID = "case_id" in finding && typeof finding.case_id === "string" ? finding.case_id : "";
+      if (!caseID || cases.has(caseID)) continue;
+      cases.set(caseID, finding.vulnclass);
+    }
+    return {
+      items: [...cases].map(([caseID, vulnclass]) => ({
+        id: Number(caseID),
+        task_id: id,
+        root_cause_key: `mock:${caseID}`,
+        vulnclass,
+        created_at: "",
+        updated_at: "",
+      })),
+    };
+  }
+  if (seg[0] === "exploration" && seg[1] === "findings" && seg[2] === "cases" && seg[4] === "members") {
+    const caseID = seg[3];
+    const findingID = String(b.finding_id ?? "");
+    const finding = mockFindings.find((item) => item.id === findingID);
+    if (!finding) throw new Error("finding 不存在");
+    if (m === "POST") {
+      const target = mockFindings.find((item) => "case_id" in item && String(item.case_id) === caseID);
+      if (!target) throw new Error("case 不存在");
+      if (finding.task_id !== target.task_id) throw new Error("finding 或 case 不属于同一任务");
+      Object.assign(finding, { case_id: caseID });
+      return { case_id: Number(caseID), finding_id: Number(findingID) };
+    }
+    if (m === "DELETE" && seg.length === 6) {
+      Reflect.deleteProperty(finding, "case_id");
+      return { finding_id: Number(findingID), detached: true };
+    }
+  }
   // 单条 finding:GET 详情 / PATCH 改状态/严重度/名称/类别(demo 直接改内存对象)。
-  if (seg[0] === "exploration" && seg[1] === "findings" && seg.length === 3 && seg[2] !== "stats") {
+  if (
+    seg[0] === "exploration" &&
+    seg[1] === "findings" &&
+    seg.length === 3 &&
+    seg[2] !== "stats" &&
+    seg[2] !== "case-view"
+  ) {
     const f = mockFindings.find((x) => x.id === seg[2]);
     if (!f) return {};
     if (m === "PATCH") {
@@ -2153,6 +2361,77 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       finding_id: f.id,
       traffic_count: mockTrafficCount(f.id),
       ...(inherited ? { inherited: true, source_task_id: f.task_id } : {}),
+    };
+  }
+  if (path === "/exploration/findings/case-view") {
+    const sev = { critical: 4, high: 3, medium: 2, low: 1 } as const;
+    const list = mockApplyAssetScope(mockFilterFindings(q), q.get("asset_scope"));
+    list.sort((a, b) =>
+      q.get("sort") === "severity"
+        ? sev[b.severity] - sev[a.severity] || +new Date(b.ts) - +new Date(a.ts)
+        : +new Date(b.ts) - +new Date(a.ts),
+    );
+    const rawPage = Number(q.get("page") ?? 1);
+    const rawPageSize = Number(q.get("limit") ?? 20);
+    const rawMemberLimit = Number(q.get("member_limit") ?? 20);
+    const page = Number.isFinite(rawPage) && rawPage > 0 ? Math.floor(rawPage) : 1;
+    const pageSize = Number.isFinite(rawPageSize) && rawPageSize > 0 ? Math.min(50, Math.floor(rawPageSize)) : 20;
+    const memberLimit =
+      Number.isFinite(rawMemberLimit) && rawMemberLimit > 0 ? Math.min(200, Math.floor(rawMemberLimit)) : 20;
+    const groupsMap = new Map<
+      string,
+      {
+        key: string;
+        case_id?: string;
+        vulnclass: string;
+        count: number;
+        critical: number;
+        high: number;
+        medium: number;
+        low: number;
+        items: unknown[];
+      }
+    >();
+    for (const f of list) {
+      const caseID = "case_id" in f && typeof f.case_id === "string" ? f.case_id : undefined;
+      const key = caseID ? `case:${caseID}` : "ungrouped";
+      const existing = groupsMap.get(key);
+      const item = {
+        ...f,
+        report: undefined,
+        finding_id: f.id,
+        traffic_count: mockTrafficCount(f.id),
+      };
+      if (existing) {
+        existing.count++;
+        existing[f.severity]++;
+        if (existing.items.length < memberLimit) existing.items.push(item);
+        continue;
+      }
+      groupsMap.set(key, {
+        key,
+        case_id: caseID,
+        vulnclass: f.vulnclass,
+        count: 1,
+        critical: f.severity === "critical" ? 1 : 0,
+        high: f.severity === "high" ? 1 : 0,
+        medium: f.severity === "medium" ? 1 : 0,
+        low: f.severity === "low" ? 1 : 0,
+        items: [item],
+      });
+    }
+    const groups = [...groupsMap.values()].sort((a, b) => {
+      if (a.key === "ungrouped") return 1;
+      if (b.key === "ungrouped") return -1;
+      return 0;
+    });
+    return {
+      groups: groups.slice((page - 1) * pageSize, page * pageSize),
+      group_total: groups.length,
+      total: list.length,
+      page,
+      page_size: pageSize,
+      member_limit: memberLimit,
     };
   }
   if (path === "/exploration/findings") {
@@ -2177,7 +2456,13 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     // 全局:带 page/limit → 分页对象;否则裸数组(dashboard)。
     if (!q.has("page") && !q.has("limit")) return mockFindings.map(withFid);
     const sev = { critical: 4, high: 3, medium: 2, low: 1 } as const;
-    const list = mockApplyAssetScope(mockFilterFindings(q), q.get("asset_scope"));
+    let list = mockApplyAssetScope(mockFilterFindings(q), q.get("asset_scope"));
+    const caseID = q.get("case_id");
+    if (caseID) {
+      list = list.filter((f) =>
+        caseID === "ungrouped" ? !("case_id" in f) || !f.case_id : String(f.case_id ?? "") === caseID,
+      );
+    }
     list.sort((a, b) =>
       q.get("sort") === "severity"
         ? sev[b.severity] - sev[a.severity] || +new Date(b.ts) - +new Date(a.ts)

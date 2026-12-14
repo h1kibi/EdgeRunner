@@ -1,15 +1,15 @@
-# ARTEX 施工方案（11-24）
+# 边缘行者（EdgeRunner）施工方案（11-24）
 
 - 状态：施工设计稿
 - 适用范围：真实 Red Team / Pentest 自治测试能力
-- 当前状态：只读设计；本方案编写过程未修改 ARTEX 代码、数据库、配置和前端
+- 当前状态：只读设计；本方案编写过程未修改 EdgeRunner 代码、数据库、配置和前端
 - 目标读者：负责实施、测试、集成和复核的 Agent
 - 设计依据：
   - `docs/guideline.md`
-  - `docs/ARTEX-优化方案.md`
+  - `docs/EdgeRunner-优化方案.md`
   - `README.md`
-  - `docs/ARTEX-Watchdog优化方案-11-19.md`
-  - `docs/ARTEX-Watchdog优化施工方案-11-19.md`
+  - `docs/EdgeRunner-Watchdog优化方案-11-19.md`
+  - `docs/EdgeRunner-Watchdog优化施工方案-11-19.md`
   - 当前 `server`、`agent`、`db`、`evidence`、`traffic` 和 `third_party/norma` 实现
 
 ## 1. 施工原则
@@ -1195,17 +1195,17 @@ NODE_OPTIONS=--max-old-space-size=8192 npx next build --webpack
 
 ## 15. 方案依据
 
-- ARTEX 架构说明：[README.md](../README.md)
-- ARTEX Watchdog 设计：[ARTEX-Watchdog优化方案-11-19.md](./ARTEX-Watchdog优化方案-11-19.md)
-- ARTEX Watchdog 施工记录：[ARTEX-Watchdog优化施工方案-11-19.md](./ARTEX-Watchdog优化施工方案-11-19.md)
-- ARTEX 当前实现：`server/engine.go`、`server/task_llm.go`、`server/watchdog_*.go`、`agent/planner.go`、`agent/worker.go`、`db/exploration.go`、`evidence/store.go`
+- EdgeRunner 架构说明：[README.md](../README.md)
+- EdgeRunner Watchdog 设计：[EdgeRunner-Watchdog优化方案-11-19.md](./EdgeRunner-Watchdog优化方案-11-19.md)
+- EdgeRunner Watchdog 施工记录：[EdgeRunner-Watchdog优化施工方案-11-19.md](./EdgeRunner-Watchdog优化施工方案-11-19.md)
+- EdgeRunner 当前实现：`server/engine.go`、`server/task_llm.go`、`server/watchdog_*.go`、`agent/planner.go`、`agent/worker.go`、`db/exploration.go`、`evidence/store.go`
 - Super-agent 设计参考：[Super-agent 设计探索 - 迈向更自主的 Agent 系统](<C:/Users/Administrator/Desktop/Agent/test/Super-agent 设计探索 - 迈向更自主的 Agent 系统.md>)
 - NIST SP 800-115：[NIST SP 800-115](https://nvlpubs.nist.gov/nistpubs/legacy/SP/nistspecialpublication800-115.pdf)
 - OWASP AI Agent Security：[AI Agent Security Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/AI_Agent_Security_Cheat_Sheet.html)
 
 ## 16. 最终设计判断
 
-ARTEX 适合沿用现有的 Task、Exploration、Engine、Planner、Worker、Watchdog、Settlement 和 Evidence 实现，建立以下逻辑模型：
+EdgeRunner 适合沿用现有的 Task、Exploration、Engine、Planner、Worker、Watchdog、Settlement 和 Evidence 实现，建立以下逻辑模型：
 
 ```text
 Asset Graph

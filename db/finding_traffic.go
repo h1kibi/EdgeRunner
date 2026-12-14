@@ -366,6 +366,7 @@ type RecordFindingInput struct {
 type RecordedFinding struct {
 	FindingID int64           `json:"finding_id,string"`
 	NodeID    int64           `json:"finding_node_id,string"`
+	CaseID    int64           `json:"case_id,string,omitempty"`
 	Traffic   *FindingTraffic `json:"traffic"`
 }
 
@@ -457,6 +458,11 @@ VALUES($1,'finding',$2,9,'confirmed',$3) RETURNING id`, in.ExplorationID, string
 VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id`, in.TaskID, out.NodeID, in.VulnClass, in.Name, in.Severity, in.Summary, in.Evidence, in.Worker, string(raw), triage, string(reproductionJSON)).Scan(&out.FindingID); err != nil {
 		return nil, err
 	}
+	caseID, err := assignFindingCaseTx(ctx, tx, in.TaskID, out.FindingID, in, reproduction)
+	if err != nil {
+		return nil, err
+	}
+	out.CaseID = caseID
 	// 在**同一事务**里登记一条推送事件：提交即保证「漏洞落库」与「推送任务存在」
 	// 原子一致，不存在提交成功却没入队、消息永久丢失的窗口。
 	// 这里的失败被隔离在保存点上、不影响漏洞写入（见函数注释），因此忽略返回值。
@@ -621,6 +627,24 @@ func (d *DB) FindingIDByRecordID(recordID, _ int64) (int64, error) {
 	return fid, nil
 }
 
+// FindingIDByRecordIDAnyTask returns an exact findings.id without a task
+// filter. Read callers that explicitly passed finding_id use this before the
+// legacy node-id fallback, so a node-id collision cannot redirect a read.
+func (d *DB) FindingIDByRecordIDAnyTask(id int64) (int64, error) {
+	if d == nil || id <= 0 {
+		return 0, nil
+	}
+	var findingID int64
+	err := d.QueryRow(`SELECT id FROM findings WHERE id=$1`, id).Scan(&findingID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return findingID, nil
+}
+
 // FindingIDForAnyIDInTask is FindingIDForAnyID with a task preference. See above.
 func (d *DB) FindingIDForAnyIDInTask(id, taskID int64) (int64, error) {
 	if id <= 0 {
@@ -717,7 +741,12 @@ func (d *DB) setFindingReportVersionByID(ctx context.Context, findingID int64, r
 		if err != nil {
 			return err
 		}
-		n, err = res.RowsAffected()
+		if n, err = res.RowsAffected(); err != nil {
+			return err
+		}
+		// The report no longer carries the previous quote set, so stale rows must
+		// not keep a verdict the overwritten report never asserted.
+		_, err = tx.Exec(`DELETE FROM finding_evidence_quotes WHERE finding_id=$1`, findingID)
 		return err
 	})
 	return

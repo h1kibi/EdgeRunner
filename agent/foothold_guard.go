@@ -38,6 +38,23 @@ func (t *ToolSet) footholdCurrent(row db.TaskFoothold) bool {
 			log.Printf("[egress] 立足点旧实例标记失败 task_id=%d pivot=%s epoch=%d: %v", t.taskID, name, row.InstanceEpoch, err)
 		}
 	}
+	// The old session's observations were conditioned on the previous instance.
+	// Keep them as history but require a re-check before they support a new plan.
+	// The old source fact is part of that history, so it is marked too instead of
+	// being excluded as the trigger. No single trigger node exists here: the new
+	// session is a runtime object, not a graph node.
+	if t.ts != nil {
+		reason := db.FootholdInstanceReviewReason(name, row.InstanceEpoch)
+		if row.SourceFactID != nil && *row.SourceFactID > 0 {
+			if _, err := t.ts.MarkNodesNeedsReview([]int64{*row.SourceFactID}, reason, 0); err != nil {
+				log.Printf("[egress] 立足点旧来源事实待复核标记失败 task_id=%d pivot=%s source_fact=%d: %v",
+					t.taskID, name, *row.SourceFactID, err)
+			}
+		}
+		if _, err := t.ts.MarkPivotObservationsNeedsReview(name, row.InstanceEpoch, reason, 0); err != nil {
+			log.Printf("[egress] 立足点观察待复核标记失败 task_id=%d pivot=%s: %v", t.taskID, name, err)
+		}
+	}
 	return false
 }
 

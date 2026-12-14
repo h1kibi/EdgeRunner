@@ -41,6 +41,7 @@ import type {
   TaskConstraint,
   TaskGoal,
   TaskNode,
+  TaskPolicyChange,
   TaskScopeRow,
 } from "@/lib/types";
 
@@ -114,14 +115,19 @@ type AuthorizedCidrsState =
 function AuthorizedCidrsCard({ taskId }: { taskId: string }) {
   const titleId = React.useId();
   const [state, setState] = React.useState<AuthorizedCidrsState>({ status: "loading" });
+  const [reason, setReason] = React.useState("");
+  const [change, setChange] = React.useState<TaskPolicyChange | null>(null);
   const requestId = React.useRef(0);
 
   const load = React.useCallback(async () => {
     const id = ++requestId.current;
     setState({ status: "loading" });
     try {
-      const list = await api.taskAuthorizedCIDRs(taskId);
-      if (requestId.current === id) setState({ status: "ready", draft: list.join("\n") });
+      const response = await api.taskAuthorizedCIDRs(taskId);
+      if (requestId.current === id) {
+        setChange(response.last_change);
+        setState({ status: "ready", draft: response.cidrs.join("\n") });
+      }
     } catch (error) {
       if (requestId.current === id) {
         setState({ status: "load-error", error: error instanceof Error ? error.message : String(error) });
@@ -138,6 +144,10 @@ function AuthorizedCidrsCard({ taskId }: { taskId: string }) {
 
   const save = async () => {
     if (state.status !== "ready") return;
+    if (!reason.trim()) {
+      setState({ status: "ready", draft: state.draft, error: "请填写变更原因" });
+      return;
+    }
     const id = ++requestId.current;
     const draft = state.draft;
     setState({ status: "saving", draft });
@@ -146,9 +156,11 @@ function AuthorizedCidrsCard({ taskId }: { taskId: string }) {
         .split(/\r?\n/)
         .map((value) => value.trim())
         .filter(Boolean);
-      const saved = await api.setTaskAuthorizedCIDRs(taskId, list);
+      const response = await api.setTaskAuthorizedCIDRs(taskId, list, reason.trim());
       if (requestId.current !== id) return;
-      setState({ status: "ready", draft: saved.join("\n") });
+      setChange(response.last_change);
+      setReason("");
+      setState({ status: "ready", draft: response.cidrs.join("\n") });
       toast.success("预授权内网范围已保存");
     } catch (error) {
       if (requestId.current === id) {
@@ -188,6 +200,23 @@ function AuthorizedCidrsCard({ taskId }: { taskId: string }) {
             {error ? `：${error}` : ""}
           </p>
         )}
+        {change && (
+          <p className="text-muted-foreground text-xs">
+            最近变更：{change.operator || "console"} · {new Date(change.created_at).toLocaleString()} · {change.reason}
+          </p>
+        )}
+        <div className="flex flex-col gap-1.5">
+          <label htmlFor={`${titleId}-reason`} className="text-muted-foreground text-xs">
+            变更原因（保存时必填）
+          </label>
+          <Input
+            id={`${titleId}-reason`}
+            value={reason}
+            onChange={(e) => setReason(e.target.value)}
+            placeholder="例如：客户确认新增 10.20.0.0/16"
+            disabled={state.status !== "ready"}
+          />
+        </div>
         <div className="flex items-center justify-end gap-2">
           <span role="status" className="sr-only">
             {pendingLabel}

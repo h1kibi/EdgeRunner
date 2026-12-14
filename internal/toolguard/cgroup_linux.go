@@ -5,12 +5,15 @@ package toolguard
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"sync"
 )
 
 const cgroupRoot = "/sys/fs/cgroup"
+
+func prepareCommand(*exec.Cmd) {}
 
 func detectCapabilities() Capabilities {
 	dir, err := os.MkdirTemp(cgroupRoot, "artex-probe-")

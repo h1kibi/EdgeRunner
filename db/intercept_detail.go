@@ -3,6 +3,7 @@ package db
 import (
 	"database/sql"
 	"encoding/json"
+	"strings"
 	"time"
 )
 
@@ -33,15 +34,21 @@ type InterceptAudit struct {
 	ModelInputDigest string                  `json:"model_input_digest,omitempty"`
 	InitialAction    string                  `json:"initial_action"`
 	InitialReason    string                  `json:"initial_reason"`
-	EffectiveAction  string                  `json:"effective_action,omitempty"`
-	DecisionReason   string                  `json:"decision_reason,omitempty"`
-	RuleName         string                  `json:"rule_name,omitempty"`
-	ConfigDigest     string                  `json:"config_digest,omitempty"`
-	ProfileID        int64                   `json:"profile_id,omitempty"`
-	ExecutionStatus  string                  `json:"execution_status"`
-	Output           string                  `json:"output,omitempty"`
-	OutputTruncated  bool                    `json:"output_truncated,omitempty"`
-	ExecutionEndedAt *time.Time              `json:"execution_ended_at,omitempty"`
+	// Approval timeout is the bounded validity of a human approval. Keeping it in
+	// the audit makes "approved for this call under this deadline" reconstructable
+	// separately from the tool input and the operator recorded on decide.
+	ApprovalTimeoutEnabled bool       `json:"approval_timeout_enabled,omitempty"`
+	ApprovalTimeoutSeconds int        `json:"approval_timeout_seconds,omitempty"`
+	ApprovalTimeoutAction  string     `json:"approval_timeout_action,omitempty"`
+	EffectiveAction        string     `json:"effective_action,omitempty"`
+	DecisionReason         string     `json:"decision_reason,omitempty"`
+	RuleName               string     `json:"rule_name,omitempty"`
+	ConfigDigest           string     `json:"config_digest,omitempty"`
+	ProfileID              int64      `json:"profile_id,omitempty"`
+	ExecutionStatus        string     `json:"execution_status"`
+	Output                 string     `json:"output,omitempty"`
+	OutputTruncated        bool       `json:"output_truncated,omitempty"`
+	ExecutionEndedAt       *time.Time `json:"execution_ended_at,omitempty"`
 }
 
 type InterceptDetail struct {
@@ -54,7 +61,8 @@ func (d *DB) GetInterceptDetail(id int64) (*InterceptDetail, error) {
 	var raw []byte
 	err := d.QueryRow(approvalRowSelectWithAudit+` WHERE ip.id=$1`, id).Scan(
 		&out.ID, &out.RuleID, &out.ConversationID, &out.TaskID, &out.AgentName,
-		&out.ToolName, &out.ToolInput, &out.Status, &out.Reason, &out.DecidedAt, &out.CreatedAt,
+		&out.ToolName, &out.ToolInput, &out.Status, &out.Reason, &out.DecidedAt, &out.DecidedBy,
+		&out.ExpiresAt, &out.CreatedAt,
 		&out.DecisionSource, &out.ConvTitle, &out.ConvAgentKey, &out.RuleName, &raw,
 	)
 	if err == sql.ErrNoRows {
@@ -73,22 +81,28 @@ func (d *DB) GetInterceptDetail(id int64) (*InterceptDetail, error) {
 
 // ResolveIntercept atomically settles a pending request. A timeout cannot
 // overwrite a human decision and repeat decisions cannot rewrite history.
-func (d *DB) ResolveIntercept(id int64, status, action, reason string) (bool, error) {
+func (d *DB) ResolveIntercept(id int64, status, action, reason string, operators ...string) (bool, error) {
 	execution := "not_executed"
 	if action == "allow" {
 		execution = "awaiting_result"
 	}
+	operator := ""
+	if len(operators) > 0 {
+		operator = strings.TrimSpace(operators[0])
+	}
 	patch, err := json.Marshal(map[string]any{
 		"effective_action": action, "decision_reason": reason, "execution_status": execution,
+		"decided_by": operator,
 	})
 	if err != nil {
 		return false, err
 	}
 	r, err := d.Exec(`UPDATE intercept_pending SET status=$2, decided_at=NOW(),
+		decided_by=CASE WHEN $5='' THEN decided_by ELSE $5 END,
 		audit=CASE WHEN audit IS NULL THEN NULL ELSE audit || $3::jsonb ||
         CASE WHEN $4='allow' AND audit->>'correlation' IS DISTINCT FROM 'exact'
         THEN '{"execution_status":"unknown"}'::jsonb ELSE '{}'::jsonb END END
-        WHERE id=$1 AND status='pending'`, id, status, patch, action)
+        WHERE id=$1 AND status='pending'`, id, status, patch, action, operator)
 	if err != nil {
 		return false, err
 	}

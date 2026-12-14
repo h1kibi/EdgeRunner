@@ -132,7 +132,7 @@ func runNetProbeShards(ctx context.Context, req netprobe.Request, ports []int, r
 
 func (t *ToolSet) netProbe() actool.CoreTool {
 	return writeTool("net_probe",
-		"纯 Go 有界探测目标存活、端口、Banner、TLS 证书 SAN、HTTP 状态/标题/Server/favicon 指纹。每个端口返回 state=open/closed/timeout/denied_by_policy。私网目标只接受已登记立足点网段（或本次有界探测）；经 pivot 时确认存活的私网目标会登记资产并把 /32 追加到 task_footholds。",
+		"纯 Go有界探测目标存活、端口、Banner、协议握手特征（RDP的 TPKT/X.224协商、135端口的 MSRPC endpoint mapper bind）、TLS证书 SAN、HTTP状态/标题/Server/favicon指纹。每个端口返回 state=open/closed/timeout/denied_by_policy；识别到协议时 protocol=rdp/wmi。私网目标只接受已登记立足点网段（或本次有界探测）；经 pivot时确认存活的私网目标会登记资产并把 /32追加到 task_footholds。",
 		obj(map[string]any{
 			"targets":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "CIDR、IP 或域名，最多 4096 项"},
 			"ports":        str("端口表达式，如 22,80,3306,8000-8100；为空时使用 preset。单主机最多 4096 个，多主机单次最多 1024 个"),
@@ -331,8 +331,9 @@ func (t *ToolSet) registerProbedTargets(pivotName string, pivotEpoch int64, resu
 
 // footholdZone returns the private network zone label, the foothold asset id,
 // and the foothold ledger row id for a pivot session. A non-zero epoch must
-// match the row's instance_epoch; without an epoch only live rows are eligible
-// and the newest one wins. A matched row with an id uses
+// match the row's instance_epoch. Rows are read in id order, so the first live
+// match is the pivot's entry foothold; later rows with the same name are
+// targets reached through that session. A matched row with an id uses
 // task:<task>:via:fh:<row> so the same address discovered through two foothold
 // instances stays two assets; legacy rows fall back to task:<task>:via:<asset>.
 func (t *ToolSet) footholdZone(pivotName string, pivotEpoch int64) (string, int64, int64) {
@@ -354,6 +355,7 @@ func (t *ToolSet) footholdZone(pivotName string, pivotEpoch int64) (string, int6
 			continue
 		}
 		match = f
+		break
 	}
 	if match == nil {
 		return "", 0, 0

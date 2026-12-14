@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/internal/egress"
 	"github.com/Autumn-27/artex/internal/pivot"
 )
 
@@ -159,6 +160,183 @@ func TestHTTPRequestCookieSession(t *testing.T) {
 	}
 	if !strings.Contains(text, "HTTP 200") || !strings.Contains(text, "curl cookie received") {
 		t.Fatalf("curl-generated cookie file not honored, got %q", text)
+	}
+}
+
+func TestHTTPRequestIPv6CookieSession(t *testing.T) {
+	listener, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/login", func(w http.ResponseWriter, r *http.Request) {
+		http.SetCookie(w, &http.Cookie{Name: "sid", Value: "ipv6", Path: "/", HttpOnly: true})
+		w.Header().Set("Location", "/dashboard")
+		w.WriteHeader(http.StatusFound)
+	})
+	mux.HandleFunc("/dashboard", func(w http.ResponseWriter, r *http.Request) {
+		cookie, err := r.Cookie("sid")
+		if err != nil || cookie.Value != "ipv6" {
+			http.Error(w, "missing cookie", http.StatusUnauthorized)
+			return
+		}
+		io.WriteString(w, "ipv6 cookie received")
+	})
+	srv := httptest.NewUnstartedServer(mux)
+	srv.Listener.Close()
+	srv.Listener = listener
+	srv.Start()
+	defer srv.Close()
+
+	cookieDir := t.TempDir()
+	cfg := HTTPRequestConfig{CookieDir: cookieDir}
+	text, isErr, err := callHTTPTool(t, cfg, fmt.Sprintf(`{"url":%q,"follow_redirects":true}`, srv.URL+"/login"))
+	if err != nil || isErr || !strings.Contains(text, "HTTP 200") || !strings.Contains(text, "ipv6 cookie received") {
+		t.Fatalf("IPv6 redirect cookie failed: err=%v isErr=%v text=%s", err, isErr, text)
+	}
+	data, err := os.ReadFile(filepath.Join(cookieDir, "default.cookies"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "#HttpOnly_::1\tFALSE\t/\tFALSE\t0\tsid\tipv6") {
+		t.Fatalf("IPv6 cookie missing from file: %s", data)
+	}
+	text, isErr, err = callHTTPTool(t, cfg, fmt.Sprintf(`{"url":%q}`, srv.URL+"/dashboard"))
+	if err != nil || isErr || !strings.Contains(text, "HTTP 200") || !strings.Contains(text, "ipv6 cookie received") {
+		t.Fatalf("IPv6 persisted cookie failed: err=%v isErr=%v text=%s", err, isErr, text)
+	}
+}
+
+func TestIPv6CookieJarPersistenceAddressForms(t *testing.T) {
+	for _, tc := range []struct {
+		name, source, destination string
+	}{
+		{"no port", "http://[::1]/", "http://[::1]/"},
+		{"expanded to compressed", "http://[0:0:0:0:0:0:0:1]:8080/", "http://[::1]:8080/"},
+		{"compressed to expanded", "http://[::1]:8080/", "http://[0:0:0:0:0:0:0:1]:8080/"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source, err := url.Parse(tc.source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			destination, err := url.Parse(tc.destination)
+			if err != nil {
+				t.Fatal(err)
+			}
+			jar := newRecordingCookieJar()
+			jar.SetCookies(source, []*http.Cookie{{Name: "sid", Value: "ipv6", Path: "/"}})
+			path := filepath.Join(t.TempDir(), "cookies.txt")
+			if err := jar.save(path); err != nil {
+				t.Fatal(err)
+			}
+			reloaded := newRecordingCookieJar()
+			if err := reloaded.load(path); err != nil {
+				t.Fatal(err)
+			}
+			cookies := reloaded.Cookies(destination)
+			if len(cookies) != 1 || cookies[0].Name != "sid" || cookies[0].Value != "ipv6" {
+				t.Fatalf("persisted cookie missing: %v", cookies)
+			}
+		})
+	}
+}
+
+func TestMergeSetCookiesScopesAndPersistence(t *testing.T) {
+	parseURL := func(raw string) *url.URL {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return u
+	}
+	response := parseURL("https://login.example.com/app/verify")
+	jar := newRecordingCookieJar()
+	jar.SetCookies(response, []*http.Cookie{
+		{Name: "sid", Value: "parent", Domain: "example.com", Path: "/", Secure: true, HttpOnly: true},
+		{Name: "sid", Value: "other-path", Path: "/other"},
+	})
+	jar.mergeSetCookies(response, []*http.Cookie{{Name: "sid", Value: "local"}})
+	path := filepath.Join(t.TempDir(), "cookies.txt")
+	if err := jar.save(path); err != nil {
+		t.Fatal(err)
+	}
+	reloaded := newRecordingCookieJar()
+	if err := reloaded.load(path); err != nil {
+		t.Fatal(err)
+	}
+	check := func(raw, want string) {
+		t.Helper()
+		var values []string
+		for _, c := range reloaded.Cookies(parseURL(raw)) {
+			if c.Name == "sid" {
+				values = append(values, c.Value)
+			}
+		}
+		if got := strings.Join(values, ","); got != want {
+			t.Fatalf("%s: got %q, want %q", raw, got, want)
+		}
+	}
+	check("https://login.example.com/app/page", "local,parent")
+	check("https://other.example.com/app/page", "parent")
+	check("https://login.example.com/other", "other-path,parent")
+	check("http://other.example.com/", "")
+
+	// Replacing the same domain and path changes host-only and security flags.
+	reloaded.mergeSetCookies(parseURL("https://example.com/"), []*http.Cookie{{Name: "sid", Value: "host", Path: "/"}})
+	if err := reloaded.save(path); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "example.com\tFALSE\t/\tFALSE\t0\tsid\thost") {
+		t.Fatalf("updated attributes missing: %s", data)
+	}
+	reloaded = newRecordingCookieJar()
+	if err := reloaded.load(path); err != nil {
+		t.Fatal(err)
+	}
+	check("http://example.com/", "host")
+	check("https://other.example.com/", "")
+}
+
+func TestMergeSetCookiesDeletionAndValidation(t *testing.T) {
+	u, _ := url.Parse("https://login.example.com/app/verify")
+	jar := newRecordingCookieJar()
+	jar.SetCookies(u, []*http.Cookie{
+		{Name: "sid", Value: "root", Domain: "example.com", Path: "/"},
+		{Name: "sid", Value: "app", Path: "/app"},
+	})
+	// Parse real Set-Cookie headers: Max-Age=0 is represented as MaxAge=-1.
+	response := &http.Response{Header: http.Header{}}
+	response.Header.Add("Set-Cookie", "sid=; Max-Age=0")
+	response.Header.Add("Set-Cookie", "sid=; Domain=example.com; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=3600")
+	response.Header.Add("Set-Cookie", "sid=; Domain=other.example.com; Path=/; Max-Age=0")
+	jar.mergeSetCookies(u, response.Cookies())
+	path := filepath.Join(t.TempDir(), "cookies.txt")
+	if err := jar.save(path); err != nil {
+		t.Fatal(err)
+	}
+	reloaded := newRecordingCookieJar()
+	if err := reloaded.load(path); err != nil {
+		t.Fatal(err)
+	}
+	got := reloaded.Cookies(u)
+	if len(got) != 1 || got[0].Name != "sid" || got[0].Value != "" {
+		t.Fatalf("unexpected cookies after deletion: %v", got)
+	}
+	jar.mergeSetCookies(u, []*http.Cookie{{Name: "sid", Domain: "example.com", Path: "/", Expires: time.Unix(1, 0)}})
+	if err := jar.save(path); err != nil {
+		t.Fatal(err)
+	}
+	reloaded = newRecordingCookieJar()
+	if err := reloaded.load(path); err != nil {
+		t.Fatal(err)
+	}
+	if got := reloaded.Cookies(u); len(got) != 0 {
+		t.Fatalf("expired cookie persisted: %v", got)
 	}
 }
 
@@ -693,5 +871,13 @@ func TestResolvedHTTPConfigCarriesTaskCredentials(t *testing.T) {
 	cfg := ts.resolvedHTTPConfig(context.Background())
 	if cfg.Credentials == nil || cfg.TaskID != 7 {
 		t.Fatalf("resolved config = TaskID %d Credentials %v", cfg.TaskID, cfg.Credentials)
+	}
+}
+
+func TestHTTPRequestRequiresEgressWhenConfigured(t *testing.T) {
+	cfg := HTTPRequestConfig{TaskID: 1, RequireEgress: true}
+	_, err := checkHTTPEgress(context.Background(), cfg, &url.URL{Scheme: "https", Host: "example.test"}, "", egress.ModeDirect, 0)
+	if err == nil || !strings.Contains(err.Error(), "出站检查") {
+		t.Fatalf("nil egress was not rejected: %v", err)
 	}
 }

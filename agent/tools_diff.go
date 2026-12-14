@@ -216,7 +216,7 @@ func (t *ToolSet) fetchDiffURL(ctx context.Context, spec diffSourceSpec) (*diffR
 				port = 80
 			}
 		}
-		if err := t.checkEgress("", u.Hostname(), port, u.String()); err != nil {
+		if err := t.checkEgress(ctx, "", u.Hostname(), port, u.String()); err != nil {
 			return nil, err
 		}
 	}

@@ -14,8 +14,8 @@ services:
       retries: 10
     restart: unless-stopped
 
-  artex:
-    image: autumn27/artex:${ARTEX_TAG:-latest}
+  edgerunner:
+    image: h1kibi/edgerunner:${ARTEX_TAG:-latest}
     depends_on:
       postgres:
         condition: service_healthy

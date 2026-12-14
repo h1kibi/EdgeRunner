@@ -1,14 +1,20 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,7 +23,17 @@ import (
 	"github.com/Autumn-27/artex/internal/egress"
 	"github.com/Autumn-27/artex/internal/pivot"
 	actool "github.com/Autumn-27/norma/tool"
+	"github.com/go-sql-driver/mysql"
+	"github.com/jackc/pgx/v5/pgconn"
+	mssql "github.com/microsoft/go-mssqldb"
 )
+
+// testRedisError satisfies the public redis.Error interface so classification
+// can be checked without a live Redis server.
+type testRedisError string
+
+func (e testRedisError) Error() string { return string(e) }
+func (testRedisError) RedisError()     {}
 
 // fakeCredentialService is an in-memory CredentialService for tool-level tests.
 type fakeCredentialService struct {
@@ -91,6 +107,10 @@ func (f *fakeCredentialService) RecordResult(_, id int64, status string, _ time.
 }
 
 func (f *fakeCredentialService) CredentialAttemptCount(_, _ int64, _ string, _ int, _ string) (int, error) {
+	return 0, nil
+}
+
+func (f *fakeCredentialService) CredentialAttemptCountCell(_, _ int64, _ string, _ int, _ string, _ db.CredentialCellKey) (int, error) {
 	return 0, nil
 }
 
@@ -388,7 +408,7 @@ func TestSessionLoginDoesNotFollowCredentialRedirect(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	creds := newFakeCredentialService()
+	creds := &verifyCredentialService{fakeCredentialService: newFakeCredentialService()}
 	endpoint := server.URL + "/login"
 	cred, err := creds.StoreCandidate(3, db.TaskCredential{Endpoint: endpoint, Health: "unknown"}, canary)
 	if err != nil {
@@ -397,7 +417,7 @@ func TestSessionLoginDoesNotFollowCredentialRedirect(t *testing.T) {
 	tools := NewToolSet(nil, "")
 	tools.SetTaskID(3)
 	tools.SetCredentialService(creds)
-	tools.loginEgressCheck = func(_, _ string, _ int, _ string) error { return nil }
+	tools.loginEgressCheck = func(_ context.Context, _, _ string, _ int, _ string) error { return nil }
 	res := callAgentTool(t, tools.sessionLogin(), map[string]any{"credential_id": cred.ID, "endpoint": endpoint, "session": "none"})
 	if res.IsError || strings.Contains(res.Flatten(), canary) {
 		t.Fatal("login failed or returned sensitive data")
@@ -427,7 +447,7 @@ func TestSessionLoginChecksEgressBeforeSendingSecret(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer server.Close()
-	creds := newFakeCredentialService()
+	creds := &verifyCredentialService{fakeCredentialService: newFakeCredentialService()}
 	endpoint := server.URL + "/login"
 	cred, err := creds.StoreCandidate(3, db.TaskCredential{Endpoint: endpoint, Health: "unknown"}, "fixture-secret")
 	if err != nil {
@@ -467,7 +487,7 @@ func TestSessionLoginStopsAtPerTargetAttemptLimit(t *testing.T) {
 	tools.SetTaskID(3)
 	tools.SetCredentialService(svc)
 	tools.SetCredentialAttemptLimit(5)
-	tools.loginEgressCheck = func(_, _ string, _ int, _ string) error { return nil }
+	tools.loginEgressCheck = func(_ context.Context, _, _ string, _ int, _ string) error { return nil }
 	res := callAgentTool(t, tools.sessionLogin(), map[string]any{"credential_id": cred.ID, "endpoint": endpoint, "session": "none"})
 	if !res.IsError || !strings.Contains(res.Flatten(), "单目标上限") {
 		t.Fatalf("session_login ignored the attempt cap: %s", res.Flatten())
@@ -546,6 +566,238 @@ func TestDBInspectReportsDeadlineAsToolError(t *testing.T) {
 	}
 }
 
+func TestClassifyDBAttemptKeepsCategoriesApart(t *testing.T) {
+	cases := []struct {
+		name       string
+		err        error
+		wantStatus string
+		wantKind   string
+	}{
+		{"mysql access denied", &mysql.MySQLError{Number: 1045, Message: "Access denied for user 'app'"}, db.AttemptFail, db.AttemptErrorAuthRejected},
+		{"mysql database denied", &mysql.MySQLError{Number: 1044, Message: "Access denied for user 'app' to database 'x'"}, db.AttemptUnknown, db.AttemptErrorPermission},
+		{"postgres invalid password", &pgconn.PgError{Code: "28P01", Message: "password authentication failed for user \"app\""}, db.AttemptFail, db.AttemptErrorAuthRejected},
+		{"mssql login rejected", mssql.Error{Number: 18456, Message: "Login failed for user 'app'."}, db.AttemptFail, db.AttemptErrorAuthRejected},
+		{"redis wrong password", testRedisError("WRONGPASS invalid username-password pair or user is disabled."), db.AttemptFail, db.AttemptErrorAuthRejected},
+		{"text authentication stays unknown", errors.New("authentication failed while reading server settings"), db.AttemptUnknown, db.AttemptErrorUnknown},
+		{"text access denied stays unknown", errors.New("Access denied for user 'app'"), db.AttemptUnknown, db.AttemptErrorUnknown},
+		{"permission denied", errors.New("permission denied for table users"), db.AttemptUnknown, db.AttemptErrorPermission},
+		{"unknown database", errors.New("Error 1049: Unknown database 'app'"), db.AttemptUnknown, db.AttemptErrorParameter},
+		{"unreachable", errors.New("dial tcp 10.0.0.5:3306: i/o timeout"), db.AttemptNetErr, db.AttemptErrorTransport},
+		{"protocol refused", errors.New("tls: handshake failure"), db.AttemptUnknown, db.AttemptErrorTargetDenied},
+		{"unclassified", errors.New("driver returned an unexpected state"), db.AttemptUnknown, db.AttemptErrorUnknown},
+		{"local parameter", localDBError(errors.New("mode 必须是 ping")), "", ""},
+		{"post auth", postAuthError(errors.New("query failed")), db.AttemptOK, ""},
+		{"post auth reconnect", postAuthError(&targetDialError{err: errors.New("dial tcp 10.0.0.5:5432: connect: connection refused")}), db.AttemptOK, ""},
+		{"post auth local", postAuthError(localDBError(errors.New("mode 必须是 ping"))), db.AttemptOK, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			status, kind := classifyDBAttempt(tc.err)
+			if status != tc.wantStatus || kind != tc.wantKind {
+				t.Fatalf("classifyDBAttempt(%q) = %q/%q, want %q/%q", tc.err, status, kind, tc.wantStatus, tc.wantKind)
+			}
+		})
+	}
+	if kind := classifyDBErrorKind(errors.New("permission denied for table users")); kind != "permission_denied" {
+		t.Fatalf("permission error kind = %q", kind)
+	}
+	if kind := classifyDBErrorKind(errors.New("Unknown database 'app'")); kind != "parameter" {
+		t.Fatalf("parameter error kind = %q", kind)
+	}
+}
+
+// Invalid modes and queries are local mistakes. They are rejected before a
+// reservation, so no future post-Ping path can spend an attempt on them.
+func TestDBInspectValidatesRequestBeforeReservation(t *testing.T) {
+	cases := []struct {
+		name  string
+		kind  string
+		mode  string
+		query string
+		want  string
+	}{
+		{"unknown mode", "postgres", "schemaa", "", "mode 必须是"},
+		{"write query", "postgres", "query", "DELETE FROM users", "只允许单条只读查询"},
+		{"empty query", "mysql", "query", " ", "查询为空"},
+		{"forbidden redis command", "redis", "query", "HGETALL users", "禁止 HGETALL"},
+		{"unknown redis command", "redis", "query", "KEYS *", "只允许"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ts, svc, cred := newReservingToolSet(t, "http://127.0.0.1:1/login")
+			raw, _ := json.Marshal(map[string]any{
+				"kind": tc.kind, "host": "127.0.0.1", "port": 5432,
+				"credential_id": cred.ID, "mode": tc.mode, "query": tc.query,
+			})
+			res, err := ts.dbInspect().Call(context.Background(), raw, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !res.IsError || !strings.Contains(res.Flatten(), tc.want) {
+				t.Fatalf("request validation = %s, want %q", res.Flatten(), tc.want)
+			}
+			svc.mu.Lock()
+			defer svc.mu.Unlock()
+			if len(svc.reservations) != 0 || len(svc.settled) != 0 || svc.released != 0 {
+				t.Fatalf("local rejection touched the budget: reservations=%d settled=%+v released=%d",
+					len(svc.reservations), svc.settled, svc.released)
+			}
+		})
+	}
+}
+
+// A real PostgreSQL server proves the post-auth path: Ping authenticates, the
+// read-only query then fails on a missing relation, and the attempt stays
+// consumed instead of being refunded as a connection failure.
+func TestDBInspectPostAuthQueryFailureConsumesAttempt(t *testing.T) {
+	d := testDB(t)
+	defer d.Close()
+	task, err := d.CreateTask("db inspect post auth", "fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(task.ID)
+	ts, mgr := newControlTestToolSet(t, d, task.ID)
+	host, port, database, username, password := postgresTargetFromDSN(t)
+	if _, err := mgr.OpenWithAuth(context.Background(), pivot.Spec{
+		Name: "pgreal", Mode: pivot.ModePortForward, Host: host, Port: port,
+	}, pivot.Auth{}); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := &verifyCredentialService{fakeCredentialService: newFakeCredentialService()}
+	cred, err := svc.StoreCandidate(task.ID, db.TaskCredential{
+		Role: "db", Kind: "password", Username: username, Protocol: "postgres",
+	}, password)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts.SetCredentialService(svc)
+	ts.SetCredentialAttemptLimit(5)
+
+	raw, _ := json.Marshal(map[string]any{
+		"kind": "postgres", "host": host, "port": port, "database": database,
+		"username": username, "credential_id": cred.ID, "mode": "query",
+		"pivot": "pgreal",
+		"query": "SELECT * FROM table_that_does_not_exist_artex",
+	})
+	res, err := ts.dbInspect().Call(context.Background(), raw, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.IsError {
+		t.Fatalf("missing relation query reported success: %s", res.Flatten())
+	}
+	if len(svc.settlements) != 1 {
+		t.Fatalf("settlements = %+v, want one (result=%s used=%d)", svc.settlements, res.Flatten(), svc.used)
+	}
+	if got := svc.settlements[0]; got.status != db.AttemptOK || !got.consume {
+		t.Fatalf("post-auth query failure settled as %+v, want consumed %s", got, db.AttemptOK)
+	}
+	if svc.used != 1 {
+		t.Fatalf("post-auth query failure refunded the reservation: used=%d", svc.used)
+	}
+}
+
+func postgresTargetFromDSN(t *testing.T) (host string, port int, database, username, password string) {
+	t.Helper()
+	dsn, _, err := db.DSN()
+	if err != nil {
+		t.Skipf("no database config (%v)", err)
+	}
+	u, err := url.Parse(dsn)
+	if err != nil || u.Host == "" {
+		t.Skipf("database DSN is not a URL: %s", dsn)
+	}
+	host = u.Hostname()
+	port = 5432
+	if p := u.Port(); p != "" {
+		if port, err = strconv.Atoi(p); err != nil {
+			t.Fatalf("database DSN port: %v", err)
+		}
+	}
+	database = strings.TrimPrefix(u.Path, "/")
+	if u.User != nil {
+		username = u.User.Username()
+		password, _ = u.User.Password()
+	}
+	return host, port, database, username, password
+}
+
+// The MSSQL legacy-TLS fallback must not resubmit a credential that the first
+// attempt already sent. Only prelogin/TLS failures are safe to retry.
+func TestMSSQLFallbackOnlyBeforeLogin(t *testing.T) {
+	login := mssql.Error{Number: 18456, Message: "Login failed for user 'sa'."}
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"login rejected", login, false},
+		{"login wrapped", fmt.Errorf("connect: %w", login), false},
+		{"tls handshake", errors.New("TLS Handshake failed: tls: server selected unsupported protocol version 301"), true},
+		{"prelogin read", errors.New("cannot read handshake packet: EOF"), true},
+		{"encrypt negotiation", errors.New("encrypt negotiation failed"), true},
+		{"generic reset", errors.New("connection reset by peer"), false},
+		{"nil", nil, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := mssqlFallbackBeforeLogin(tc.err); got != tc.want {
+				t.Fatalf("mssqlFallbackBeforeLogin(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+// Secrets discovered by db_inspect are encrypted and referenced; the plaintext
+// must not travel back to the caller in the hit record.
+func TestDBSecretScanReturnsCredentialReferenceNotPlaintext(t *testing.T) {
+	const secret = "fixture-db-secret-9c1a"
+	svc := newFakeCredentialService()
+	ts := &ToolSet{taskID: 3, creds: svc}
+	exec := func(context.Context, string) ([]string, [][]any, error) {
+		return []string{"id", "username", "password"}, [][]any{{"1", "alice", secret}}, nil
+	}
+	hits, captured := ts.scanSQLSecrets(context.Background(), nil, "mysql", []string{"users"}, exec, "10.0.0.9:3306")
+	if captured != 1 || len(hits) != 1 {
+		t.Fatalf("captured=%d hits=%+v", captured, hits)
+	}
+	if strings.Contains(fmt.Sprint(hits[0]), secret) {
+		t.Fatalf("secret returned in hit: %+v", hits[0])
+	}
+	if hits[0]["credential_id"] == nil {
+		t.Fatalf("hit has no credential reference: %+v", hits[0])
+	}
+	stored := false
+	for _, value := range svc.secrets {
+		if value == secret {
+			stored = true
+		}
+	}
+	if !stored {
+		t.Fatalf("secret was not encrypted into the ledger: %+v", svc.secrets)
+	}
+}
+
+func TestWebReconCluesRedactCapturedSecrets(t *testing.T) {
+	const secret = "fixture-web-token-4f2b"
+	svc := newFakeCredentialService()
+	ts := &ToolSet{taskID: 3, creds: svc}
+	clues := []map[string]any{{
+		"kind": "secret_like", "field": "token", "value": secret, "source": "http://target.test/app.js",
+	}}
+	if captured := ts.captureWebReconClues("http://target.test", clues); captured != 1 {
+		t.Fatalf("captured = %d, clues=%+v", captured, clues)
+	}
+	if strings.Contains(fmt.Sprint(clues[0]), secret) {
+		t.Fatalf("captured clue still carries the secret: %+v", clues[0])
+	}
+	if clues[0]["credential_id"] == nil {
+		t.Fatalf("captured clue has no credential reference: %+v", clues[0])
+	}
+}
+
 type failingFootholdStore struct {
 	upsertErr error
 	seen      db.TaskFoothold
@@ -558,12 +810,16 @@ func (f *failingFootholdStore) UpsertTaskFoothold(in db.TaskFoothold) (db.TaskFo
 	}
 	return in, nil
 }
+func (f *failingFootholdStore) RegisterTaskFoothold(in db.TaskFoothold) (db.TaskFoothold, error) {
+	f.seen = in
+	if f.upsertErr != nil {
+		return db.TaskFoothold{}, f.upsertErr
+	}
+	return in, nil
+}
 func (*failingFootholdStore) ListTaskFootholds(int64) ([]db.TaskFoothold, error) { return nil, nil }
 func (*failingFootholdStore) UpdateTaskFootholdState(int64, string, int64, string, string) (bool, error) {
 	return false, nil
-}
-func (*failingFootholdStore) SupersedeTaskFootholdsForAsset(int64, int64, string, string) (int64, error) {
-	return 0, nil
 }
 func (*failingFootholdStore) AppendFootholdProbedCIDR(int64, string, int64, string) error { return nil }
 
@@ -573,15 +829,15 @@ func TestRecordPivotFootholdNormalizesKindAndFailsOnStoreError(t *testing.T) {
 	tools.SetTaskID(9)
 	tools.SetFootholdStore(store)
 
-	if err := tools.recordPivotFoothold(&pivot.Session{ID: 1, Name: "bridge", Mode: pivot.ModeHTTPBridge}, 42, "", ""); err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	if outcome, err := tools.recordPivotFoothold(&pivot.Session{ID: 1, Name: "bridge", Mode: pivot.ModeHTTPBridge}, pivotEntry{}, 42, "", ""); err != nil || !outcome.Registered {
+		t.Fatalf("unexpected outcome=%+v err=%v", outcome, err)
 	}
 	if store.seen.Kind != "webshell" || store.seen.Privilege != "user" {
 		t.Fatalf("foothold = %+v, want kind=webshell privilege=user", store.seen)
 	}
 
 	store.upsertErr = errors.New("database read-only")
-	if err := tools.recordPivotFoothold(&pivot.Session{ID: 2, Name: "fwd", Mode: pivot.ModePortForward}, 42, "", ""); err == nil {
+	if _, err := tools.recordPivotFoothold(&pivot.Session{ID: 2, Name: "fwd", Mode: pivot.ModePortForward}, pivotEntry{}, 42, "", ""); err == nil {
 		t.Fatal("expected persistence error to propagate")
 	}
 	if store.seen.Kind != "rce_shell" {
@@ -594,10 +850,10 @@ func fmtString(v any) string {
 	return s
 }
 
-func TestDBInspectRegistrationBindsCurrentFoothold(t *testing.T) {
+func TestControlPointRegistrationBindsCurrentFoothold(t *testing.T) {
 	d := testDB(t)
 	defer d.Close()
-	task, err := d.CreateTask("db inspect registration", "fixture", nil, 0, 0)
+	task, err := d.CreateTask("control point registration", "fixture", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -619,10 +875,18 @@ func TestDBInspectRegistrationBindsCurrentFoothold(t *testing.T) {
 	ts.SetFootholdStore(d)
 
 	wantZone := "task:" + strconv.FormatInt(task.ID, 10) + ":via:fh:" + strconv.FormatInt(fh.ID, 10)
-	ipID, err := ts.registerDBInspectTarget("postgres", "10.20.30.50", 5432, "fh-db", fh.InstanceEpoch)
-	if err != nil || ipID <= 0 {
-		t.Fatalf("ip registration id=%d err=%v", ipID, err)
+	ipReg, err := ts.registerControlPoint(controlPoint{
+		Kind: "db_exec", Host: "10.20.30.50", Port: 5432, Service: "postgres",
+		Username: "archive", Pivot: "fh-db", PivotEpoch: fh.InstanceEpoch,
+		Fingerprint: dbEntryFingerprint("postgres", "archive", "10.20.30.50", 5432),
+	})
+	if err != nil || ipReg.AssetID <= 0 || ipReg.FootholdID <= 0 {
+		t.Fatalf("ip registration = %+v err=%v", ipReg, err)
 	}
+	if ipReg.NetworkZone != wantZone || ipReg.ViaFootholdID != fh.ID || ipReg.ViaAssetID != entry {
+		t.Fatalf("ip registration = %+v, want zone=%q viaAsset=%d viaFoothold=%d", ipReg, wantZone, entry, fh.ID)
+	}
+	ipID := ipReg.AssetID
 	ipRows, err := d.Assets().GetByIDs([]int64{ipID})
 	if err != nil || len(ipRows) != 1 {
 		t.Fatalf("ip asset = %+v err=%v", ipRows, err)
@@ -637,11 +901,15 @@ func TestDBInspectRegistrationBindsCurrentFoothold(t *testing.T) {
 		t.Fatalf("ip via_asset_id = %v, want %d", ipRows[0].ViaAssetID, entry)
 	}
 
-	svcID, err := ts.registerDBInspectTarget("redis", "db-reg.example", 6379, "fh-db", fh.InstanceEpoch)
-	if err != nil || svcID <= 0 {
-		t.Fatalf("service registration id=%d err=%v", svcID, err)
+	svcReg, err := ts.registerControlPoint(controlPoint{
+		Kind: "db_exec", Host: "db-reg.example", Port: 6379, Service: "redis",
+		Username: "archive", Pivot: "fh-db", PivotEpoch: fh.InstanceEpoch,
+		Fingerprint: dbEntryFingerprint("redis", "archive", "db-reg.example", 6379),
+	})
+	if err != nil || svcReg.AssetID <= 0 || svcReg.FootholdID <= 0 {
+		t.Fatalf("service registration = %+v err=%v", svcReg, err)
 	}
-	svcRows, err := d.Assets().GetByIDs([]int64{svcID})
+	svcRows, err := d.Assets().GetByIDs([]int64{svcReg.AssetID})
 	if err != nil || len(svcRows) != 1 {
 		t.Fatalf("service asset = %+v err=%v", svcRows, err)
 	}
@@ -656,5 +924,273 @@ func TestDBInspectRegistrationBindsCurrentFoothold(t *testing.T) {
 	}
 	if svcRows[0].Port == nil || *svcRows[0].Port != 6379 {
 		t.Fatalf("service port = %v", svcRows[0].Port)
+	}
+}
+
+// countingPGProxy forwards every accepted TCP connection to the real server.
+// authenticated counts connections whose plaintext startup packet carries the
+// login name, which is exactly one PostgreSQL authentication submission. A
+// plaintext connection may be preceded by an SSLRequest-only connection when
+// sslmode=prefer falls back; that one never authenticates. killOn closes the
+// pair once the byte sequence appears in the client-to-server stream.
+func countingPGProxy(t *testing.T, target, killOn string) (string, func() int, func() int) {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	var authed, total atomic.Int64
+	go func() {
+		for {
+			client, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			total.Add(1)
+			go func(client net.Conn) {
+				defer client.Close()
+				upstream, err := net.Dial("tcp", target)
+				if err != nil {
+					return
+				}
+				defer upstream.Close()
+				go func() {
+					defer client.Close()
+					defer upstream.Close()
+					var seen []byte
+					authenticated := false
+					buf := make([]byte, 4096)
+					for {
+						n, err := client.Read(buf)
+						if n > 0 {
+							if _, werr := upstream.Write(buf[:n]); werr != nil {
+								return
+							}
+							seen = append(seen, buf[:n]...)
+							if !authenticated && bytes.Contains(seen, []byte("user\x00")) {
+								authenticated = true
+								authed.Add(1)
+							}
+							if len(seen) > 512 {
+								seen = seen[len(seen)-512:]
+							}
+							if killOn != "" && bytes.Contains(seen, []byte(killOn)) {
+								return
+							}
+						}
+						if err != nil {
+							return
+						}
+					}
+				}()
+				_, _ = io.Copy(client, upstream)
+			}(client)
+		}
+	}()
+	return listener.Addr().String(), func() int { return int(total.Load()) }, func() int { return int(authed.Load()) }
+}
+
+func dialThroughProxy(addr string) func(context.Context, string, string) (net.Conn, error) {
+	return func(ctx context.Context, network, _ string) (net.Conn, error) {
+		var dialer net.Dialer
+		return dialer.DialContext(ctx, network, addr)
+	}
+}
+
+// requirePlaintextPG skips wire-inspection tests when the server encrypts
+// connections: the startup packet would not be visible to the proxy.
+func requirePlaintextPG(t *testing.T) {
+	t.Helper()
+	d := testDB(t)
+	defer d.Close()
+	var ssl string
+	if err := d.QueryRow("SHOW ssl").Scan(&ssl); err != nil {
+		t.Skipf("cannot read server ssl mode: %v", err)
+	}
+	if ssl == "on" {
+		t.Skip("server requires TLS; startup packets are not observable")
+	}
+}
+
+// A real PostgreSQL rejection is classified from the driver error code, and the
+// error text never repeats the submitted password.
+func TestDBInspectPostgresAuthRejectionIsTyped(t *testing.T) {
+	host, port, database, username, password := postgresTargetFromDSN(t)
+	ts := NewToolSet(nil, "")
+	wrong := password + "-wrong"
+	_, err := ts.dbInspectPostgres(context.Background(), dialThroughProxy(net.JoinHostPort(host, strconv.Itoa(port))),
+		host, port, database, username, wrong, "ping", "", 20, "db:test")
+	if err == nil {
+		t.Fatal("wrong password was accepted")
+	}
+	status, kind := classifyDBAttempt(err)
+	if status != db.AttemptFail || kind != db.AttemptErrorAuthRejected {
+		t.Fatalf("real 28P01 classified as %q/%q: %v", status, kind, err)
+	}
+	if strings.Contains(err.Error(), wrong) {
+		t.Fatalf("driver error echoed the password: %v", err)
+	}
+}
+
+// One reservation covers one authentication: every statement of the attempt
+// runs on the pinned connection, so the client opens exactly one connection.
+func TestDBInspectPostgresPinsOneConnectionPerAttempt(t *testing.T) {
+	requirePlaintextPG(t)
+	host, port, database, username, password := postgresTargetFromDSN(t)
+	target := net.JoinHostPort(host, strconv.Itoa(port))
+	for _, tc := range []struct {
+		name  string
+		mode  string
+		query string
+	}{
+		{"ping", "ping", ""},
+		{"query", "query", "SELECT 1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			addr, _, authenticated := countingPGProxy(t, target, "")
+			ph, ppText, err := net.SplitHostPort(addr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pp, _ := strconv.Atoi(ppText)
+			ts := NewToolSet(nil, "")
+			out, err := ts.dbInspectPostgres(context.Background(), dialThroughProxy(addr),
+				ph, pp, database, username, password, tc.mode, tc.query, 20, "db:test")
+			if err != nil || out["connected"] != true {
+				t.Fatalf("dbInspectPostgres = %v err=%v", out, err)
+			}
+			if got := authenticated(); got != 1 {
+				t.Fatalf("one attempt submitted authentication %d times, want 1", got)
+			}
+		})
+	}
+}
+
+// A socket lost after the Ping must fail instead of silently dialing a second
+// authenticating connection under the same reservation.
+func TestDBInspectPostgresDoesNotReconnectAfterLostConnection(t *testing.T) {
+	requirePlaintextPG(t)
+	host, port, database, username, password := postgresTargetFromDSN(t)
+	target := net.JoinHostPort(host, strconv.Itoa(port))
+	addr, _, authenticated := countingPGProxy(t, target, "SELECT version()")
+	ph, ppText, err := net.SplitHostPort(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pp, _ := strconv.Atoi(ppText)
+	ts := NewToolSet(nil, "")
+	_, err = ts.dbInspectPostgres(context.Background(), dialThroughProxy(addr),
+		ph, pp, database, username, password, "query", "SELECT 1", 20, "db:test")
+	if err == nil {
+		t.Fatal("lost connection was reported as success")
+	}
+	if status, kind := classifyDBAttempt(err); status != db.AttemptOK {
+		t.Fatalf("post-Ping socket loss classified as %q/%q, want a consumed auth", status, kind)
+	}
+	if got := authenticated(); got != 1 {
+		t.Fatalf("reconnected after socket loss: %d authentications", got)
+	}
+}
+
+// mysqlTestTarget points at a real MySQL server supplied by the environment.
+// The lab fixture is labdb / lab / LabPass123!.
+func mysqlTestTarget(t *testing.T) (string, int) {
+	t.Helper()
+	addr := strings.TrimSpace(os.Getenv("ARTEX_TEST_MYSQL_ADDR"))
+	if addr == "" {
+		t.Skip("set ARTEX_TEST_MYSQL_ADDR (127.0.0.1:13306 with labdb/lab/LabPass123!) for the real MySQL check")
+	}
+	host, portText, err := net.SplitHostPort(addr)
+	if err != nil {
+		t.Fatalf("ARTEX_TEST_MYSQL_ADDR: %v", err)
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil {
+		t.Fatalf("ARTEX_TEST_MYSQL_ADDR port: %v", err)
+	}
+	return host, port
+}
+
+// A real MySQL rejection must classify from the driver error code, and one
+// reservation must open one authenticated connection.
+func TestDBInspectMySQLRealAuth(t *testing.T) {
+	host, port := mysqlTestTarget(t)
+	ts := NewToolSet(nil, "")
+	target := net.JoinHostPort(host, strconv.Itoa(port))
+	_, err := ts.dbInspectMySQL(context.Background(), dialThroughProxy(target),
+		host, port, "labdb", "lab", "wrong-password", "ping", "", 20, "db:test")
+	if err == nil {
+		t.Fatal("wrong MySQL password was accepted")
+	}
+	if status, kind := classifyDBAttempt(err); status != db.AttemptFail || kind != db.AttemptErrorAuthRejected {
+		t.Fatalf("real MySQL rejection classified as %q/%q: %v", status, kind, err)
+	}
+
+	addr, connections, _ := countingPGProxy(t, target, "")
+	ph, ppText, err := net.SplitHostPort(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pp, _ := strconv.Atoi(ppText)
+	out, err := ts.dbInspectMySQL(context.Background(), dialThroughProxy(addr),
+		ph, pp, "labdb", "lab", "LabPass123!", "query", "SELECT 1", 20, "db:test")
+	if err != nil || out["connected"] != true {
+		t.Fatalf("dbInspectMySQL = %v err=%v", out, err)
+	}
+	if got := connections(); got != 1 {
+		t.Fatalf("one MySQL attempt opened %d connections, want 1", got)
+	}
+}
+
+// A real Redis rejection carries the WRONGPASS protocol code, and the pinned
+// connection keeps one attempt on one socket.
+func TestDBInspectRedisRealAuth(t *testing.T) {
+	addr := strings.TrimSpace(os.Getenv("ARTEX_TEST_REDIS_ADDR"))
+	if addr == "" {
+		t.Skip("set ARTEX_TEST_REDIS_ADDR (127.0.0.1:16379 with password redispw) for the real Redis check")
+	}
+	host, portText, err := net.SplitHostPort(addr)
+	if err != nil {
+		t.Fatalf("ARTEX_TEST_REDIS_ADDR: %v", err)
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil {
+		t.Fatalf("ARTEX_TEST_REDIS_ADDR port: %v", err)
+	}
+	ts := NewToolSet(nil, "")
+	_, err = ts.dbInspectRedis(context.Background(), dialThroughProxy(addr),
+		host, port, "0", "", "wrong-password", "ping", "", 20, "db:test")
+	if err == nil {
+		t.Fatal("wrong Redis password was accepted")
+	}
+	if status, kind := classifyDBAttempt(err); status != db.AttemptFail || kind != db.AttemptErrorAuthRejected {
+		t.Fatalf("real Redis rejection classified as %q/%q: %v", status, kind, err)
+	}
+
+	proxy, connections, _ := countingPGProxy(t, addr, "")
+	ph, ppText, err := net.SplitHostPort(proxy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pp, _ := strconv.Atoi(ppText)
+	out, err := ts.dbInspectRedis(context.Background(), dialThroughProxy(proxy),
+		ph, pp, "0", "", "redispw", "ping", "", 20, "db:test")
+	if err != nil || out["connected"] != true {
+		t.Fatalf("dbInspectRedis = %v err=%v", out, err)
+	}
+	if got := connections(); got != 1 {
+		t.Fatalf("one Redis attempt opened %d connections, want 1", got)
+	}
+}
+
+// The connector URL must stay valid with and without a database name, and the
+// password must be escaped rather than echoed into the URL structure.
+func TestMSSQLConnectorDSNParses(t *testing.T) {
+	for _, database := range []string{"", "app"} {
+		dsn := mssqlConnectorDSN("10.0.0.5", 1433, database, "sa", "p@ss:word&x", "encrypt=disable")
+		if _, err := mssql.NewConnector(dsn); err != nil {
+			t.Fatalf("database %q: mssql.NewConnector(%q) = %v", database, dsn, err)
+		}
 	}
 }

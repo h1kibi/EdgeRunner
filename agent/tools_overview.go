@@ -54,6 +54,17 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		gsum = append(gsum, entry)
 	}
 	out["goals"] = gsum
+	taskMode := "objective"
+	for _, g := range goals {
+		if db.ParseGoalState(g.Payload).Kind == db.GoalKindOpenEnded {
+			taskMode = "coverage"
+			break
+		}
+	}
+	out["task_mode"] = taskMode
+	if taskMode == "coverage" {
+		out["coverage_mode_note"] = "覆盖报告以已知授权范围为分母，已测/未测/阻塞/未知分别计数，不宣称穷尽未知资产。"
+	}
 	// hints: 人类/主 agent 通过 add_hint 挂上图的战略提示；folded in so the
 	// planner reads them every round when generating intents (否则只写不读).
 	hints, _ := t.ts.ListByKind(db.KindHint, 50)
@@ -166,6 +177,19 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		frontierOpen = fo
 	}
 	out["frontier_open"] = frontierOpen
+	// open_intents_waiting / waiting_intents：处于 retry 退避或依赖等待的 open
+	// 意图。它们占用 open 配额但被 Frontier 的时间闸门挡在可领取视图外；规划者
+	// 判定「是否停摆」时必须看到它们，查询失败要标成失败而不是 0。
+	if waiting, err := t.ts.CountWaitingIntents(); err == nil {
+		out["open_intents_waiting"] = waiting
+	} else {
+		out["open_intents_waiting"] = ledgerQueryFailure("count_waiting_intents", err)
+	}
+	if waiting, err := t.ts.ListWaitingIntents(30); err == nil {
+		out["waiting_intents"] = compactIntents(waiting, parentsOf, yieldsOf, t.yieldClass)
+	} else {
+		out["waiting_intents"] = ledgerQueryFailure("list_waiting_intents", err)
+	}
 	// G5 observer: WAF / 429 hits tell the planner a target is fighting back or
 	// rate-limiting, so it can slow down or switch technique instead of hammering.
 	// Omitted when the task has no guard wired (tests, chat sessions).
@@ -178,6 +202,9 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	// planner to slow down or switch targets without expanding authorization.
 	if list := t.serviceDefenseSummaries(10); len(list) > 0 {
 		out["service_defenses"] = list
+	}
+	if health := t.businessHealthOverview(10); health != nil {
+		out["business_health"] = health
 	}
 	if t.openIntentCap > 0 {
 		remaining := t.openIntentCap - frontierOpen
@@ -203,8 +230,29 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		}
 		infoFacts = append(infoFacts, n)
 	}
-	out["findings_total"] = len(vulnNodes) // 确认漏洞总数（目标判定看它）；明细见 finding_list（最新一窗）
-	out["facts"] = len(infoFacts)          // 探索事实/结论数（含否定结论，不含 checkpoint）
+	findingsTotal := len(vulnNodes)
+	if exact, err := t.ts.CountByKind(db.KindFinding); err == nil {
+		findingsTotal = exact
+	}
+	// facts 是精确总数（排除 checkpoint 与 origin 这类路线簿记），facts_in_window
+	// 只是最新 1000 条窗口里的探索事实数；两者并列时必须声明窗口口径。
+	factsTotal := len(infoFacts)
+	if exact, err := t.ts.CountByKind(db.KindFact); err == nil {
+		factsTotal = exact - len(checkpointIDs)
+		if originID, originErr := t.ts.OriginFactID(); originErr == nil && originID > 0 {
+			factsTotal--
+		}
+		if factsTotal < len(infoFacts) {
+			// The task root is normally the only origin fact. If the count went
+			// below the observed window, keep the window as the lower bound
+			// instead of reporting an impossible negative/undercount.
+			factsTotal = len(infoFacts)
+		}
+	}
+	out["findings_total"] = findingsTotal // 确认漏洞总数（目标判定看它）；明细见 finding_list（最新一窗）
+	out["facts"] = factsTotal             // 探索事实/结论数（精确 COUNT；不含 checkpoint/origin）
+	out["facts_in_window"] = len(infoFacts)
+	out["facts_truncated"] = factsTotal > len(infoFacts)
 	// findings 是任务里最高价值的产物 → 概览带最新一窗（≤10 条，vulnNodes 已按 id 降序即最新在前），
 	// 让 planner 每轮判目标时一眼看到最近确认的漏洞；全量/更早的用 list_findings 取。
 	// 每条只留 {id, summary, triage_state, from_intent?}：from_intent 是产生本漏洞的意图，
@@ -219,6 +267,12 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		var fp map[string]any
 		_ = json.Unmarshal(n.Payload, &fp)
 		m := map[string]any{"id": n.ID, "summary": fp["summary"], "triage_state": effectiveFindingTriageState(n, fp)}
+		if state, reason, _ := db.ReviewState(n); state == db.ObservationReviewNeedsReview {
+			m["review_state"] = state
+			if reason != "" {
+				m["review_reason"] = reason
+			}
+		}
 		if from := factFrom[n.ID]; from > 0 {
 			m["from_intent"] = from // 本漏洞由哪个意图产生
 		}
@@ -298,8 +352,12 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		// need_human 事实摘要，规划者据此避开同一受阻点。
 		pausedIntentID int64
 		pausedReason   string
+		// wait 是路线级显式等待状态：人工审批、重试退避、预算边界与可领取状态
+		// 分开表达，避免把“暂时没输出”误读成方向失效。
+		wait routeWait
 	}
 	routeMap := map[int64]*routeAgg{}
+	routeNow := time.Now()
 	for _, n := range routeIntents {
 		r := db.ParseIntentRoute(n)
 		if r.RouteID <= 0 {
@@ -307,21 +365,20 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		}
 		agg := routeMap[r.RouteID]
 		if agg == nil {
-			agg = &routeAgg{id: r.RouteID, kind: r.RouteKind, budget: r.Budget}
+			agg = &routeAgg{
+				id: r.RouteID, kind: r.RouteKind, budget: r.Budget,
+				wait: routeWait{State: RouteWaitNotAssessed, Priority: routeWaitPriorityUnknown},
+			}
 			routeMap[r.RouteID] = agg
 		}
 		agg.intents++
 		if n.State == "open" || n.State == "running" || n.State == "paused" {
 			agg.active++
 		}
+		agg.wait = betterWait(agg.wait, intentRouteWait(n, routeNow))
 		if n.State == "paused" && agg.pausedIntentID == 0 {
 			agg.pausedIntentID = n.ID
-			var pp struct {
-				PausedReason string `json:"paused_reason"`
-			}
-			if json.Unmarshal(n.Payload, &pp) == nil && strings.TrimSpace(pp.PausedReason) != "" {
-				agg.pausedReason = strings.TrimSpace(pp.PausedReason)
-			}
+			agg.pausedReason = intentPausedReason(n.Payload)
 		}
 		if agg.phase == "" {
 			agg.phase = r.PathPhase
@@ -428,6 +485,26 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		}
 		if agg.used != (db.RouteBudgetUsed{}) {
 			m["budget_used"] = agg.used
+		}
+		if remaining := routeBudgetRemaining(agg.budget, agg.used); remaining != nil {
+			m["budget_remaining"] = remaining
+		}
+		if dimension, used, limit := routeBudgetExhausted(agg.budget, agg.used); dimension != "" {
+			m["budget_exhausted"] = map[string]any{
+				"dimension": dimension, "used": used, "limit": limit,
+			}
+			agg.wait = betterWait(agg.wait, routeWait{
+				State: RouteWaitBudget, Reason: "路线预算已用尽，继续执行需要人工调整预算", Priority: routeWaitPriorityBudget,
+			})
+		}
+		if agg.wait.State != "" && agg.wait.State != RouteWaitNotAssessed {
+			m["wait_state"] = agg.wait.State
+			if agg.wait.Reason != "" {
+				m["wait_reason"] = agg.wait.Reason
+			}
+			if agg.wait.Until != nil {
+				m["wait_until"] = agg.wait.Until.Format(time.RFC3339)
+			}
 		}
 		var cpPayload db.FactPayload
 		hasCheckpoint := agg.checkpoint != nil
@@ -542,10 +619,88 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 			}
 		}
 	}
+	// 授权范围不是可裁剪细节：graph_overview 与 planner 投影都把 scope 放到顶层，
+	// coverage 只保留度量，避免同一份范围在两条路径里重复计费。
+	if cov, ok := out["coverage"].(map[string]any); ok {
+		if scope, ok := cov["scope"]; ok {
+			out["scope"] = scope
+			delete(cov, "scope")
+		}
+	}
 	// WP7 只读覆盖矩阵：按资产适用范围与现有意图/漏洞统计维度状态，不改变
 	// coverage 块，也不产生派单或执行权限。
 	if t.ts != nil && t.taskID > 0 {
 		out["dimension_coverage"] = t.dimensionCoverage()
+	}
+	// WP1 账本：显式覆盖缺口与能力状态。与上面的粗略 coverage/dimension_coverage
+	// 并行存在，不改变它们的语义。台账未接线时保持缺省，不影响无任务 ToolSet。
+	if t.ledgers != nil && t.taskID > 0 {
+		if summary, err := t.ledgers.SummarizeCoverage(t.taskID); err == nil {
+			out["coverage_ledger"] = compactCoverageLedger(summary)
+		} else {
+			out["coverage_ledger"] = ledgerQueryFailure("list_coverage", err)
+		}
+		if summary, err := t.ledgers.SummarizeCapabilities(t.taskID); err == nil {
+			out["capability_ledger"] = compactCapabilityLedger(summary)
+		} else {
+			out["capability_ledger"] = ledgerQueryFailure("capability_path", err)
+		}
+	}
+	// Engagement metadata stays identical for benchmark and real tasks. Only the
+	// read-only flag and reason differ; no per-challenge branching exists here.
+	if t.engagement.Type != "" {
+		out["engagement"] = map[string]any{
+			"type":               t.engagement.Type,
+			"read_only":          t.engagement.ReadOnly,
+			"read_only_reason":   t.engagement.ReadOnlyReason,
+			"scope_configured":   t.engagement.Program.ScopeConfigured(),
+			"scope_mode":         t.engagement.Program.ScopeMode,
+			"program_profile":    compactEngagementProfile(t.engagement.Program),
+			"enforcement_matrix": t.engagement.Program.Enforcement(),
+		}
+	}
+	if t.channels != nil && t.taskID > 0 {
+		out["channels"] = t.channelOverviewSummary()
+	}
+	if t.progress != nil && t.taskID > 0 {
+		if endgame, err := t.endgameOverview(); err == nil {
+			out["endgame"] = endgame.compact()
+		}
+	}
+	if t.models != nil && t.taskID > 0 {
+		out["application_models"] = t.compactApplicationModels()
+	}
+	return out
+}
+
+// compactEngagementProfile keeps the planner-facing program metadata bounded.
+// The full profile can contain hundreds of scope entries; the planner only needs
+// the pacing fields and a representative sample.
+func compactEngagementProfile(profile db.ProgramProfile) db.ProgramProfile {
+	profile.Platform = truncRunesValue(profile.Platform, 120).(string)
+	profile.Handle = truncRunesValue(profile.Handle, 120).(string)
+	profile.Scope = compactScopeSample(profile.Scope, 20)
+	profile.Excluded = compactScopeSample(profile.Excluded, 20)
+	profile.SensitiveTargets = compactScopeSample(profile.SensitiveTargets, 20)
+	profile.Services = compactScopeSample(profile.Services, 30)
+	profile.AllowedActions = compactScopeSample(profile.AllowedActions, 20)
+	profile.ApprovalRequired = compactScopeSample(profile.ApprovalRequired, 20)
+	profile.EmergencyContact = truncRunesValue(profile.EmergencyContact, 200).(string)
+	return profile
+}
+
+func compactScopeSample(values []string, limit int) []string {
+	if limit <= 0 || len(values) == 0 {
+		return []string{}
+	}
+	if len(values) > limit {
+		values = values[:limit]
+	}
+	out := make([]string, 0, len(values))
+	for _, value := range values {
+		if truncated, ok := truncRunesValue(value, 160).(string); ok {
+			out = append(out, truncated)
+		}
 	}
 	return out
 }
@@ -560,17 +715,22 @@ const plannerOverviewMaxBytes = 12288
 // but renders routes as compact one-line ledgers and caps every list, then trims
 // deterministically to plannerOverviewMaxBytes.
 func (t *ToolSet) plannerOverviewData() map[string]any {
+	queryStats := t.takeQueryStats()
 	base := t.graphOverviewData()
 	out := map[string]any{}
 	for _, key := range []string{
-		"task", "goals", "hints", "frontier_open", "open_intent_cap",
-		"open_intent_remaining", "cap_reached", "open_intents", "running_intents",
-		"done_intents_total", "findings_total", "facts", "guard_attributions", "service_defenses", "last_blocker",
+		"task", "goals", "task_mode", "coverage_mode_note", "hints", "frontier_open", "open_intent_cap",
+		"open_intent_remaining", "cap_reached", "open_intents", "open_intents_waiting", "waiting_intents", "running_intents",
+		"done_intents_total", "findings_total", "facts", "facts_in_window", "facts_truncated",
+		"guard_attributions", "service_defenses", "last_blocker", "business_health",
+		"coverage_ledger", "capability_ledger", "engagement", "channels", "endgame",
+		"application_models", "unified",
 	} {
 		if v, ok := base[key]; ok {
 			out[key] = v
 		}
 	}
+	out["unified"] = t.unifiedEngagement(30)
 	// recent_done_intents: newest 10, each summary capped so one verbose intent
 	// cannot dominate the index.
 	if done, ok := base["recent_done_intents"].([]map[string]any); ok {
@@ -641,6 +801,27 @@ func (t *ToolSet) plannerOverviewData() map[string]any {
 	if baseCov, ok := base["coverage"].(map[string]any); ok {
 		cov = cloneStringAnyMap(baseCov)
 	}
+	// Authorization scope is not optional detail. graphOverviewData already
+	// lifts it; keep the coverage extraction as the fallback for callers that
+	// pass an older shape.
+	if scope, ok := base["scope"]; ok {
+		out["scope"] = scope
+	}
+	if scope, ok := cov["scope"]; ok {
+		out["scope"] = scope
+		delete(cov, "scope")
+	}
+	if t.ledgers != nil && t.taskID > 0 {
+		if summary, err := t.ledgers.SummarizeCoverage(t.taskID); err == nil {
+			counts := summary.Counts
+			cov["counts"] = map[string]int{
+				"tested":   counts[db.CoverageTestedNegative] + counts[db.CoverageVerified] + counts[db.CoverageRuledOut],
+				"untested": counts[db.CoverageUntested],
+				"blocked":  counts[db.CoverageNeedsHuman],
+				"testing":  counts[db.CoverageTesting],
+			}
+		}
+	}
 	if !t.coverageDisabled && t.as != nil && t.taskID > 0 {
 		if untested, total, err := t.as.ListUntestedAssetsWithSources(t.taskID, "", 15, 0); err == nil {
 			cov["untested_total"] = total
@@ -657,20 +838,40 @@ func (t *ToolSet) plannerOverviewData() map[string]any {
 	if dc, ok := base["dimension_coverage"]; ok {
 		out["dimension_coverage"] = dc
 	}
-	out["task_credentials"] = t.taskCredentialSummaries(10)
+	if items, total, err := t.taskCredentialOverview(10); err != nil {
+		overviewListQueryFailure(out, "task_credentials", "credential_list", err)
+	} else {
+		out["task_credentials"] = items
+		setOverviewListMeta(out, "task_credentials", total, len(items), "credential_list")
+	}
 	out["reusable_credentials"] = t.reusableCredentialSummaries(10)
-	out["variant_targets"] = t.variantTargets()
-	footholds := t.footholdOverview(10)
-	out["footholds"] = footholds
+	if items, total, err := t.variantTargets(); err != nil {
+		overviewListQueryFailure(out, "variant_targets", "list_assets", err)
+	} else {
+		out["variant_targets"] = items
+		setOverviewListMeta(out, "variant_targets", total, len(items), "list_assets")
+	}
+	footholds := []map[string]any{}
+	if items, total, err := t.footholdOverviewData(10); err != nil {
+		overviewListQueryFailure(out, "footholds", "pivot_list", err)
+	} else {
+		footholds = items
+		out["footholds"] = items
+		setOverviewListMeta(out, "footholds", total, len(items), "pivot_list")
+	}
 	out["credential_matches"] = t.credentialMatches()
 	pending := t.credentialMatrixPending(6)
 	out["credential_matrix_pending"] = pending
+	out["credential_matrix"] = t.compactCredentialMatrix(t.credentialMatrix(30), 30)
 	targets := t.targetHealthOverview(8)
 	out["target_health"] = targets
 	blocker := t.lastBlockerWith(targets)
 	out["last_blocker"] = blocker
 	out["intranet_snapshot"] = compactIntranetSnapshot(footholds, targets, pending, blocker)
 	out["stale_open_intents"] = staleOpenIntents(base["open_intents"])
+	if health := t.evidenceHealthSummary(); health != nil {
+		out["evidence_health"] = health
+	}
 	if stage := t.budgetStage(); stage != nil {
 		out["budget_stage"] = stage
 	}
@@ -700,10 +901,296 @@ func (t *ToolSet) plannerOverviewData() map[string]any {
 				})
 			}
 			out["closed_targets"] = items
+			out["closed_targets_total"] = len(closures)
+			out["closed_targets_truncated"] = len(closures) > len(items)
 		}
 	}
-	trimPlannerOverviewToBudget(out, plannerOverviewMaxBytes)
+	budget := t.plannerOverviewLimit()
+	queryStats["bytes"] = overviewJSONSize(out)
+	out["query_stats"] = queryStats
+	if overviewJSONSize(out) > budget {
+		full := cloneStringAnyMap(out)
+		trim := trimPlannerOverviewToBudget(out, budget)
+		queryStats["omissions"] = len(full) - len(out)
+		queryStats["bytes"] = overviewJSONSize(out)
+		out["query_stats"] = queryStats
+		if overviewJSONSize(out) > budget {
+			return minimalPlannerOverview(full, budget)
+		}
+		// `,"projection":` plus room for the few names the second pass can add to
+		// the marker.
+		const markerOverhead = 96
+		marker := plannerProjectionMarker(trim, budget)
+		if overviewJSONSize(out)+overviewJSONSize(marker)+markerOverhead > budget {
+			// The marker itself needs room: trim once more with its bytes reserved.
+			more := trimPlannerOverviewToBudget(out, budget-overviewJSONSize(marker)-markerOverhead)
+			trim.dropped = append(trim.dropped, more.dropped...)
+			trim.degraded = append(trim.degraded, more.degraded...)
+			marker = plannerProjectionMarker(trim, budget)
+		}
+		out["projection"] = marker
+		if overviewJSONSize(out) > budget {
+			delete(out, "projection")
+			return minimalPlannerOverview(full, budget)
+		}
+	}
 	return out
+}
+
+// minimalPlannerOverview is the defined-safe fallback when protected fields
+// (a huge goal, hint or open intent) cannot fit the budget after ordinary
+// trimming. It keeps goal, hint and intent identities, states the truncation
+// with per-block totals, and gives the query tool that enumerates each block
+// instead of silently exceeding the limit.
+func minimalPlannerOverview(full map[string]any, maxBytes int) map[string]any {
+	text := func(value any, limit int) string {
+		s, _ := value.(string)
+		r := []rune(s)
+		if len(r) > limit {
+			return string(r[:limit]) + "…"
+		}
+		return s
+	}
+	build := func(goalLimit, itemLimit, textLimit int) map[string]any {
+		task := map[string]any{}
+		if original, ok := full["task"].(map[string]any); ok {
+			for _, key := range []string{"id", "status"} {
+				if v, ok := original[key]; ok {
+					task[key] = v
+				}
+			}
+			task["goal"] = text(original["goal"], goalLimit)
+		}
+		if scope, ok := full["scope"]; ok {
+			task["scope"] = scope
+		} else if cov, ok := full["coverage"].(map[string]any); ok {
+			if scope, ok := cov["scope"]; ok {
+				task["scope"] = scope
+			}
+		}
+		rawGoals, _ := full["goals"].([]map[string]any)
+		rawHints, _ := full["hints"].([]map[string]any)
+		rawOpen, _ := full["open_intents"].([]map[string]any)
+		rawWaiting, _ := full["waiting_intents"].([]map[string]any)
+		rawRunning, _ := full["running_intents"].([]map[string]any)
+		// Every identity survives so the planner can enumerate the rest through
+		// node_detail; only the text beyond itemLimit is omitted.
+		identities := func(raw []map[string]any, textKey string) []map[string]any {
+			out := make([]map[string]any, 0, len(raw))
+			for i, item := range raw {
+				entry := map[string]any{"id": item["id"], "state": item["state"]}
+				if i < itemLimit {
+					entry[textKey] = text(item[textKey], textLimit)
+				}
+				out = append(out, entry)
+			}
+			return out
+		}
+		queries := map[string]string{
+			"goals": "list_goals", "hints": "node_detail",
+			"open_intents": "node_detail", "running_intents": "node_detail",
+			"facts": "list_facts", "findings": "list_findings",
+		}
+		frontierOpen, hasFrontierOpen := full["frontier_open"].(int)
+		if !hasFrontierOpen {
+			frontierOpen = len(rawOpen)
+		}
+		out := map[string]any{
+			"task":            task,
+			"goals":           identities(rawGoals, "text"),
+			"hints":           identities(rawHints, "text"),
+			"open_intents":    identities(rawOpen, "summary"),
+			"running_intents": identities(rawRunning, "summary"),
+			"counts": map[string]any{
+				"goals_total": len(rawGoals), "hints_total": len(rawHints),
+				"goals_truncated":           len(rawGoals) > itemLimit,
+				"hints_truncated":           len(rawHints) > itemLimit,
+				"open_intents_total":        frontierOpen,
+				"open_intents_returned":     len(rawOpen),
+				"open_intents_truncated":    frontierOpen > len(rawOpen),
+				"open_intents_waiting":      full["open_intents_waiting"],
+				"waiting_intents_returned":  len(rawWaiting),
+				"running_intents_total":     len(rawRunning),
+				"running_intents_truncated": len(rawRunning) > itemLimit,
+				"frontier_open":             frontierOpen,
+				"facts_total":               full["facts"],
+				"facts_in_window":           full["facts_in_window"],
+				"facts_truncated":           full["facts_truncated"],
+				"findings_total":            full["findings_total"],
+			},
+			"queries": queries,
+			"projection": map[string]any{
+				"max_bytes": maxBytes,
+				"mode":      "minimal",
+				"truncated": true,
+				"reason":    "受保护字段超过预算，已返回最小安全投影",
+				"query":     "需要明细请按标识查询 node_detail/list_findings/list_facts/list_assets 等工具",
+			},
+		}
+		if stats, ok := full["query_stats"]; ok {
+			out["query_stats"] = stats
+		}
+		// The ledger counts decide whether unknown or untested surfaces remain;
+		// they survive the fallback even when every list was dropped.
+		for key, query := range map[string]string{
+			"coverage_ledger":   "list_coverage",
+			"capability_ledger": "capability_path",
+		} {
+			if block, ok := full[key].(map[string]any); ok {
+				out[key] = ledgerCountsSummary(block, query)
+				queries[key] = query
+			}
+		}
+		if block, ok := full["evidence_health"].(map[string]any); ok {
+			summary := ledgerCountsSummary(block, "list_findings")
+			if gap, ok := block["gap"]; ok {
+				summary["gap"] = gap
+			}
+			out["evidence_health"] = summary
+			queries["evidence_health"] = "list_findings"
+		}
+		return out
+	}
+	for _, attempt := range []struct{ goal, items, text int }{
+		{300, 10, 200}, {200, 5, 120}, {100, 3, 80}, {60, 0, 0},
+	} {
+		candidate := build(attempt.goal, attempt.items, attempt.text)
+		if overviewJSONSize(candidate) <= maxBytes {
+			return candidate
+		}
+	}
+	// Every identity list above is bounded by the graph's own windows, but their
+	// combined size can still exceed the budget. The final safe projection keeps
+	// exactly the identifiers the planner needs to enumerate each protected
+	// block, drops the free text, and states the per-block totals.
+	if safe, ok := compactPlannerIdentityProjection(full, maxBytes); ok {
+		return safe
+	}
+	return plannerOverviewBudgetError(full, maxBytes)
+}
+
+// compactPlannerIdentityProjection keeps goals, hints and open/running intents
+// as compact id lists. Hints and intents have no other enumeration tool, so
+// their identifiers are the recoverable state; list_goals, node_detail and the
+// ledger queries carry the rest. It returns false when even this projection
+// cannot fit, so the caller can report an explicit error instead of silently
+// dropping protected state.
+func compactPlannerIdentityProjection(full map[string]any, maxBytes int) (map[string]any, bool) {
+	ids := func(key string) []int64 {
+		raw, _ := full[key].([]map[string]any)
+		out := make([]int64, 0, len(raw))
+		for _, item := range raw {
+			if id, ok := item["id"].(int64); ok && id > 0 {
+				out = append(out, id)
+			}
+		}
+		return out
+	}
+	task := map[string]any{}
+	if original, ok := full["task"].(map[string]any); ok {
+		for _, key := range []string{"id", "status"} {
+			if v, ok := original[key]; ok {
+				task[key] = v
+			}
+		}
+		task["goal"] = truncRunesValue(original["goal"], 120)
+	}
+	if scope, ok := full["scope"]; ok {
+		task["scope"] = scope
+	} else if cov, ok := full["coverage"].(map[string]any); ok {
+		if scope, ok := cov["scope"]; ok {
+			task["scope"] = scope
+		}
+	}
+	rawGoals, _ := full["goals"].([]map[string]any)
+	rawHints, _ := full["hints"].([]map[string]any)
+	rawOpen, _ := full["open_intents"].([]map[string]any)
+	rawWaiting, _ := full["waiting_intents"].([]map[string]any)
+	rawRunning, _ := full["running_intents"].([]map[string]any)
+	frontierOpen, hasFrontierOpen := full["frontier_open"].(int)
+	if !hasFrontierOpen {
+		frontierOpen = len(rawOpen)
+	}
+	queries := map[string]string{
+		"goals": "list_goals", "hints": "node_detail",
+		"open_intents": "node_detail", "running_intents": "node_detail",
+		"facts": "list_facts", "findings": "list_findings",
+		"coverage_ledger": "list_coverage", "capability_ledger": "capability_path",
+	}
+	out := map[string]any{
+		"task": task,
+		"identities": map[string]any{
+			"goals":           ids("goals"),
+			"hints":           ids("hints"),
+			"open_intents":    ids("open_intents"),
+			"running_intents": ids("running_intents"),
+		},
+		"counts": map[string]any{
+			"goals_total": len(rawGoals), "hints_total": len(rawHints),
+			"open_intents_total": frontierOpen, "open_intents_returned": len(rawOpen),
+			"open_intents_truncated": frontierOpen > len(rawOpen),
+			"open_intents_waiting":   full["open_intents_waiting"], "waiting_intents_returned": len(rawWaiting),
+			"running_intents_total": len(rawRunning),
+			"frontier_open":         frontierOpen, "facts_total": full["facts"],
+			"facts_in_window": full["facts_in_window"], "facts_truncated": full["facts_truncated"],
+			"findings_total": full["findings_total"],
+		},
+		"queries": queries,
+		"projection": map[string]any{
+			"max_bytes": maxBytes,
+			"mode":      "minimal",
+			"truncated": true,
+			"reason":    "受保护字段超过预算，已只保留目标、提示与开放/运行意图的标识；正文按标识查询",
+			"query":     "list_goals/list_findings/list_facts/node_detail/list_coverage/capability_path",
+		},
+	}
+	if stats, ok := full["query_stats"]; ok {
+		out["query_stats"] = stats
+	}
+	for key, query := range map[string]string{
+		"coverage_ledger": "list_coverage", "capability_ledger": "capability_path",
+	} {
+		if block, ok := full[key].(map[string]any); ok {
+			out[key] = ledgerCountsSummary(block, query)
+		}
+	}
+	if block, ok := full["evidence_health"].(map[string]any); ok {
+		summary := ledgerCountsSummary(block, "list_findings")
+		if gap, ok := block["gap"]; ok {
+			summary["gap"] = gap
+		}
+		out["evidence_health"] = summary
+	}
+	if overviewJSONSize(out) > maxBytes {
+		return nil, false
+	}
+	return out, true
+}
+
+// plannerOverviewBudgetError is the explicit failure document for a projection
+// that cannot keep the protected identities inside the budget. It is distinct
+// from an empty task: the planner must not read a missing projection as "no
+// goals, hints or open work".
+func plannerOverviewBudgetError(full map[string]any, maxBytes int) map[string]any {
+	task := map[string]any{}
+	if original, ok := full["task"].(map[string]any); ok {
+		for _, key := range []string{"id", "status"} {
+			if v, ok := original[key]; ok {
+				task[key] = v
+			}
+		}
+	}
+	return map[string]any{
+		"task": task,
+		"projection": map[string]any{
+			"max_bytes": maxBytes,
+			"mode":      "error",
+			"truncated": true,
+			"error":     "规划投影无法在预算内保留目标、提示与开放/运行意图的标识",
+			"reason":    "受保护字段与标识总数超过预算，已停止返回可能丢失身份的投影；请缩小单条文本或提高预算后重试",
+			"query":     "list_goals/list_findings/list_facts/node_detail/list_coverage/capability_path",
+		},
+	}
 }
 
 func cloneStringAnyMap(in map[string]any) map[string]any {
@@ -774,6 +1261,16 @@ func compactPlannerRoutes(routes []map[string]any) []map[string]any {
 			m["paused_intent_id"] = id
 			if reason, ok := r["paused_reason"].(string); ok && reason != "" {
 				m["paused_reason"] = reason
+			}
+		}
+		// 等待状态与预算边界是规划判断「还能等」还是「该换方向」的核心字段，
+		// 不能被紧凑路由视图丢掉。按存在性复制，保持 JSON 键稳定。
+		for _, key := range []string{
+			"wait_state", "wait_reason", "wait_until",
+			"budget_remaining", "budget_exhausted",
+		} {
+			if v, ok := r[key]; ok && v != nil {
+				m[key] = v
 			}
 		}
 		out = append(out, m)
@@ -875,14 +1372,19 @@ func normalizeVariantTech(raw string) string {
 // variantTargets finds sibling assets that share a component fingerprint with an
 // asset already anchored by a confirmed finding, excluding assets that already
 // have a confirmed finding of their own. The planner uses them to push the same
-// fingerprint's exploit to untested siblings.
-func (t *ToolSet) variantTargets() []map[string]any {
+// fingerprint's exploit to untested siblings. It returns the full group count so
+// the projection can state how many siblings were omitted; the read error stays
+// distinguishable from an empty result.
+func (t *ToolSet) variantTargets() ([]map[string]any, int, error) {
 	if t.as == nil || t.taskID <= 0 || t.ts == nil {
-		return []map[string]any{}
+		return []map[string]any{}, 0, nil
 	}
 	findings, err := t.ts.ListByKindWithSources(db.KindFinding, 200)
-	if err != nil || len(findings) == 0 {
-		return []map[string]any{}
+	if err != nil {
+		return nil, 0, err
+	}
+	if len(findings) == 0 {
+		return []map[string]any{}, 0, nil
 	}
 	findingIDs := make([]int64, 0, len(findings))
 	for _, f := range findings {
@@ -890,7 +1392,7 @@ func (t *ToolSet) variantTargets() []map[string]any {
 	}
 	anchors, err := t.ts.AssetIDsForNodes(findingIDs)
 	if err != nil {
-		return []map[string]any{}
+		return nil, 0, err
 	}
 	findingAssets := map[int64]bool{}
 	for _, ids := range anchors {
@@ -899,8 +1401,11 @@ func (t *ToolSet) variantTargets() []map[string]any {
 		}
 	}
 	taskAssets, err := t.as.QueryByTask(t.taskID, "", 500, 0)
-	if err != nil || len(taskAssets) == 0 {
-		return []map[string]any{}
+	if err != nil {
+		return nil, 0, err
+	}
+	if len(taskAssets) == 0 {
+		return []map[string]any{}, 0, nil
 	}
 	type component struct {
 		asset *db.Asset
@@ -914,14 +1419,11 @@ func (t *ToolSet) variantTargets() []map[string]any {
 	for _, r := range taskAssets {
 		sourceByID[r.ID] = r
 	}
-	out := make([]map[string]any, 0, 8)
+	groups := make([]map[string]any, 0, 8)
 	seen := map[string]bool{}
 	for _, f := range findings {
-		if len(out) >= 8 {
-			break
-		}
 		for _, assetID := range anchors[f.ID] {
-			if findingAssets[assetID] == false {
+			if !findingAssets[assetID] {
 				continue
 			}
 			src := sourceByID[assetID]
@@ -956,23 +1458,80 @@ func (t *ToolSet) variantTargets() []map[string]any {
 			if len(candidates) == 0 {
 				continue
 			}
-			out = append(out, map[string]any{
+			groups = append(groups, map[string]any{
 				"fingerprint": fp, "source_finding_id": f.ID, "candidate_asset_ids": candidates,
 			})
 			break
 		}
 	}
-	return out
+	total := len(groups)
+	if len(groups) > 8 {
+		groups = groups[:8]
+	}
+	return groups, total, nil
+}
+
+// evidenceHealthSummary is the planner projection of report-quote matching. An
+// empty quote set is not reported as healthy: the block says zero total, which
+// is distinguishable from a failed query via status=query_failed.
+func (t *ToolSet) evidenceHealthSummary() map[string]any {
+	if t == nil || t.evidenceHealth == nil || t.taskID <= 0 {
+		return nil
+	}
+	health, err := t.evidenceHealth(t.taskID)
+	if err != nil {
+		return ledgerQueryFailure("list_findings", err)
+	}
+	block := map[string]any{
+		"total":     health.Total,
+		"truncated": false,
+		"query":     "list_findings",
+		"counts": map[string]int{
+			"matched": health.Matched, "unmatched": health.Unmatched, "not_assessed": health.NotAssessed,
+		},
+	}
+	if health.Unmatched > 0 {
+		block["gap"] = "存在未在原文中命中的报告引用；相关漏洞已降为待复核"
+	} else if health.Total > 0 && health.Matched == 0 {
+		block["gap"] = "报告引用均未评估；需要可回查的原文样本"
+	}
+	return block
+}
+
+// plannerTrim records what the budget pass omitted so the projection marker can
+// state the truncation instead of silently dropping decision blocks.
+type plannerTrim struct {
+	dropped  []string
+	degraded []string
 }
 
 // trimPlannerOverviewToBudget deterministically shrinks a planner snapshot until
 // it marshals within maxBytes. goals, hints, open_intents, running_intents,
-// finding_list and reusable_credentials are never trimmed.
-func trimPlannerOverviewToBudget(out map[string]any, maxBytes int) {
+// finding_list and reusable_credentials are never trimmed. The coverage and
+// capability ledgers are reduced to their decision counts before they are
+// dropped, because an omitted count hides an untested or unknown surface.
+func trimPlannerOverviewToBudget(out map[string]any, maxBytes int) plannerTrim {
 	fits := func() bool { return overviewJSONSize(out) <= maxBytes }
+	var trim plannerTrim
+	drop := func(keys ...string) {
+		for _, key := range keys {
+			if _, ok := out[key]; ok {
+				delete(out, key)
+				trim.dropped = append(trim.dropped, key)
+			}
+		}
+	}
+	degrade := func(key, query string, lists ...string) {
+		block, ok := out[key].(map[string]any)
+		if !ok {
+			return
+		}
+		out[key] = ledgerCountsSummary(block, query, lists...)
+		trim.degraded = append(trim.degraded, key)
+	}
 
 	if fits() {
-		return
+		return trim
 	}
 	// 1) Fold cold-digest bodies to their first 80 runes.
 	if digests, ok := out["cold_digests"].([]map[string]any); ok {
@@ -981,7 +1540,13 @@ func trimPlannerOverviewToBudget(out map[string]any, maxBytes int) {
 		}
 	}
 	if fits() {
-		return
+		return trim
+	}
+	if !fits() {
+		drop("unified")
+	}
+	if fits() {
+		return trim
 	}
 	// 2) Keep only digest ids once bodies still do not fit.
 	if digests, ok := out["cold_digests"].([]map[string]any); ok {
@@ -989,12 +1554,11 @@ func trimPlannerOverviewToBudget(out map[string]any, maxBytes int) {
 		for _, d := range digests {
 			ids = append(ids, d["id"])
 		}
-		delete(out, "cold_digests")
-		delete(out, "cold_digests_more")
+		drop("cold_digests", "cold_digests_more")
 		out["cold_digest_ids"] = ids
 	}
 	if fits() {
-		return
+		return trim
 	}
 	// 3) Shrink related_task lists, then drop sources from the tail.
 	if related, ok := out["related_tasks"].([]map[string]any); ok {
@@ -1010,7 +1574,7 @@ func trimPlannerOverviewToBudget(out map[string]any, maxBytes int) {
 		}
 	}
 	if fits() {
-		return
+		return trim
 	}
 	if related, ok := out["related_tasks"].([]map[string]any); ok {
 		for len(related) > 0 && !fits() {
@@ -1019,7 +1583,7 @@ func trimPlannerOverviewToBudget(out map[string]any, maxBytes int) {
 		}
 	}
 	if fits() {
-		return
+		return trim
 	}
 	// 4) Reduce the fact / candidate / done windows, keeping the stated minima.
 	shrinkOverviewList(out, "recent_facts", 3, maxBytes)
@@ -1029,10 +1593,11 @@ func trimPlannerOverviewToBudget(out map[string]any, maxBytes int) {
 	shrinkOverviewList(out, "credential_matrix_pending", 2, maxBytes)
 	shrinkOverviewList(out, "target_health", 3, maxBytes)
 	shrinkOverviewList(out, "stale_open_intents", 2, maxBytes)
+	shrinkOverviewList(out, "waiting_intents", 3, maxBytes)
 	shrinkOverviewList(out, "closed_targets", 5, maxBytes)
 	shrinkOverviewList(out, "footholds", 2, maxBytes)
 	if fits() {
-		return
+		return trim
 	}
 	// 5) Keep at most 12 inactive routes; active routes always stay.
 	if routes, ok := out["routes"].([]map[string]any); ok {
@@ -1050,7 +1615,8 @@ func trimPlannerOverviewToBudget(out map[string]any, maxBytes int) {
 		out["routes"] = kept
 	}
 	if cov, ok := out["coverage"].(map[string]any); ok {
-		delete(cov, "scope")
+		// Keep the authorized scope: trimming text must not erase the boundary
+		// the planner needs to judge whether a new direction is allowed.
 		delete(cov, "by_type")
 		delete(cov, "note")
 		if sample, ok := cov["untested_targets_sample"].([]map[string]any); ok && len(sample) > 8 {
@@ -1058,26 +1624,44 @@ func trimPlannerOverviewToBudget(out map[string]any, maxBytes int) {
 		}
 	}
 	if fits() {
-		return
+		return trim
 	}
-	// 6) Last resort: shrink capped windows to one entry and drop optional blocks
-	// in a fixed order. Required strategic keys stay present even when empty.
+	// 6) Shrink capped windows to one entry and drop optional blocks in a fixed
+	// order. Required strategic keys stay present even when empty.
 	shrinkOverviewList(out, "recent_facts", 1, maxBytes)
 	shrinkOverviewList(out, "recent_done_intents", 1, maxBytes)
+	shrinkOverviewList(out, "waiting_intents", 1, maxBytes)
 	shrinkOverviewList(out, "finding_candidates", 0, maxBytes)
 	shrinkOverviewList(out, "milestones", 1, maxBytes)
 	for _, key := range []string{
 		"information_counts", "cold_digest_ids", "related_tasks", "guard_attributions", "service_defenses", "coverage",
-		"credential_matches", "credential_matrix_pending", "target_health", "stale_open_intents",
-		"closed_targets",
+		"credential_matches", "credential_matrix_pending", "credential_matrix", "target_health", "stale_open_intents",
+		"closed_targets", "engagement", "channels", "endgame", "application_models", "evidence_health",
+		"business_health",
 	} {
 		if fits() {
-			return
+			return trim
 		}
-		delete(out, key)
+		if key == "business_health" {
+			// 业务健康是「先复核/先清理，不派写操作」的唯一依据：裁剪时保留
+			// 计数与受影响信号，而不是整块丢弃。
+			if block, ok := out[key].(map[string]any); ok {
+				out[key] = compactBusinessHealthSignals(block)
+				trim.degraded = append(trim.degraded, key)
+				continue
+			}
+		}
+		drop(key)
 	}
 	if fits() {
-		return
+		return trim
+	}
+	// 7) Ledgers lose their lists last: the status counts, total, truncation flag
+	// and query tool stay, so untested/needs_human surfaces remain visible.
+	degrade("coverage_ledger", "list_coverage", "open_gaps", "recent")
+	degrade("capability_ledger", "capability_path", "held", "required")
+	if fits() {
+		return trim
 	}
 	if routes, ok := out["routes"].([]map[string]any); ok {
 		for len(routes) > 1 && !fits() {
@@ -1088,6 +1672,125 @@ func trimPlannerOverviewToBudget(out map[string]any, maxBytes int) {
 	// 最后才动 milestones：全部可选块与 routes 都已压缩后仍超限，才把常驻摘要
 	// 也清空，保证序列化体积严格不超预算。
 	shrinkOverviewList(out, "milestones", 0, maxBytes)
+	return trim
+}
+
+// compactBusinessHealthSignals keeps a business-health block's counts and the
+// affected signals when the planner projection has to shrink. Body previews
+// never travel here; target text is untrusted and capped.
+func compactBusinessHealthSignals(block map[string]any) map[string]any {
+	if block == nil {
+		return nil
+	}
+	out := map[string]any{"truncated": true, "query": "business_health"}
+	if failed, _ := block["query_failed"].(bool); failed {
+		out["query_failed"] = true
+		if reason, ok := block["reason"]; ok {
+			out["reason"] = reason
+		}
+	}
+	if summary, ok := block["summary"]; ok {
+		out["summary"] = summary
+	}
+	affected := make([]map[string]any, 0, 5)
+	if recent, ok := block["recent"].([]map[string]any); ok {
+		for _, item := range recent {
+			status, _ := item["status"].(string)
+			switch status {
+			case db.BusinessHealthAnomaly, db.BusinessHealthProbeFail, db.BusinessHealthUnassessed:
+			default:
+				continue
+			}
+			copy := cloneStringAnyMap(item)
+			copy["target"] = truncRunesValue(copy["target"], 160)
+			if _, ok := copy["reason"]; ok {
+				copy["reason"] = truncRunesValue(copy["reason"], 200)
+			}
+			affected = append(affected, copy)
+			if len(affected) >= 5 {
+				break
+			}
+		}
+	}
+	out["recent"] = affected
+	return out
+}
+
+// ledgerCountsSummary keeps a ledger's status counts, total, truncation flag and
+// the tool that returns the removed detail. Untested and needs_human counts stay
+// in the counts map, so a trimmed projection still states what was not assessed.
+func ledgerCountsSummary(block map[string]any, query string, lists ...string) map[string]any {
+	counts, _ := block["counts"].(map[string]int)
+	out := map[string]any{
+		"truncated": true,
+		"query":     query,
+	}
+	// A failed read is not an empty ledger. Preserve the failure marker so the
+	// budget pass cannot turn "could not query" into "nothing assessed" with a
+	// zero total.
+	if block["status"] == "query_failed" {
+		out["status"] = "query_failed"
+		if reason, ok := block["error"]; ok {
+			out["error"] = reason
+		}
+		return out
+	}
+	if counts == nil {
+		counts = map[string]int{}
+	}
+	out["counts"] = counts
+	out["total"] = block["total"]
+	omitted := map[string]int{}
+	for _, key := range lists {
+		if list, ok := block[key].([]map[string]any); ok && len(list) > 0 {
+			omitted[key] = len(list)
+		}
+		out[key] = []map[string]any{}
+	}
+	if len(omitted) > 0 {
+		out["omitted"] = omitted
+	}
+	return out
+}
+
+// plannerProjectionMarker states that the projection was trimmed, what was
+// reduced or dropped, and where the full detail can be queried.
+func plannerProjectionMarker(trim plannerTrim, maxBytes int) map[string]any {
+	if maxBytes <= 0 {
+		maxBytes = plannerOverviewMaxBytes
+	}
+	marker := map[string]any{
+		"max_bytes": maxBytes,
+		"mode":      "trimmed",
+		"truncated": true,
+		"query":     "list_coverage/capability_path/list_findings/list_facts/node_detail/list_assets",
+	}
+	if len(trim.degraded) > 0 {
+		marker["degraded"] = uniqueNames(trim.degraded)
+	}
+	if len(trim.dropped) > 0 {
+		dropped := uniqueNames(trim.dropped)
+		const markerKeyCap = 8
+		if len(dropped) > markerKeyCap {
+			marker["dropped_more"] = len(dropped) - markerKeyCap
+			dropped = dropped[:markerKeyCap]
+		}
+		marker["dropped"] = dropped
+	}
+	return marker
+}
+
+func uniqueNames(names []string) []string {
+	out := make([]string, 0, len(names))
+	seen := make(map[string]bool, len(names))
+	for _, name := range names {
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		out = append(out, name)
+	}
+	return out
 }
 
 func overviewJSONSize(v any) int {
@@ -1107,8 +1810,64 @@ func shrinkOverviewList(out map[string]any, key string, min, maxBytes int) {
 		if !ok || len(list) <= min {
 			return
 		}
-		out[key] = list[:len(list)-1]
+		list = list[:len(list)-1]
+		out[key] = list
+		// Blocks that publish their own total/returned/truncated siblings must
+		// keep them consistent after the budget pass trims the same list.
+		if _, ok := out[key+"_returned"]; ok {
+			out[key+"_returned"] = len(list)
+			if total, ok := out[key+"_total"].(int); ok {
+				out[key+"_truncated"] = len(list) < total
+			}
+		}
 	}
+}
+
+// setOverviewListMeta publishes one list block's real total, returned count,
+// truncation flag and the tool that returns the omitted detail. The list itself
+// stays at out[key]; the sibling keys keep the existing closed_targets_total /
+// closed_targets_truncated naming.
+func setOverviewListMeta(out map[string]any, key string, total, returned int, query string) {
+	out[key+"_total"] = total
+	out[key+"_returned"] = returned
+	out[key+"_truncated"] = returned < total
+	out[key+"_query"] = query
+}
+
+// overviewListQueryFailure replaces a list block with the ledgerQueryFailure
+// marker instead of an empty list or zero total. A failed read is not an empty
+// ledger, so total/returned stay absent while truncated marks the block
+// incomplete; only the failure marker states why.
+func overviewListQueryFailure(out map[string]any, key, query string, err error) {
+	out[key+"_truncated"] = true
+	out[key+"_query"] = query
+	out[key] = ledgerQueryFailure(query, err)
+}
+
+// taskCredentialOverview projects the same safe metadata as
+// taskCredentialSummaries while keeping the ledger total and the read error.
+// The planner needs the total to distinguish a capped window from the whole
+// ledger; a failed read must not look like an empty one.
+func (t *ToolSet) taskCredentialOverview(limit int) ([]map[string]any, int, error) {
+	if t == nil || t.creds == nil || t.taskID <= 0 || limit <= 0 {
+		return []map[string]any{}, 0, nil
+	}
+	items, err := t.creds.List(t.taskID)
+	if err != nil {
+		return nil, 0, err
+	}
+	out := make([]map[string]any, 0, min(limit, len(items)))
+	for _, c := range items {
+		if len(out) >= limit {
+			break
+		}
+		out = append(out, map[string]any{
+			"credential_id": c.ID, "role": c.Role, "header_name": c.HeaderName,
+			"kind": c.Kind, "username": c.Username, "secret_hint": c.SecretHint,
+			"endpoint": c.Endpoint, "protocol": c.Protocol, "health": c.Health,
+		})
+	}
+	return out, len(items), nil
 }
 
 // compactTaskScope renders the task's own scope rows for the coverage block. A
@@ -1607,18 +2366,30 @@ func (t *ToolSet) footholdSummariesWithCapabilities(fs []db.TaskFoothold) []map[
 }
 
 func (t *ToolSet) footholdOverview(limit int) []map[string]any {
-	if t.footholds == nil || t.taskID <= 0 {
+	items, _, _ := t.footholdOverviewData(limit)
+	if items == nil {
 		return []map[string]any{}
+	}
+	return items
+}
+
+// footholdOverviewData also returns the full foothold count and the read error,
+// so the planner block can state truncation and distinguish a failed ledger
+// read from an empty task.
+func (t *ToolSet) footholdOverviewData(limit int) ([]map[string]any, int, error) {
+	if t.footholds == nil || t.taskID <= 0 {
+		return []map[string]any{}, 0, nil
 	}
 	fs, err := t.footholds.ListTaskFootholds(t.taskID)
 	if err != nil {
-		return []map[string]any{}
+		return nil, 0, err
 	}
 	items := t.footholdSummariesWithCapabilities(fs)
+	total := len(items)
 	if limit > 0 && len(items) > limit {
 		items = items[:limit]
 	}
-	return items
+	return items, total, nil
 }
 
 const intranetSnapshotMaxBytes = 2048

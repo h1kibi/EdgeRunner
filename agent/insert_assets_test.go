@@ -499,6 +499,10 @@ func TestInsertAssetsViaPivotBindsFoothold(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer d.DeleteTask(task.ID)
+	// 10.20.30.40 is also used by TestInsertAssetsOtherService. A pivot-bound row
+	// has a task-local network zone, so leaving it behind makes the other test's
+	// zone-less lookup nondeterministic.
+	defer d.Exec(`DELETE FROM assets WHERE ip IN ('10.20.30.40','10.20.30.41')`)
 	assetID, err := d.Assets().UpsertRootDomain(db.UpsertRootDomainReq{
 		Domain: "insert-via.example", TaskID: task.ID,
 	})

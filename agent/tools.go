@@ -56,11 +56,75 @@ func compactIntents(ns []*db.Node, parentsOf, yieldsOf map[int64][]int64, classi
 		if route.ExpectedEvidence != nil {
 			m["expected_evidence"] = route.ExpectedEvidence
 		}
+		if len(route.GoalIDs) > 0 {
+			m["goal_ids"] = route.GoalIDs
+		}
+		if risk := NormalizeIntentRisk(route.Risk); risk != "" {
+			m["risk"] = risk
+		}
+		if len(route.Tactics) > 0 {
+			m["tactics"] = route.Tactics
+		}
+		if len(route.Dependencies) > 0 {
+			groups := make([]map[string]any, 0, min(len(route.Dependencies), 8))
+			for _, group := range route.Dependencies {
+				if len(groups) >= 8 {
+					break
+				}
+				refs := group.Refs
+				if len(refs) > 8 {
+					refs = refs[:8]
+				}
+				groups = append(groups, map[string]any{"id": group.ID, "mode": group.Mode, "refs": refs})
+			}
+			m["depends_on"] = groups
+		}
+		if rawDependency, ok := p["dependency_status"]; ok && rawDependency != nil {
+			if encoded, err := json.Marshal(rawDependency); err == nil {
+				var dependency db.IntentDependencyStatus
+				if json.Unmarshal(encoded, &dependency) == nil {
+					if dependency.State != "" {
+						m["dependency_state"] = dependency.State
+					}
+					if dependency.Reason != "" {
+						m["dependency_reason"] = dependency.Reason
+					}
+					waiting := make([]string, 0, 8)
+					for _, group := range dependency.Groups {
+						if group.State == db.IntentDependencySatisfied {
+							continue
+						}
+						waiting = append(waiting, group.ID)
+						if len(waiting) >= 8 {
+							break
+						}
+					}
+					if len(waiting) > 0 {
+						m["waiting_on"] = waiting
+					}
+				}
+			}
+		}
+		if decision, ok := p["scheduler_decision"]; ok && decision != nil {
+			m["scheduler_decision"] = decision
+		}
 		if !route.Budget.Empty() {
 			m["budget"] = route.Budget
 		}
 		if route.BudgetUsed != (db.RouteBudgetUsed{}) {
 			m["budget_used"] = route.BudgetUsed
+		}
+		if remaining := routeBudgetRemaining(route.Budget, route.BudgetUsed); remaining != nil {
+			m["budget_remaining"] = remaining
+		}
+		if wait := intentRouteWait(n, time.Now()); wait.Active() && wait.State != RouteWaitActive {
+			m["wait_state"] = wait.State
+			if wait.Reason != "" {
+				m["wait_reason"] = wait.Reason
+			}
+			if wait.Until != nil {
+				m["wait_until"] = wait.Until.Format(time.RFC3339)
+			}
 		}
 		if n.Inherited {
 			m["source_task_id"] = n.SourceTaskID
@@ -148,6 +212,10 @@ type ToolSet struct {
 	// auto-scope hook (insertAssets) is skipped, and add_task_scope/list_untested_assets
 	// are filtered out of the agent's tool list. The scope field stays regardless.
 	coverageDisabled bool
+	// plannerOverviewBytes overrides the default planner projection byte budget.
+	// Zero keeps projectPlannerOverviewMaxBytes; the server sets it from config
+	// so an operator can measure and adjust it per model/task scale.
+	plannerOverviewBytes int
 	// ownerNode is the exploration node that writes attach to: assets this run
 	// touches get anchored to it as lineage/provenance (NOT visibility — the asset
 	// graph is global and shared). Worker = its claimed intent; planner = begin root.
@@ -209,6 +277,9 @@ type ToolSet struct {
 	// counters (ok/error/blocked/waf/rate_limited). Surfaced in graph_overview as
 	// guard_attributions so the G5 observer finally informs pacing decisions.
 	guardAttributions func() map[string]int
+	// evidenceHealth, if set, returns the task's report-quote aggregate so the
+	// planner sees whether cited evidence is missing or still unassessed.
+	evidenceHealth func(taskID int64) (db.FindingEvidenceHealth, error)
 	// notifyHint, if set, wakes the planner AND records ONE "人新增了 N 条战略提示：…"
 	// trigger for a whole add_hint call (batch-aware — one call, one trigger) so the next
 	// round is told the round was fired by a new hint and spells the hint out, instead of
@@ -229,14 +300,23 @@ type ToolSet struct {
 	// Intranet capabilities. All are optional; every tool that consumes one must
 	// refuse with a tool error when it is nil, because AllDomainTools() is callable
 	// on a task-less tool set.
-	pivots     *pivot.Manager
-	creds      CredentialService
-	footholds  FootholdStore
-	egress     *egress.Guard
-	authLimit  *egress.AuthLimiter
-	rawTraffic RawTrafficRecorder
-	trafficEv  TrafficEvidenceReader
-	listeners  *ListenerManager
+	pivots         *pivot.Manager
+	creds          CredentialService
+	footholds      FootholdStore
+	ledgers        LedgerStore
+	channels       ChannelStore
+	progress       ProgressStore
+	models         ApplicationModelStore
+	businessHealth BusinessHealthStore
+	engagement     TaskEngagement
+	// requireReproduction is copied from TaskEngagement. Real engagements fail
+	// closed for high/critical findings with no structured reproduction.
+	requireReproduction bool
+	egress              *egress.Guard
+	authLimit           *egress.AuthLimiter
+	rawTraffic          RawTrafficRecorder
+	trafficEv           TrafficEvidenceReader
+	listeners           *ListenerManager
 	// budgetProgress, when wired, reports the task's elapsed and total wall-clock
 	// budget in seconds. nil = budget_stage is omitted from the overview.
 	budgetProgress func(context.Context) (spent, total float64)
@@ -250,9 +330,52 @@ type ToolSet struct {
 	// loginEgressCheck is a test seam for the HTTP login core. nil uses
 	// checkEgress; production never sets it. Tests that exercise login against a
 	// loopback httptest server override it instead of weakening the real guard.
-	loginEgressCheck func(pivotName, host string, port int, rawURL string) error
+	loginEgressCheck func(ctx context.Context, pivotName, host string, port int, rawURL string) error
 	// authProgress deduplicates target-level auth_ok facts within one run.
 	authProgress sync.Map
+	// On-demand projection telemetry. The planner wakes on every graph change;
+	// these counters show whether it is spending turns querying detail and what
+	// the projection omitted.
+	queryMu        sync.Mutex
+	queryCalls     map[string]int
+	queryOmissions int
+	queryBytes     int64
+}
+
+func (t *ToolSet) recordQueryCall(name string) {
+	if t == nil || name == "" {
+		return
+	}
+	t.queryMu.Lock()
+	if t.queryCalls == nil {
+		t.queryCalls = map[string]int{}
+	}
+	t.queryCalls[name]++
+	t.queryMu.Unlock()
+}
+
+// takeQueryStats snapshots and resets the on-demand query counters. The planner
+// projection reports what happened since the previous wake, so the next window
+// starts clean.
+func (t *ToolSet) takeQueryStats() map[string]any {
+	out := map[string]any{"calls": map[string]int{}, "omissions": 0, "bytes": 0}
+	if t == nil {
+		return out
+	}
+	t.queryMu.Lock()
+	calls := map[string]int{}
+	for name, count := range t.queryCalls {
+		calls[name] = count
+	}
+	omissions := t.queryOmissions
+	bytes := t.queryBytes
+	t.queryCalls = map[string]int{}
+	t.queryOmissions, t.queryBytes = 0, 0
+	t.queryMu.Unlock()
+	out["calls"] = calls
+	out["omissions"] = omissions
+	out["bytes"] = bytes
+	return out
 }
 
 // PeerOps is the engine-side registry for worker-to-worker resource requests.
@@ -267,6 +390,12 @@ type PeerOps interface {
 
 // SetGuardAttributions wires the G5 observer's counters into the overview.
 func (t *ToolSet) SetGuardAttributions(fn func() map[string]int) { t.guardAttributions = fn }
+
+// SetEvidenceHealth wires the task-level report-quote aggregate into the
+// planner projection. A nil callback omits the block (task-less tool sets).
+func (t *ToolSet) SetEvidenceHealth(fn func(taskID int64) (db.FindingEvidenceHealth, error)) {
+	t.evidenceHealth = fn
+}
 
 // SetPeerOps wires the per-task peer request registry. Workers set it on each
 // run; other agents leave it nil so the tools stay unavailable.
@@ -335,6 +464,15 @@ func NewToolSet(ts *db.ExplorationStore, worker string) *ToolSet {
 // SetTaskID sets the PG task id on this ToolSet so that report_finding can
 // dual-write to the standalone findings table (which survives task deletion).
 func (t *ToolSet) SetTaskID(id int64) { t.taskID = id }
+
+// SetOpenIntentCap bounds a Planner-like run's open frontier. Non-engine callers
+// (the triage followup path) use it so the same cap check applies outside
+// engine-built tool sets.
+func (t *ToolSet) SetOpenIntentCap(n int) {
+	if t != nil && n > 0 {
+		t.openIntentCap = n
+	}
+}
 
 // SetArtifactRoots configures the working directories allowed to satisfy
 // artifact:<path> references in record_fact and report_finding. Empty leaves
@@ -457,6 +595,32 @@ func (t *ToolSet) resolvedHTTPConfig(ctx context.Context) HTTPRequestConfig {
 // asset queries), not merely a coverage denominator.
 func (t *ToolSet) SetCoverageEnabled(enabled bool) { t.coverageDisabled = !enabled }
 
+// SetPlannerOverviewBudget overrides the planner projection byte budget. Values
+// outside the engineering range are clamped; zero restores the default.
+func (t *ToolSet) SetPlannerOverviewBudget(bytes int) {
+	if t == nil {
+		return
+	}
+	if bytes <= 0 {
+		t.plannerOverviewBytes = 0
+		return
+	}
+	if bytes < 2048 {
+		bytes = 2048
+	}
+	if bytes > 131072 {
+		bytes = 131072
+	}
+	t.plannerOverviewBytes = bytes
+}
+
+func (t *ToolSet) plannerOverviewLimit() int {
+	if t != nil && t.plannerOverviewBytes > 0 {
+		return t.plannerOverviewBytes
+	}
+	return plannerOverviewMaxBytes
+}
+
 // CoverageDisabled reports whether the coverage feature is off for this task.
 func (t *ToolSet) CoverageDisabled() bool { return t.coverageDisabled }
 
@@ -541,6 +705,9 @@ func str(desc string) map[string]any { return map[string]any{"type": "string", "
 func intp(desc string) map[string]any {
 	return map[string]any{"type": "integer", "description": desc}
 }
+func boolp(desc string) map[string]any {
+	return map[string]any{"type": "boolean", "description": desc}
+}
 func idp(desc string) map[string]any {
 	return map[string]any{"type": "integer", "description": desc}
 }
@@ -601,6 +768,7 @@ func (t *ToolSet) writeExpToolRaw(name, desc string, schema map[string]any, run 
 // bespoke guard instead.
 func (t *ToolSet) needExploration(name string, run func(context.Context, json.RawMessage) (actool.Result, error)) func(context.Context, json.RawMessage) (actool.Result, error) {
 	return func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+		t.recordQueryCall(name)
 		if t.ts == nil {
 			return actool.Errorf(name + " 需要任务上下文（探索图）：当前 agent 不在某个任务内运行，取不到任务的探索图，该工具不可用。请在任务内使用它，或改用带 task_id 的跨任务读取工具（get_task_node_detail / list_task_findings / get_task_graph 等）。"), nil
 		}
@@ -624,6 +792,12 @@ func compactNode(n *db.Node) map[string]any {
 	m := map[string]any{"id": n.ID, "state": n.State, "summary": p["summary"]}
 	if n.Kind == db.KindFact {
 		m["fact_type"] = n.FactType()
+	}
+	if state, reason, _ := db.ReviewState(n); state == db.ObservationReviewNeedsReview {
+		m["review_state"] = state
+		if reason != "" {
+			m["review_reason"] = reason
+		}
 	}
 	if rid := n.RouteID(); rid > 0 {
 		m["route_id"] = rid
@@ -838,6 +1012,12 @@ func compactFinding(n *db.Node) map[string]any {
 	// triage_state 是自动分诊的真实核验状态（confirmed/verifying）；过期确认
 	// 降级为 verifying，与 prove_goal 的判定一致。
 	m["triage_state"] = effectiveFindingTriageState(n, p)
+	if state, reason, _ := db.ReviewState(n); state == db.ObservationReviewNeedsReview {
+		m["review_state"] = state
+		if reason != "" {
+			m["review_reason"] = reason
+		}
+	}
 	return m
 }
 
@@ -1005,9 +1185,22 @@ type intentItem struct {
 	// Dimension is the technique axis the planner selected for this direction.
 	// Empty/unknown normalizes to "other"; it is never inferred from summary.
 	Dimension string `json:"dimension"`
+	// Risk is the declared operational risk of this direction (low/medium/high/
+	// unknown). It is planning metadata; enforcement still comes from the task
+	// authorization profile, not from this label.
+	Risk string `json:"risk"`
+	// Tactics are declared multi-label tags. They are evidence-independent
+	// planning metadata; the planner may keep "unknown" and must not infer a
+	// tactic from a single target response.
+	Tactics []string `json:"tactics"`
 	// Budget stays parseable so historical JSON (and older prompts/tests) still
 	// load; it is no longer enforced and is not taught to the model.
 	Budget routeBudgetItem `json:"budget"`
+	// GoalIDs names the task goals this direction advances.
+	GoalIDs []json.RawMessage `json:"goal_ids"`
+	// DependsOn declares the prerequisite groups evaluated before the intent is
+	// claimed. A continuation inherits these when the field is omitted.
+	DependsOn []db.IntentDependencyGroup `json:"depends_on"`
 	// RouteID is set only by the internal automatic-followup path. It reuses the
 	// finding's route; model input cannot inject it because the field is not
 	// JSON-decoded.
@@ -1104,6 +1297,52 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 			}
 		}
 	}
+	goalIDs := appendUniqueInt64(nil, pidList(it.GoalIDs)...)
+	if len(goalIDs) > 32 {
+		return 0, fmt.Errorf("goal_ids 最多 32 个，当前 %d 个", len(goalIDs))
+	}
+	for _, goalID := range goalIDs {
+		n, err := t.ts.GetNodeWithSources(goalID)
+		if err != nil {
+			return 0, fmt.Errorf("读取目标 %d 失败：%w", goalID, err)
+		}
+		if n == nil || n.Inherited || n.Kind != db.KindGoal {
+			return 0, fmt.Errorf("goal_ids 中的 %d 不是本任务的目标节点 id", goalID)
+		}
+	}
+	dependsOn, err := db.NormalizeIntentDependencies(it.DependsOn)
+	if err != nil {
+		return 0, err
+	}
+	if continuation != nil {
+		var inherited struct {
+			GoalIDs   []int64                    `json:"goal_ids"`
+			DependsOn []db.IntentDependencyGroup `json:"depends_on"`
+		}
+		if len(continuation.Payload) > 0 {
+			if err := json.Unmarshal(continuation.Payload, &inherited); err != nil {
+				return 0, fmt.Errorf("读取原意图依赖失败：%w", err)
+			}
+		}
+		if len(goalIDs) == 0 {
+			goalIDs = appendUniqueInt64(nil, inherited.GoalIDs...)
+			if len(goalIDs) > 32 {
+				return 0, fmt.Errorf("原意图的 goal_ids 超过 32 个，不能继承")
+			}
+			for _, goalID := range goalIDs {
+				n, err := t.ts.GetNodeWithSources(goalID)
+				if err != nil || n == nil || n.Inherited || n.Kind != db.KindGoal {
+					return 0, fmt.Errorf("原意图的 goal_ids 中 %d 已不是本任务目标", goalID)
+				}
+			}
+		}
+		if len(dependsOn) == 0 {
+			dependsOn, err = db.NormalizeIntentDependencies(inherited.DependsOn)
+			if err != nil {
+				return 0, fmt.Errorf("原意图依赖无效：%w", err)
+			}
+		}
+	}
 	priority := it.Priority
 	if priority == 0 {
 		priority = 5
@@ -1149,6 +1388,20 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	if strings.TrimSpace(it.Dimension) == "" && continuation != nil {
 		// 接续沿用原路线的维度；历史意图缺字段仍归 other。
 		dimension = NormalizeDimension(rawPayloadDimension(continuation))
+	}
+	risk := NormalizeIntentRisk(it.Risk)
+	if strings.TrimSpace(it.Risk) != "" && risk == "" {
+		return 0, fmt.Errorf("risk 只能是 low、medium、high 或 unknown")
+	}
+	if risk == "" && continuation != nil {
+		risk = NormalizeIntentRisk(rawPayloadRisk(continuation))
+	}
+	tactics, tacticsOK := NormalizeIntentTactics(it.Tactics)
+	if !tacticsOK {
+		return 0, fmt.Errorf("tactics 只能使用 %s", strings.Join(TacticalChoices, "、"))
+	}
+	if len(tactics) == 0 && continuation != nil {
+		tactics, _ = NormalizeIntentTactics(rawPayloadTactics(continuation))
 	}
 	if t.worker != "human" && t.ts != nil && t.taskID > 0 && t.as != nil &&
 		(effort == db.EffortStandard || effort == db.EffortDeep) && len(anchors) > 0 {
@@ -1276,6 +1529,11 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 			}
 		}
 	}
+	// 终局门禁必须在接续继承之后判定：模型按提示词省略 phase 时，有效 phase
+	// 来自原路线（cleanup/evidence/verification 合法），不能拿空 phase 误拒。
+	if err := t.endgameGate(phase); err != nil {
+		return 0, err
+	}
 	// Foothold self-addresses and gateways are demoted: an own interface is never an
 	// external lateral target, and a gateway needs independent credentials/evidence
 	// before a deep intent is scheduled against it.
@@ -1339,6 +1597,12 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	}
 	payload["effort"] = effort
 	payload["dimension"] = dimension
+	if risk != "" {
+		payload["risk"] = risk
+	}
+	if len(tactics) > 0 {
+		payload["tactics"] = tactics
+	}
 	if it.ChainParentFindingID > 0 {
 		payload["chain_parent_finding_id"] = it.ChainParentFindingID
 		if it.ChainKind != "" {
@@ -1362,6 +1626,12 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	if len(anchors) > 0 {
 		payload["asset_ids"] = anchors
 	}
+	if len(goalIDs) > 0 {
+		payload["goal_ids"] = goalIDs
+	}
+	if len(dependsOn) > 0 {
+		payload["depends_on"] = dependsOn
+	}
 	if continuation != nil {
 		if autoForkedFrom == 0 {
 			payload["continuation_of"] = continuation.ID
@@ -1371,6 +1641,17 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	if autoForkedFrom > 0 {
 		payload["auto_forked_from"] = autoForkedFrom
 		payload["parent_ids"] = []int64{autoForkedFrom}
+	}
+	decisionChoice, decisionReason := "explore", "planner_new_direction"
+	if continuation != nil || autoForkedFrom > 0 {
+		decisionChoice, decisionReason = "continue", "planner_continuation"
+	}
+	if len(parents) > 0 {
+		decisionChoice, decisionReason = "continue", "planner_followup"
+	}
+	payload["scheduler_decision"] = map[string]any{
+		"choice": decisionChoice, "reason": decisionReason,
+		"at": time.Now().UTC().Format(time.RFC3339),
 	}
 	// 目标级软预警：同一目标组连续多次无目标级推进时，非人工意图必须声明新的
 	// 未测假设并降权。硬让位（parked/closed）已由路线守卫与收口检查在前拦截；
@@ -1457,14 +1738,23 @@ func (t *ToolSet) openIntentCapError(extra int) (string, error) {
 	if openCount+extra <= t.openIntentCap {
 		return "", nil
 	}
-	fr, err := t.ts.Frontier(openCount)
+	open, err := t.ts.ListOpenIntents(openCount)
 	if err != nil {
 		return "", err
 	}
+	now := time.Now()
 	var cancelable []string
-	for i := len(fr) - 1; i >= 0 && len(cancelable) < 6; i-- {
-		if fr[i].Origin == t.worker {
-			cancelable = append(cancelable, fmt.Sprintf("#%d(p%d)", fr[i].ID, fr[i].Priority))
+	for _, in := range open {
+		if in.Origin != t.worker {
+			continue
+		}
+		label := fmt.Sprintf("#%d(p%d)", in.ID, in.Priority)
+		if intentWaitingNow(in, now) {
+			label += "，等待中"
+		}
+		cancelable = append(cancelable, label)
+		if len(cancelable) >= 6 {
+			break
 		}
 	}
 	if len(cancelable) == 0 {
@@ -1474,11 +1764,29 @@ func (t *ToolSet) openIntentCapError(extra int) (string, error) {
 		t.openIntentCap, openCount, extra, strings.Join(cancelable, ", ")), nil
 }
 
+// intentWaitingNow reports whether an open intent is held by a retry backoff or
+// a dependency wait — the same gates Frontier applies. Such an intent occupies
+// an open slot without being claimable.
+func intentWaitingNow(n *db.Node, now time.Time) bool {
+	if n == nil {
+		return false
+	}
+	var payload struct {
+		RetryUnix               int64 `json:"retry_unix"`
+		DependencyWaitUntilUnix int64 `json:"dependency_wait_until_unix"`
+	}
+	if err := json.Unmarshal(n.Payload, &payload); err != nil {
+		return false
+	}
+	unix := now.Unix()
+	return payload.RetryUnix > unix || payload.DependencyWaitUntilUnix > unix
+}
+
 func (t *ToolSet) addIntent() actool.CoreTool {
 	return t.writeExpTool("add_intent", "生成【探索方向】写入 frontier，并连入探索链路。意图是开放的探索方向，不是固定类型——用 summary 一句话自由描述要探索/验证/利用什么。\n"+
 		"★优先批量：一轮筛出的多个新方向放进 intents 数组一次提交（比逐条调用省往返）。返回 ids 数组，与 intents 等长同序（失败项 id=0，详情见 errors）。单条则省略 intents 直接给顶层 summary。",
 		obj(map[string]any{
-			"intents":           map[string]any{"type": "array", "description": "【优先用这个】要新增的探索方向数组，按顺序处理。每个元素字段同下方顶层字段（summary/asset_ids/parent_ids/priority/continuation_of/objective/phase/expected_evidence/success_condition/effort/dimension）。返回 ids 与本数组等长、同序。", "items": map[string]any{"type": "object"}},
+			"intents":           map[string]any{"type": "array", "description": "【优先用这个】要新增的探索方向数组，按顺序处理。每个元素字段同下方顶层字段（summary/asset_ids/parent_ids/priority/continuation_of/objective/phase/expected_evidence/success_condition/effort/dimension/goal_ids/depends_on）。返回 ids 与本数组等长、同序。", "items": map[string]any{"type": "object"}},
 			"summary":           str("[单条] 一句话描述这个探索方向：做什么+为什么。已写清方向即可，不依赖资产 id。"),
 			"asset_ids":         map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "本方向要测试/攻击的【目标资产 id】（尽量传，来自 list_assets）：effort=\"probe\" 的广度存活或端口测绘可绑定多个资产 id；effort=\"standard\" / \"deep\" 的漏洞验证与利用每条意图至多绑定 1 个目标资产，多台目标主机或服务请分别放入 intents 数组批量提交。用于覆盖去重与资产链路；纯全局侦察且确实没有具体目标资产时才留空。"},
 			"parent_ids":        map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "上游锚点 id（可选，0/1/多个）：本方向由哪些【已确认的事实(fact)/发现(finding)】综合得出。**只能填已存在的 fact/finding 节点 id,不能填意图/目标/提示**——意图必须锚在已确认知识上,发现驱动而非凭空规划。多个事实共同产生一个新意图就传多个;顶层全新侦察方向请留空（会自动挂到任务起点 origin fact）。传入 checkpoint 时会自动解析为其来源意图并按 continuation_of 处理。"},
@@ -1496,10 +1804,35 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 				"type": "string", "enum": DimensionChoices,
 				"description": "本意图实际采用的测试维度（由规划者按手法选择；不确定填 other）：recon 侦察、authz 越权、injection 注入、upload 上传、ssrf SSRF、rce RCE/命令执行、credential_reuse 凭据复用、data_export 数据导出、payment 支付与业务状态、privesc 提权、lateral 横向、other 未分类。不要按摘要关键字猜测，也不要为历史意图补填。",
 			},
+			"risk": map[string]any{
+				"type": "string", "enum": IntentRiskChoices,
+				"description": "本意图声明的影响风险（可选）：low/medium/high/unknown。仅作规划与排序元数据，不替代任务授权；写操作、批量认证、持久化、生产数据修改与外发仍按 ProgramProfile 审批。",
+			},
+			"tactics": map[string]any{
+				"type": "array", "items": map[string]any{"type": "string", "enum": TacticalChoices},
+				"description": "本意图的战术标签（可选，多值）：按实际要做的手法选择，可同时保留多个；不确定填 unknown。标签只是声明，不证明横向、持久化或提权已经成立。",
+			},
+			"goal_ids": map[string]any{
+				"type": "array", "items": map[string]any{"type": "integer"},
+				"description": "本意图推进的任务目标 id 列表（可选，必须是本任务 goal 节点 id）。用于让规划者看出意图服务于哪个目标。",
+			},
+			"depends_on": map[string]any{
+				"type": "array",
+				"items": map[string]any{
+					"type":     "object",
+					"required": []string{"id"},
+					"properties": map[string]any{
+						"id":   str("组 id，必填且在本意图内唯一"),
+						"mode": map[string]any{"type": "string", "enum": []string{db.IntentDependencyAll, db.IntentDependencyAny, db.IntentDependencyHuman}, "description": "all=全部条件满足才可领取；any=任一条件满足即可；human=等待人工确认。缺省 all。"},
+						"refs": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "依赖引用：goal:<id>、capability:<name>[@<subject>]、credential:<id>、channel:<name>、foothold:<id|name>、fact:<id>、intent:<id>、manual。human 组可为空。"},
+					},
+				},
+				"description": "结构化依赖组（可选）。串行链的下游意图写 all 组引用上游 goal/intent/fact；多个可选入口写 any 组；验证码、MFA 或审批等待写 human 组，系统会暂停该意图直到人工 confirm_intent_dependency。",
+			},
 		}),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			in = normalizeIntentEnvelope(in)
-			in = normalizeToolInputArrays(in, "intents", "asset_ids", "parent_ids", "expected_evidence")
+			in = normalizeToolInputArrays(in, "intents", "asset_ids", "parent_ids", "expected_evidence", "goal_ids", "depends_on")
 			var a struct {
 				Intents    []intentItem `json:"intents"`
 				intentItem              // 单条模式：顶层 summary/asset_ids/parent_ids/priority
@@ -1828,7 +2161,14 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		}
 		assetIDs, correctedAssets := t.reconcileFindingAssetIDs(a.Summary, a.Evidence, assetIDs)
 		reproduction := a.Reproduction.reproduction()
+		if err := t.validateReproductionRefs(ctx, reproduction); err != nil {
+			return actool.Errorf(err.Error()), nil
+		}
 		t.resolveReproductionEvidence(reproduction)
+		if t.requireReproduction && (strings.EqualFold(a.Severity, "high") || strings.EqualFold(a.Severity, "critical")) &&
+			(reproduction == nil || reproduction.Status() != db.ReproductionComplete) {
+			return actool.Errorf("真实任务的高危或严重发现需要可复现步骤：至少一步包含请求、响应、预期结果和证明"), nil
+		}
 		runInfo := RunInfoFrom(ctx)
 		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: intentID, VulnClass: a.VulnClass, Name: name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: assetIDs, EvidenceRefs: evidenceRefs, Reproduction: reproduction, RouteID: routeID, RunID: runInfo.RunID, TriageState: verdict.State, Dimension: NormalizeDimension(a.Dimension)}
 		var recorded *db.RecordedFinding
@@ -1924,6 +2264,17 @@ type factItem struct {
 	State             string            `json:"state"`
 	ObservedAt        string            `json:"observed_at"`
 	ValidUntil        string            `json:"valid_until"`
+	// ObservationContext pins one judgment to the target/object/identity/channel/
+	// instance/action that produced it. Without it, a later environment change
+	// cannot tell which observations are still valid.
+	Object            string            `json:"object"`
+	Identity          string            `json:"identity"`
+	Channel           string            `json:"channel"`
+	Instance          string            `json:"instance"`
+	Action            string            `json:"action"`
+	Result            string            `json:"result"`
+	ResultKind        string            `json:"result_kind"`
+	InvalidatesIDs    []json.RawMessage `json:"invalidates_ids"`
 	Sensitivity       string            `json:"sensitivity"`
 	InheritancePolicy string            `json:"inheritance_policy"`
 	Alternatives      []string          `json:"alternatives_rejected"`
@@ -1932,7 +2283,11 @@ type factItem struct {
 	// NeedHuman marks a fact as the run's hand-off to a human: the worker is blocked
 	// on something only a person can supply. The engine reads it after the run and
 	// parks the intent in `paused` rather than settling it as done.
-	NeedHuman        bool            `json:"need_human"`
+	NeedHuman bool `json:"need_human"`
+	// System marks a fact written by the runtime rather than the model. Internal
+	// hand-off facts may lack target evidence because the refusal itself is the
+	// observation; the field is never accepted from tool JSON.
+	System           bool            `json:"-"`
 	NextIntentID     json.RawMessage `json:"next_intent_id"`
 	CheckpointFactID json.RawMessage `json:"checkpoint_fact_id"`
 	// CredentialCandidates carries secrets for one controlled write path only:
@@ -1955,25 +2310,33 @@ type credentialCandidate struct {
 
 // recordOneFact validates the information type and writes one fact node with its
 // intent→yields edge in the same transaction. defaultIntent is the batch default.
-func (t *ToolSet) recordOneFact(ctx context.Context, it factItem, defaultIntent int64) (int64, error) {
+func (t *ToolSet) recordOneFact(ctx context.Context, it factItem, defaultIntent int64) (int64, []int64, error) {
 	credRefs, err := t.captureFactCredentialCandidates(ctx, &it)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	t.pendingCredentialRefs = append(t.pendingCredentialRefs, credRefs...)
 	payload, intent, err := t.normalizeFactInput(ctx, it, defaultIntent)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	// a fact is its OWN node kind (distinct from a vuln finding). The edge and
 	// anchors commit with the node so a lineage write can never be silently lost.
 	id, err := t.ts.AddNodeLinked(db.KindFact, payload, 5, "confirmed", t.worker, pidList(it.AssetIDs), intent, db.RelYields)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
-	if err := t.applyTargetClosure(payload); err != nil {
+	var invalidated []int64
+	if ids := pidList(it.InvalidatesIDs); len(ids) > 0 {
+		invalidated, err = t.ts.MarkNodesNeedsReview(ids,
+			"被新事实 #"+strconv.FormatInt(id, 10)+" 标记为矛盾或失效", id)
+		if err != nil {
+			return id, nil, fmt.Errorf("失效标记写入失败（事实 #%d 已写入）：%w", id, err)
+		}
+	}
+	if err := t.applyTargetClosure(payload, id); err != nil {
 		log.Printf("[target-closure] task_id=%d node_id=%d: %v", t.taskID, id, err)
-		return 0, fmt.Errorf("目标收口状态写入失败（事实 #%d 已写入）：%w", id, err)
+		return id, invalidated, fmt.Errorf("目标收口状态写入失败（事实 #%d 已写入）：%w", id, err)
 	}
 	t.writes.Facts++
 	// A need_human fact is the run's hand-off: the engine parks the intent in paused
@@ -1981,11 +2344,11 @@ func (t *ToolSet) recordOneFact(ctx context.Context, it factItem, defaultIntent 
 	if it.NeedHuman {
 		t.writes.HumanNeeded = true
 	}
-	return id, nil
+	return id, invalidated, nil
 }
 
 // applyTargetClosure 在事实节点落库后执行目标收口/重开副作用，事实写入失败时不改收口状态。
-func (t *ToolSet) applyTargetClosure(payload map[string]any) error {
+func (t *ToolSet) applyTargetClosure(payload map[string]any, triggerNodeID int64) error {
 	event, _ := payload["progress_event"].(string)
 	host, _ := payload["target_host"].(string)
 	switch event {
@@ -1994,7 +2357,17 @@ func (t *ToolSet) applyTargetClosure(payload map[string]any) error {
 			return fmt.Errorf("记录目标收口需要任务上下文与 target_host")
 		}
 		reason, _ := payload["summary"].(string)
-		return t.ts.CloseTarget(t.taskID, host, strings.TrimSpace(reason))
+		if err := t.ts.CloseTarget(t.taskID, host, strings.TrimSpace(reason)); err != nil {
+			return err
+		}
+		// Closing a target changes the state every prior judgment about it was
+		// conditioned on. Keep the observations, but require an explicit re-check
+		// before any of them can support a new plan.
+		if _, err := t.ts.MarkObservationsNeedsReview(db.ObservationContext{Target: host},
+			"目标已收口："+strings.TrimSpace(reason), triggerNodeID); err != nil {
+			return fmt.Errorf("目标观察标记待复核失败：%w", err)
+		}
+		return nil
 	case "target_reopened":
 		if t.ts == nil || t.taskID <= 0 || host == "" {
 			return fmt.Errorf("记录目标重开需要任务上下文与 target_host")
@@ -2111,11 +2484,19 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 			"validation_state":   map[string]any{"type": "string", "enum": []string{"pending", "rejected"}, "description": "finding_candidate 的验证状态；confirmed 只能走 report_finding"},
 			"observed_at":        str("观察时间 RFC3339（省略=当前时间）"),
 			"valid_until":        str("有效期 RFC3339（可选）"),
+			"object":             str("观察对象（可选）：账号/订单/文件/接口对象等。与 target、identity、instance 一起构成该结论的适用条件"),
+			"identity":           str("执行身份（可选）：anonymous、credential:<id>、用户名@域等；身份变化后旧结论不自动适用于新身份"),
+			"channel":            str("执行通道（可选）：http/pivot/ssh/db/script/mcp/listener；与来源活动中的实际通道一致"),
+			"instance":           str("目标或会话实例（可选）：容器/主机重建、跳板会话 epoch 等；跳板会话统一记为 pivot:<名称>@<epoch>，也可填 pivot:<名称> 或会话名，写入时按当前活动会话补全 epoch"),
+			"action":             str("决定结论的动作参数摘要（可选）：METHOD /path、命令或操作名；不要粘贴秘密"),
+			"result":             str("观察到的结果（可选）：状态码、认证结果、对象内容差异等；失败要写明失败类型"),
+			"result_kind":        map[string]any{"type": "string", "enum": db.ObservationResultKinds, "description": "结构化结果类别（可选）：success/http_403/http_404/timeout/auth_rejected/not_found/network_error/other。403、404、超时和认证拒绝含义不同，不要用 result 文本代替"},
+			"invalidates_ids":    map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "被本条新观察判定为矛盾或失效的旧事实/漏洞 id（最多 50 个）；旧节点保留正文并标为待复核，依赖于它的结论一并待复核"},
 			"sensitivity":        map[string]any{"type": "string", "enum": []string{"normal", "credential", "token", "secret", "internal_file", "user_data", "ephemeral_port", "task_auth"}, "description": "敏感性标签（可选）：凭据/token/内部文件/用户数据/临时端口等标上后默认不跨任务继承"},
 			"inheritance_policy": map[string]any{"type": "string", "enum": []string{"auto", "inheritable", "local_only"}, "description": "跨任务继承策略（可选）：auto（默认按敏感性与类型判断）/ inheritable / local_only"},
 			"next_actions":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "下一步动作（会写入 checkpoint）"},
 			"progress_event":     map[string]any{"type": "string", "description": "可选进展事件：new_asset/new_claim/validated_weakness/privilege_change/lateral_progress/objective_milestone/finding_written/target_closed/target_reopened 等"},
-			"target_host":        str("target_closed/target_reopened 事件的目标主机（可带端口；省略时取 asset_ids 第一个资产的 IP/Domain/RootDomain）"),
+			"target_host":        str("目标主机（观察可带端口；target_closed/target_reopened 事件省略时取 asset_ids 第一个资产的 IP/Domain/RootDomain）"),
 			"need_human": map[string]any{"type": "boolean",
 				"description": "遇到只有人才能过的卡点（图形验证码/短信扫码 MFA/SSO 登录态/高风险接口发包审批/特殊内网跳板）时设 true，并在 detail 写清卡在哪个 URL/步骤、需要人提供什么。本次运行结束后意图会进入 paused（让出执行槽），人填入凭据或给出一句指令后原会话直接接力继续。"},
 			"next_intent_id":     idp("decision 选择的下一条意图 id"),
@@ -2144,7 +2525,7 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			in = normalizeToolInputArrays(in,
 				"facts", "asset_ids", "evidence_refs", "source_activity_ids",
-				"observation_ids", "claim_ids", "hypothesis_ids",
+				"observation_ids", "claim_ids", "hypothesis_ids", "invalidates_ids",
 				"validation_actions", "next_actions", "credential_candidates")
 			var a struct {
 				Facts    []factItem `json:"facts"`
@@ -2170,15 +2551,19 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 			}
 
 			ids := make([]int64, len(items))
+			invalidatedByIndex := make(map[int][]int64)
 			t.pendingCredentialRefs = nil
 			errs := map[string]string{}
 			for i, it := range items {
-				id, err := t.recordOneFact(ctx, it, defaultIntent)
+				id, invalidated, err := t.recordOneFact(ctx, it, defaultIntent)
 				if err != nil {
 					errs[strconv.Itoa(i)] = err.Error()
 					continue
 				}
 				ids[i] = id
+				if len(invalidated) > 0 {
+					invalidatedByIndex[i] = invalidated
+				}
 			}
 			credRefs := t.pendingCredentialRefs
 
@@ -2212,6 +2597,9 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 					return actool.Errorf(e), nil
 				}
 				text := fmt.Sprintf("fact recorded: %d", ids[0])
+				if marked := invalidatedByIndex[0]; len(marked) > 0 {
+					text += "\nreview_marked: " + joinInt64s(marked)
+				}
 				if len(credRefs) > 0 {
 					text += "\ncredentials: " + credentialRefList(credRefs)
 				}
@@ -2224,6 +2612,13 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 				return actool.Text(text), nil
 			}
 			out := map[string]any{"ids": ids}
+			if len(invalidatedByIndex) > 0 {
+				marked := make(map[string][]int64, len(invalidatedByIndex))
+				for i, ids := range invalidatedByIndex {
+					marked[strconv.Itoa(i)] = ids
+				}
+				out["review_marked"] = marked
+			}
 			if len(credRefs) > 0 {
 				out["credentials"] = credentialRefList(credRefs)
 			}
@@ -3155,6 +3550,7 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		// cold-digest §6.1: restore folded cold nodes (digest body → members → detail).
 		t.expandDigest(),
 		t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(), t.listGoals(), t.addIntent(), t.proveGoal(), t.goalMet(),
+		t.intentDependencies(),
 		t.killWorkTool(), t.steerWorkTool(), t.retryWorkTool(), t.cancelIntentTool(),
 		// report_finding：规划态势研判时若自身已确证漏洞，可直接登记（与 worker 同工具）。
 		t.addFinding(),
@@ -3169,5 +3565,11 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		t.addTaskScope(),
 		// list_untested_assets：按需查本任务范围内未测资产(类型+分页)，自行决定补测。
 		t.listUntestedAssets(),
+		// coverage/capability ledger：规划时直接读"未验证高价值面"与"已持有/仍需要的能力"，
+		// capability_path 按需回答当前就绪状态、传输状态、条件与候选关系。
+		t.listCoverage(), t.listCapabilities(), t.capabilityPath(), t.duplicateAudit(),
+		// 业务模型与假设：规划者需要读 application_models 并用 business_hypotheses
+		// 生成 BOLA/BFLA/租户/状态机/竞态候选，而不是只派技术漏洞方向。
+		t.applicationModelList(), t.businessHypotheses(),
 	}
 }

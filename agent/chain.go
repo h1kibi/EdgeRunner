@@ -154,6 +154,26 @@ func (t *ToolSet) addressFindingFollowup(ctx context.Context, input db.RecordFin
 	return &FindingFollowupReceipt{Kind: kind, State: db.FindingFollowupQueued, IntentID: intentID, Reason: reason}
 }
 
+// QueueConfirmedFollowup creates the continuation for a finding promoted to
+// confirmed outside report_finding (manual or background triage). It never
+// changes the finding; the receipt reports what was attempted.
+func (t *ToolSet) QueueConfirmedFollowup(ctx context.Context, finding *db.DBFinding) *FindingFollowupReceipt {
+	if t == nil || finding == nil || finding.TaskID == nil || *finding.TaskID <= 0 {
+		return followupBefore("", "缺少漏洞任务上下文")
+	}
+	nodeID := int64(0)
+	if finding.NodeID != nil {
+		nodeID = *finding.NodeID
+	}
+	input := db.RecordFindingInput{
+		TaskID: *finding.TaskID, VulnClass: finding.VulnClass, Name: finding.Name,
+		Severity: finding.Severity, Summary: finding.Summary,
+		AssetIDs: append([]int64(nil), finding.AssetIDs...), Dimension: finding.Dimension,
+	}
+	return t.addressFindingFollowup(ctx, input,
+		&db.RecordedFinding{FindingID: finding.ID, NodeID: nodeID}, TriageConfirmed, "")
+}
+
 // recordFollowupDecision persists a deferred/failed decision so the operator can
 // see why no intent was created.
 func (t *ToolSet) recordFollowupDecision(input db.RecordFindingInput, recorded *db.RecordedFinding, kind, state, reason string) *FindingFollowupReceipt {

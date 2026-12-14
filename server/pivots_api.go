@@ -32,6 +32,11 @@ type serverCredentialService struct {
 // The agent-side matrix writer is an optional capability; a compile-time
 // assertion keeps the server service from silently losing it again.
 var _ agent.CredentialAttemptRecorder = (*serverCredentialService)(nil)
+var _ agent.CredentialZoneAttemptRecorder = (*serverCredentialService)(nil)
+var _ agent.CredentialUntestedRecorder = (*serverCredentialService)(nil)
+var _ agent.CredentialZoneUntestedRecorder = (*serverCredentialService)(nil)
+var _ agent.CredentialAttemptReserver = (*serverCredentialService)(nil)
+var _ agent.CredentialSettlementBlocker = (*serverCredentialService)(nil)
 
 func (m *Manager) credService() agent.CredentialService {
 	if m == nil || m.pg == nil || m.vault == nil {
@@ -169,8 +174,75 @@ func (s *serverCredentialService) RecordCredentialOutcome(taskID, credID int64, 
 	return s.m.pg.RecordCredentialOutcomeWithPolicy(taskID, credID, host, port, protocol, status, detail, now, s.m.credentialPolicy)
 }
 
+// RecordCredentialOutcomeInZone writes the cell into the caller's trust zone.
+func (s *serverCredentialService) RecordCredentialOutcomeInZone(taskID, credID int64, host string, port int, protocol, zone, status, detail string, now time.Time) error {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return errors.New("凭据服务未初始化")
+	}
+	return s.m.pg.RecordCredentialOutcomeWithPolicyInZone(taskID, credID, host, port, protocol, zone, status, detail, now, s.m.credentialPolicy)
+}
+
+// RecordCredentialOutcomeDetail writes the identity × trust-zone cell and
+// applies the matrix policy. Unknown and transport results never open the
+// breaker.
+func (s *serverCredentialService) RecordCredentialOutcomeDetail(taskID, credID int64, host string, port int, protocol string, key pgdb.CredentialCellKey, status, errorKind, detail string, now time.Time) error {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return errors.New("凭据服务未初始化")
+	}
+	return s.m.pg.RecordCredentialOutcomeDetail(taskID, credID, host, port, protocol, key, status, errorKind, detail, now, s.m.credentialPolicy)
+}
+
 func (s *serverCredentialService) CredentialAttemptCount(taskID, credID int64, host string, port int, protocol string) (int, error) {
 	return s.m.pg.CredentialAttemptCount(taskID, credID, host, port, protocol)
+}
+
+// CredentialAttemptCountCell reports the budget of one identity × trust-zone
+// cell.
+func (s *serverCredentialService) CredentialAttemptCountCell(taskID, credID int64, host string, port int, protocol string, key pgdb.CredentialCellKey) (int, error) {
+	return s.m.pg.CredentialAttemptCountCell(taskID, credID, host, port, protocol, key)
+}
+
+// ReserveCredentialAttempt atomically claims one attempt from the identity ×
+// trust-zone cell before the credential is sent.
+func (s *serverCredentialService) ReserveCredentialAttempt(taskID, credID int64, host string, port int, protocol string, key pgdb.CredentialCellKey, limit int) (pgdb.CredentialAttemptReservation, error) {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return pgdb.CredentialAttemptReservation{}, errors.New("凭据服务未初始化")
+	}
+	return s.m.pg.ReserveCredentialAttempt(taskID, credID, host, port, protocol, key, limit)
+}
+
+// ReleaseCredentialAttempt refunds a reservation that produced no outcome.
+func (s *serverCredentialService) ReleaseCredentialAttempt(taskID, credID, reservationID int64) error {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return errors.New("凭据服务未初始化")
+	}
+	return s.m.pg.ReleaseCredentialAttempt(taskID, credID, reservationID)
+}
+
+// RecordReservedCredentialOutcomeDetail settles one reservation. consume=false
+// refunds attempts that never reached authentication.
+func (s *serverCredentialService) RecordReservedCredentialOutcomeDetail(taskID, credID, reservationID int64, status, errorKind, detail string, now time.Time, consume bool) error {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return errors.New("凭据服务未初始化")
+	}
+	return s.m.pg.RecordReservedCredentialOutcomeDetail(taskID, credID, reservationID, status, errorKind, detail, now, consume, s.m.credentialPolicy)
+}
+
+// MarkCredentialAttemptUnsettled persists one issued authentication whose
+// result could not be written. Other in-flight reservations keep their state.
+func (s *serverCredentialService) MarkCredentialAttemptUnsettled(taskID, credID, reservationID int64, detail string) error {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return errors.New("凭据服务未初始化")
+	}
+	return s.m.pg.MarkCredentialAttemptUnsettled(taskID, credID, reservationID, detail)
+}
+
+// ListCredentialAttempts exposes the persisted matrix to the agent-side reader.
+func (s *serverCredentialService) ListCredentialAttempts(taskID int64, limit int) ([]pgdb.CredentialAttempt, error) {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return nil, errors.New("凭据服务未初始化")
+	}
+	return s.m.pg.ListCredentialAttempts(taskID, limit)
 }
 
 // SeedCredentialUntested persists a pending cell before an inferred-target
@@ -180,6 +252,22 @@ func (s *serverCredentialService) SeedCredentialUntested(taskID, credID int64, h
 		return errors.New("凭据服务未初始化")
 	}
 	return s.m.pg.SeedCredentialUntested(taskID, credID, host, port, protocol)
+}
+
+// SeedCredentialUntestedInZone persists a pending cell in an explicit zone.
+func (s *serverCredentialService) SeedCredentialUntestedInZone(taskID, credID int64, host string, port int, protocol, zone string) error {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return errors.New("凭据服务未初始化")
+	}
+	return s.m.pg.SeedCredentialUntestedInZone(taskID, credID, host, port, protocol, zone)
+}
+
+// SeedCredentialUntestedDetail persists a pending identity × zone cell.
+func (s *serverCredentialService) SeedCredentialUntestedDetail(taskID, credID int64, host string, port int, protocol string, key pgdb.CredentialCellKey) error {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return errors.New("凭据服务未初始化")
+	}
+	return s.m.pg.SeedCredentialUntestedDetail(taskID, credID, host, port, protocol, key)
 }
 
 func credentialPolicyFromConfig(p config.CredentialPolicy) pgdb.CredentialPolicy {
@@ -284,10 +372,22 @@ func (s *Server) patchTask(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) stopTaskByUser(t *Task) (taskControlResult, error) {
+	return s.stopTaskByUserWithOptions(t, taskStopOptions{})
+}
+
+// stopTaskByUserWithOptions is the shared stop path for a user stop and an
+// emergency stop. An emergency stop additionally latches the task so the guard
+// refuses every later tool call, records an auditable policy change, and keeps a
+// cleanup checklist. A terminal task may still be emergency-stopped: its main
+// Agent conversation can otherwise keep issuing tools after the task ended.
+func (s *Server) stopTaskByUserWithOptions(t *Task, opts taskStopOptions) (taskControlResult, error) {
 	if t == nil {
 		return taskControlResult{}, errors.New("task not found")
 	}
 	out := taskControlResult{ID: t.ID}
+	if opts.Emergency && strings.TrimSpace(opts.Reason) == "" {
+		return out, errors.New("紧急停止必须填写原因")
+	}
 	s.concMu.Lock()
 	defer s.concMu.Unlock()
 	current, exists := s.m.Task(t.ID)
@@ -299,17 +399,77 @@ func (s *Server) stopTaskByUser(t *Task) (taskControlResult, error) {
 	}
 	defer s.engine.decInflight(t.ID)
 	lifecycle := t.lifecycleSnapshot()
-	if isTerminalStatus(lifecycle.Status) {
+	terminal := isTerminalStatus(lifecycle.Status)
+	if terminal && !opts.AllowTerminal {
 		return out, errors.New("终态任务无需重复停止")
 	}
+	cause := agent.AbortPausedByUser
+	finishReason := "user_stopped"
+	chatCause := agent.AbortChatStoppedByUser
+	if opts.Emergency {
+		cause = agent.AbortEmergencyStopped
+		finishReason = "emergency_stopped"
+		chatCause = agent.AbortChatEmergencyStop
+		// Install the latch and cancel immediately. Cleanup inventory reads can
+		// block or fail, and they must never delay the stop taking effect: a model
+		// turn may be generating its next tool call right now, and the guard reads
+		// this snapshot on every PreToolUse.
+		t.updateLifecycle(func(state *taskLifecycleState) {
+			state.EmergencyStopped = true
+			state.EmergencyReason = strings.TrimSpace(opts.Reason)
+			state.EmergencyOperator = strings.TrimSpace(opts.Operator)
+			state.EmergencyAt = time.Now().Unix()
+		})
+		// PauseExecution blocks new planning rounds and cancels the running turn
+		// without reclaiming runtime resources, so the snapshot below can still
+		// name the pivots before they are closed.
+		s.engine.PauseExecution(t.ID, cause)
+		s.cancelTaskChat(t.ID, chatCause)
+		if id, err := strconv.ParseInt(t.ID, 10, 64); err == nil && id > 0 {
+			mcpPoolInstance().CloseTaskSession(id)
+			s.cancelTaskConversations(id, chatCause)
+		}
+	}
+	var stopErr error
+	var inventoryErr error
+	var beforeItems []taskCleanupItem
+	if opts.Emergency {
+		// Snapshot and close the local resources first. The database inventory
+		// below can block on a lock or a slow backend; pivots, callback listeners,
+		// and background processes must already be gone when it does.
+		localItems := s.localCleanupSnapshot(t)
+		t.SuspendRuntime(s.m.listeners)
+		if id, err := strconv.ParseInt(t.ID, 10, 64); err == nil && id > 0 {
+			// Persist the latch before reading the inventory. Without this row the
+			// caller gets an explicit error: the stop holds in this process but a
+			// restart cannot be claimed to stay stopped.
+			if persistErr := s.m.pg.PersistEmergencyStop(id, opts.Operator, opts.Reason); persistErr != nil {
+				out.RestartProtected = false
+				stopErr = errors.Join(stopErr, fmt.Errorf(
+					"执行锁已在当前进程生效，但持久状态写入失败，重启后无法保证仍处于停止状态：%w", persistErr))
+				log.Printf("[task] #%s 紧急停止持久状态写入失败: %v", t.ID, persistErr)
+			} else {
+				out.RestartProtected = true
+			}
+		}
+		dbItems, inventoryReadErr := s.taskCleanupInventory(t)
+		// Keep a closed pivot in the checklist: the local session is gone, but the
+		// target-side entry still needs an operator's confirmation.
+		beforeItems = mergeCleanupInventory(localItems, dbItems)
+		inventoryErr = inventoryReadErr
+	}
 	s.m.pauseMu.Lock()
-	s.engine.Pause(t.ID, agent.AbortPausedByUser)
+	s.engine.Pause(t.ID, cause)
 	if id, err := strconv.ParseInt(t.ID, 10, 64); err == nil && id > 0 {
 		_ = s.m.pg.SetPaused(id, false)
 		_ = s.m.pg.Dequeue(id, true)
 	}
-	statusErr := s.m.SetTaskStatusWithReason(t.ID, "done", "user_stopped")
-	if statusErr == nil {
+	var statusErr error
+	if !terminal {
+		statusErr = s.m.SetTaskStatusWithReason(t.ID, "done", finishReason)
+		// Clear the in-memory queue/pause mirror even when the database write
+		// failed: the operator already stopped this task, and leaving it queued
+		// would let the scheduler admit it again in this process.
 		t.updateLifecycle(func(state *taskLifecycleState) {
 			state.Paused = false
 			state.Queued = false
@@ -318,13 +478,58 @@ func (s *Server) stopTaskByUser(t *Task) (taskControlResult, error) {
 		})
 	}
 	s.m.pauseMu.Unlock()
-	if statusErr != nil {
-		return out, statusErr
+	// Cancellation, channel cleanup and the policy audit are independent of the
+	// status write. Returning early here used to leave the main Agent turn alive
+	// and an emergency stop unaudited exactly when the database was unwell.
+	if !opts.Emergency {
+		s.cancelTaskChat(t.ID, chatCause)
 	}
-	s.cancelTaskChat(t.ID, agent.AbortChatStoppedByUser)
-	out.Status = "done"
-	log.Printf("[task] #%s 已由人工停止 (user_stopped)", t.ID)
+	if terminal {
+		out.Status = lifecycle.Status
+		out.FinishReason = lifecycle.FinishReason
+	} else {
+		out.Status = "done"
+		out.FinishReason = finishReason
+	}
+	if statusErr != nil {
+		stopErr = errors.Join(stopErr, fmt.Errorf("停止已在当前进程生效，但任务状态写入数据库失败：%w", statusErr))
+	}
+	if opts.Emergency {
+		out.EmergencyStopped = true
+		if id, err := strconv.ParseInt(t.ID, 10, 64); err == nil && id > 0 {
+			// Every live channel is moved into the cleanup queue. A local pivot or
+			// listener was closed by SuspendRuntime above; a target-side bridge,
+			// account, or process still needs a person to confirm removal.
+			if _, markErr := s.m.pg.MarkOpenTaskChannelsCleanupRequired(id,
+				"紧急停止后待清理："+strings.TrimSpace(opts.Reason)); markErr != nil {
+				log.Printf("[task] #%s 渠道清理状态写入失败: %v", t.ID, markErr)
+				stopErr = errors.Join(stopErr, fmt.Errorf("渠道清理状态写入失败：%w", markErr))
+			}
+			afterItems, afterErr := s.taskCleanupInventory(t)
+			if afterErr != nil {
+				inventoryErr = errors.Join(inventoryErr, afterErr)
+			}
+			out.Cleanup = mergeCleanupInventory(beforeItems, afterItems)
+			auditAfter := cleanupItemsToStrings(out.Cleanup)
+			if inventoryErr != nil {
+				// A partial list is not a successful audit. Report it to the caller
+				// and mark the stored record so nobody reads it as complete.
+				out.CleanupIncomplete = true
+				out.CleanupError = inventoryErr.Error()
+				auditAfter = append(auditAfter, "清理清单读取不完整："+inventoryErr.Error())
+				stopErr = errors.Join(stopErr, fmt.Errorf("停止已生效，但清理清单读取不完整：%w", inventoryErr))
+			}
+			if _, changeErr := s.m.pg.RecordTaskPolicyChange(id, "emergency_stop",
+				opts.Operator, opts.Reason, cleanupItemsToStrings(beforeItems), auditAfter); changeErr != nil {
+				stopErr = errors.Join(stopErr, fmt.Errorf("紧急停止已生效，但审计记录写入失败：%w", changeErr))
+			}
+		}
+	}
+	log.Printf("[task] #%s 已由人工停止 (%s)", t.ID, finishReason)
 	go s.reconcileConcurrency()
+	if stopErr != nil {
+		return out, stopErr
+	}
 	return out, nil
 }
 
@@ -416,6 +621,14 @@ func (s *Server) getTaskCredentials(w http.ResponseWriter, r *http.Request) {
 	if creds == nil {
 		creds = []pgdb.TaskCredential{}
 	}
+	reservations, err := s.m.pg.ListOpenCredentialAttemptReservations(taskID, 200)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if reservations == nil {
+		reservations = []pgdb.CredentialAttemptReservationRecord{}
+	}
 	matches := []map[string]any{}
 	if as := s.m.Assets(); as != nil {
 		ts := agent.NewToolSet(t.Store, "")
@@ -425,9 +638,57 @@ func (s *Server) getTaskCredentials(w http.ResponseWriter, r *http.Request) {
 		matches = ts.CredentialMatches()
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"credentials": creds,
-		"matches":     matches,
+		"credentials":  creds,
+		"matches":      matches,
+		"reservations": reservations,
 	})
+}
+
+// resolveCredentialAttemptReservation records a human review of an unresolved
+// authentication reservation. It never invents an outcome and never removes the
+// spent attempt: the operator confirms that the unknown authentication was
+// reviewed so later attempts may proceed.
+func (s *Server) resolveCredentialAttemptReservation(w http.ResponseWriter, r *http.Request) {
+	t, ok := s.m.Task(r.PathValue("id"))
+	if !ok || t == nil {
+		writeErr(w, http.StatusNotFound, "task not found")
+		return
+	}
+	taskID, err := strconv.ParseInt(t.ID, 10, 64)
+	if err != nil || taskID <= 0 {
+		writeErr(w, http.StatusBadRequest, "bad task id")
+		return
+	}
+	cid, err := strconv.ParseInt(r.PathValue("cid"), 10, 64)
+	if err != nil || cid <= 0 {
+		writeErr(w, http.StatusBadRequest, "bad credential id")
+		return
+	}
+	rid, err := strconv.ParseInt(r.PathValue("rid"), 10, 64)
+	if err != nil || rid <= 0 {
+		writeErr(w, http.StatusBadRequest, "bad reservation id")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+	var req struct {
+		Operator string `json:"operator"`
+		Reason   string `json:"reason"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "bad json: "+err.Error())
+		return
+	}
+	err = s.m.pg.ResolveCredentialAttemptReservation(taskID, cid, rid, auditOperator(r, req.Operator), req.Reason, time.Now())
+	switch {
+	case errors.Is(err, pgdb.ErrCredentialReservationNotFound):
+		writeErr(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, pgdb.ErrCredentialReservationSettled):
+		writeErr(w, http.StatusConflict, err.Error())
+	case err != nil:
+		writeErr(w, http.StatusBadRequest, err.Error())
+	default:
+		writeJSON(w, http.StatusOK, map[string]any{"resolved": rid})
+	}
 }
 
 func (s *Server) createTaskCredential(w http.ResponseWriter, r *http.Request) {
@@ -511,5 +772,28 @@ func (s *Server) deleteTaskCredential(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.m.forgetTaskSecret(taskID, cid)
-	writeJSON(w, http.StatusOK, map[string]any{"deleted": cid})
+	response := map[string]any{"deleted": cid}
+	switch {
+	case t.Store == nil:
+		response["review_error"] = "探索图存储不可用"
+	default:
+		marked, reviewErr := t.Store.ReviewCredentialObservations(cid,
+			"凭据 #"+strconv.FormatInt(cid, 10)+" 已删除")
+		if reviewErr != nil {
+			response["review_error"] = s.reviewErrorText(reviewErr)
+			break
+		}
+		response["review_marked"] = len(marked)
+	}
+	writeJSON(w, http.StatusOK, response)
+}
+
+// reviewErrorText reports a failed post-delete review without exposing known
+// secrets or an unbounded driver message.
+func (s *Server) reviewErrorText(err error) string {
+	text := strings.TrimSpace(s.m.redactKnownSecrets(err.Error()))
+	if runes := []rune(text); len(runes) > 300 {
+		return string(runes[:300])
+	}
+	return text
 }

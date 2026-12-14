@@ -37,8 +37,8 @@ type evidenceQuoteRequest struct {
 }
 
 // evidenceNotAssessedError marks a source that exists but cannot be judged at
-// all (over a read limit, empty content). Other read errors are unmatched: the
-// citation was not found in readable evidence.
+// all (over a read limit, empty content, missing row, unreadable storage). A
+// read failure is not evidence that the quoted text is absent.
 type evidenceNotAssessedError struct{ reason string }
 
 func (e *evidenceNotAssessedError) Error() string { return e.reason }
@@ -211,12 +211,10 @@ func (s *Server) assessEvidenceQuote(ctx context.Context, scope *evidenceScope, 
 	}
 	content, err := s.readEvidenceContent(ctx, scope, req)
 	if err != nil {
-		var notAssessed *evidenceNotAssessedError
-		if errors.As(err, &notAssessed) {
-			quote.MatchStatus = db.EvidenceQuoteNotAssessed
-		} else {
-			quote.MatchStatus = db.EvidenceQuoteUnmatched
-		}
+		// Missing rows, out-of-scope sources and unreadable storage cannot prove
+		// the excerpt is absent. Only a successful read that does not contain the
+		// excerpt counts as unmatched.
+		quote.MatchStatus = db.EvidenceQuoteNotAssessed
 		quote.Reason = err.Error()
 		return quote
 	}

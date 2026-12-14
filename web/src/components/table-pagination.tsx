@@ -15,6 +15,7 @@ interface TablePaginationProps {
   onPageChange: (p: number) => void;
   onPageSizeChange: (s: number) => void;
   pageSizeOptions?: number[];
+  label?: string; // accessible name distinguishing several pagers on one page
 }
 
 // pageWindows returns the sequence of page numbers / ellipsis to render.
@@ -37,6 +38,7 @@ export function TablePagination({
   onPageChange,
   onPageSizeChange,
   pageSizeOptions = [10, 20, 50],
+  label = "分页",
 }: TablePaginationProps) {
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
   const safePage = Math.min(Math.max(1, page), totalPages);
@@ -53,7 +55,7 @@ export function TablePagination({
     <div className="flex flex-wrap items-center justify-between gap-2 border-t px-4 py-2 lg:px-6">
       <div className="flex items-center gap-2 text-muted-foreground text-xs">
         <Select value={String(pageSize)} onValueChange={(v) => onPageSizeChange(Number(v))}>
-          <SelectTrigger size="sm" className="h-7 w-16">
+          <SelectTrigger size="sm" className="h-7 w-16" aria-label={`${label}：每页条数`}>
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
@@ -75,7 +77,7 @@ export function TablePagination({
       </div>
 
       {totalPages > 1 && (
-        <Pagination className="mx-0 w-auto justify-end">
+        <Pagination className="mx-0 w-auto justify-end" aria-label={label}>
           <PaginationContent>
             <PaginationItem>
               <Button

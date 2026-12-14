@@ -33,6 +33,11 @@
     "max_attempts_per_target": 5
   },
 
+  "_comment_planner": "规划者投影字节预算。0 或省略使用默认 12288；也可用环境变量 ARTEX_PLANNER_OVERVIEW_BYTES 覆盖。取值会夹在 2048-131072。",
+  "planner": {
+    "overview_budget_bytes": 12288
+  },
+
   "_comment_defenses": "目标防护节奏。request_interval_seconds 为已识别 WAF 的目标上的最小请求间隔（默认 1 秒）；preflight_ttl_seconds 为防护预检结果复用时间（默认 3600 秒）。",
   "defenses": {
     "request_interval_seconds": 1,

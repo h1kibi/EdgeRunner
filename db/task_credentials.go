@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/url"
 	"regexp"
 	"strings"
@@ -42,7 +43,7 @@ const taskCredentialCols = `id, task_id, role, header_name, kind, username, secr
 
 const taskCredentialMetaCols = `id, task_id, role, header_name, kind, username, secret_hint,
  endpoint, protocol, source_asset_id, source_fact_id, health, fail_count,
- cooldown_until, last_verified_at`
+ cooldown_until, last_verified_at, created_at, updated_at`
 
 func scanTaskCredential(sc interface{ Scan(...any) error }) (TaskCredential, error) {
 	var c TaskCredential
@@ -72,7 +73,7 @@ func scanTaskCredentialMeta(sc interface{ Scan(...any) error }) (TaskCredential,
 	var cooldown, verified sql.NullTime
 	err := sc.Scan(&c.ID, &c.TaskID, &c.Role, &c.HeaderName, &c.Kind, &c.Username, &c.SecretHint,
 		&c.Endpoint, &c.Protocol, &assetID, &factID, &c.Health, &c.FailCount,
-		&cooldown, &verified)
+		&cooldown, &verified, &c.CreatedAt, &c.UpdatedAt)
 	if err != nil {
 		return TaskCredential{}, err
 	}
@@ -108,6 +109,19 @@ func (d *DB) UpsertTaskCredential(in TaskCredential) (TaskCredential, error) {
 	if strings.TrimSpace(in.Role) == "" || strings.TrimSpace(in.Kind) == "" {
 		return TaskCredential{}, fmt.Errorf("credential requires role and kind")
 	}
+	// A changed secret invalidates observations made with the old credential.
+	// Detect the rotation before the upsert so the review can use the stable id.
+	rotatedID := int64(0)
+	if strings.TrimSpace(in.SecretHash) != "" {
+		var existingID int64
+		var existingHash string
+		err := d.QueryRow(`SELECT id, secret_hash FROM task_credentials
+WHERE task_id=$1 AND role=$2 AND kind=$3 AND endpoint=$4 AND username=$5`,
+			in.TaskID, in.Role, in.Kind, in.Endpoint, in.Username).Scan(&existingID, &existingHash)
+		if err == nil && existingHash != in.SecretHash {
+			rotatedID = existingID
+		}
+	}
 	out, err := scanTaskCredential(d.QueryRow(`INSERT INTO task_credentials(
  task_id, role, header_name, kind, username, secret_cipher, secret_hint, endpoint, protocol,
  source_asset_id, source_fact_id, source_activity_id, secret_hash, health)
@@ -137,8 +151,30 @@ RETURNING `+taskCredentialCols,
 	if err != nil {
 		return out, err
 	}
+	if rotatedID > 0 {
+		if err := d.reviewRotatedCredentialObservations(in.TaskID, out.ID); err != nil {
+			log.Printf("[credential] rotated-observation review failed task_id=%d credential_id=%d: %v", in.TaskID, out.ID, err)
+		}
+	}
 	d.noteCredentialUntested(out)
 	return out, nil
+}
+
+// reviewRotatedCredentialObservations marks facts and findings recorded under
+// the credential's identity as needing review. The credential write already
+// succeeded; a review failure is logged and does not roll it back, matching the
+// delete path where the credential is gone even when review fails.
+func (d *DB) reviewRotatedCredentialObservations(taskID, credentialID int64) error {
+	var explorationID int64
+	if err := d.QueryRow(`SELECT exploration_id FROM tasks WHERE id=$1`, taskID).Scan(&explorationID); err != nil {
+		return err
+	}
+	if explorationID <= 0 {
+		return nil
+	}
+	_, err := d.Exploration(explorationID).ReviewCredentialObservations(credentialID,
+		fmt.Sprintf("凭据 #%d 已轮换，使用旧凭据身份的观察需要重新确认", credentialID))
+	return err
 }
 
 // GetTaskCredential returns one credential including its ciphertext. Callers
@@ -158,24 +194,44 @@ FROM task_credentials WHERE task_id=$1 AND id=$2`, taskID, credID))
 // ListTaskCredentials returns metadata for projection; ciphertext stays inside
 // GetTaskCredential.
 func (d *DB) ListTaskCredentials(taskID int64) ([]TaskCredential, error) {
+	rows, _, err := d.listTaskCredentialsLimit(taskID, 0)
+	return rows, err
+}
+
+// listTaskCredentialsLimit returns at most limit credential metadata rows and
+// whether older rows were dropped. limit <= 0 keeps the unbounded list.
+func (d *DB) listTaskCredentialsLimit(taskID int64, limit int) ([]TaskCredential, bool, error) {
 	if taskID <= 0 {
-		return nil, nil
+		return nil, false, nil
 	}
-	rows, err := d.Query(`SELECT `+taskCredentialMetaCols+`
-FROM task_credentials WHERE task_id=$1 ORDER BY id`, taskID)
+	query := `SELECT ` + taskCredentialMetaCols + `
+FROM task_credentials WHERE task_id=$1 ORDER BY id`
+	args := []any{taskID}
+	if limit > 0 {
+		query += ` LIMIT $2`
+		args = append(args, limit+1)
+	}
+	rows, err := d.Query(query, args...)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer rows.Close()
 	var out []TaskCredential
 	for rows.Next() {
 		c, err := scanTaskCredentialMeta(rows)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		out = append(out, c)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	truncated := limit > 0 && len(out) > limit
+	if truncated {
+		out = out[:limit]
+	}
+	return out, truncated, nil
 }
 
 type TaskCredentialCiphertext struct {
@@ -220,29 +276,41 @@ func (d *DB) DeleteTaskCredential(taskID, credID int64) (bool, error) {
 
 // CheckCredentialBreaker reports whether the credential may be used now.
 func (d *DB) CheckCredentialBreaker(taskID, credID int64, now time.Time) (bool, string, error) {
-	var health string
-	var cooldown sql.NullTime
-	err := d.QueryRow(`SELECT health, cooldown_until FROM task_credentials WHERE task_id=$1 AND id=$2`,
-		taskID, credID).Scan(&health, &cooldown)
-	if err == sql.ErrNoRows {
-		return false, "", fmt.Errorf("credential %d for task %d not found", credID, taskID)
-	}
+	reason, err := credentialBreakerBlock(d, taskID, credID, now)
 	if err != nil {
 		return false, "", err
 	}
+	return reason == "", reason, nil
+}
+
+// credentialBreakerBlock reports the persisted state that refuses an attempt
+// now. Empty reason means the credential may be used. Reservation re-runs it
+// inside the credential lock so a settlement that opened the breaker between
+// the caller's check and the reservation is still honored.
+func credentialBreakerBlock(x sqlExecutor, taskID, credID int64, now time.Time) (string, error) {
+	var health string
+	var cooldown sql.NullTime
+	err := x.QueryRow(`SELECT health, cooldown_until FROM task_credentials WHERE task_id=$1 AND id=$2`,
+		taskID, credID).Scan(&health, &cooldown)
+	if err == sql.ErrNoRows {
+		return "", fmt.Errorf("credential %d for task %d not found", credID, taskID)
+	}
+	if err != nil {
+		return "", err
+	}
 	if health == "locked" {
-		return false, "credential is locked", nil
+		return "credential is locked", nil
 	}
 	if cooldown.Valid && cooldown.Time.After(now) {
-		return false, "credential cooldown until " + cooldown.Time.UTC().Format(time.RFC3339), nil
+		return "credential cooldown until " + cooldown.Time.UTC().Format(time.RFC3339), nil
 	}
-	return true, "", nil
+	return "", nil
 }
 
 // RecordCredentialResult updates health for one authentication attempt. Two
-// consecutive 401/403 responses open a 30 minute circuit breaker; a lock signal
-// freezes the credential immediately. Callers with a configured policy use
-// RecordCredentialResultWithPolicy.
+// consecutive 401/403 responses open a 30 minute circuit breaker. An explicit
+// lock survives later results for the same secret, including in-flight success.
+// Callers with a configured policy use RecordCredentialResultWithPolicy.
 func (d *DB) RecordCredentialResult(taskID, credID int64, status string, now time.Time) error {
 	return d.RecordCredentialResultWithPolicy(taskID, credID, status, now, DefaultCredentialPolicy)
 }
@@ -250,6 +318,10 @@ func (d *DB) RecordCredentialResult(taskID, credID int64, status string, now tim
 // RecordCredentialResultWithPolicy is RecordCredentialResult with a caller
 // supplied lockout threshold and cooldown.
 func (d *DB) RecordCredentialResultWithPolicy(taskID, credID int64, status string, now time.Time, policy CredentialPolicy) error {
+	return recordCredentialResultWithPolicy(d, taskID, credID, status, now, policy)
+}
+
+func recordCredentialResultWithPolicy(x sqlExecutor, taskID, credID int64, status string, now time.Time, policy CredentialPolicy) error {
 	switch status {
 	case "ok", "auth_failed", "locked":
 	default:
@@ -260,20 +332,21 @@ func (d *DB) RecordCredentialResultWithPolicy(taskID, credID int64, status strin
 	if cooldownSeconds < 1 {
 		cooldownSeconds = 1
 	}
-	res, err := d.Exec(`UPDATE task_credentials SET
- fail_count=CASE WHEN $3='ok' THEN 0
-                 WHEN $3='auth_failed' AND health<>'locked' THEN fail_count+1
+	res, err := x.Exec(`UPDATE task_credentials SET
+ fail_count=CASE WHEN health='locked' THEN fail_count
+                 WHEN $3='ok' THEN 0
+                 WHEN $3='auth_failed' THEN fail_count+1
                  ELSE fail_count END,
- health=CASE WHEN $3='ok' THEN 'ok'
+ health=CASE WHEN health='locked' THEN 'locked'
+             WHEN $3='ok' THEN 'ok'
              WHEN $3='locked' THEN 'locked'
-             WHEN health='locked' THEN 'locked'
              WHEN fail_count+1 >= $5 THEN 'failed'
              ELSE health END,
- cooldown_until=CASE WHEN $3 IN ('ok','locked') THEN NULL
-                     WHEN health='locked' THEN cooldown_until
+ cooldown_until=CASE WHEN health='locked' THEN cooldown_until
+                     WHEN $3 IN ('ok','locked') THEN NULL
                      WHEN fail_count+1 >= $5 THEN $4::timestamptz + make_interval(secs => $6)
                      ELSE cooldown_until END,
- last_verified_at=CASE WHEN $3='ok' THEN $4::timestamptz ELSE last_verified_at END,
+ last_verified_at=CASE WHEN $3='ok' AND health<>'locked' THEN $4::timestamptz ELSE last_verified_at END,
  updated_at=now()
 WHERE task_id=$1 AND id=$2`, taskID, credID, status, now, policy.LockoutThreshold, cooldownSeconds)
 	if err != nil {

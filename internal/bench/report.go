@@ -1,4 +1,4 @@
-// Package bench computes the L3 acceptance metrics for ARTEX benchmark runs.
+// Package bench computes the L3 acceptance metrics for EdgeRunner benchmark runs.
 // A report consumes one JSON run per benchmark attempt; it does not run the
 // scanner itself, so the same aggregation works for isolated and shared-budget
 // executions.

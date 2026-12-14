@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	pgdb "github.com/Autumn-27/artex/db"
 	"github.com/klauspost/compress/zstd"
@@ -164,6 +165,27 @@ func stageTaskArchiveFiles(dataDir string, archiveID int64, taskID string, explo
 // applyMoves performs the renames recorded in the journal. Entries already sitting
 // in the payload are skipped, so an interrupted staging round can be resumed in
 // place without moving anything twice.
+// renameWithRetry handles a transient Windows sharing/access-denied window
+// caused by an indexer or antivirus holding the source directory briefly. It
+// retries only those transient errors; every other failure returns immediately.
+func renameWithRetry(source, destination string) error {
+	var err error
+	for attempt := range 5 {
+		err = os.Rename(source, destination)
+		if err == nil {
+			return nil
+		}
+		lower := strings.ToLower(err.Error())
+		if !strings.Contains(lower, "access is denied") &&
+			!strings.Contains(lower, "being used by another process") &&
+			!strings.Contains(lower, "sharing violation") {
+			return err
+		}
+		time.Sleep(time.Duration(attempt+1) * 20 * time.Millisecond)
+	}
+	return err
+}
+
 func (s *taskArchiveFileStage) applyMoves() error {
 	for _, move := range s.journal.Moves {
 		destination := filepath.Join(s.payload, move.Relative)
@@ -183,7 +205,7 @@ func (s *taskArchiveFileStage) applyMoves() error {
 		if err := os.MkdirAll(filepath.Dir(destination), archiveDirMode); err != nil {
 			return err
 		}
-		if err := os.Rename(move.Source, destination); err != nil {
+		if err := renameWithRetry(move.Source, destination); err != nil {
 			return fmt.Errorf("stage task archive path %s: %w", move.Source, err)
 		}
 	}
@@ -215,7 +237,7 @@ func (s *taskArchiveFileStage) rollback() error {
 			errs = append(errs, err)
 			continue
 		}
-		if err := os.Rename(staged, move.Source); err != nil {
+		if err := renameWithRetry(staged, move.Source); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -281,7 +303,7 @@ func installTaskArchiveFiles(dataDir, extractedDir string, target taskArchiveIns
 			_ = stage.rollback()
 			return nil, err
 		}
-		if err := os.Rename(move.Source, move.Destination); err != nil {
+		if err := renameWithRetry(move.Source, move.Destination); err != nil {
 			_ = stage.rollback()
 			return nil, err
 		}
@@ -313,7 +335,7 @@ func (s *taskArchiveRestoreFiles) rollback() error {
 			errs = append(errs, err)
 			continue
 		}
-		if err := os.Rename(move.Destination, move.Source); err != nil {
+		if err := renameWithRetry(move.Destination, move.Source); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -506,7 +528,7 @@ func recoverTaskArchiveDeletePackages(dataDir string, pg *pgdb.DB) error {
 			errs = append(errs, err)
 			continue
 		}
-		if err := os.Rename(staged, original); err != nil {
+		if err := renameWithRetry(staged, original); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -525,7 +547,7 @@ func stageTaskArchivePackageDelete(archivePath string, archiveID int64) (string,
 	} else if !os.IsNotExist(err) {
 		return staged, false, err
 	}
-	if err := os.Rename(archivePath, staged); err == nil {
+	if err := renameWithRetry(archivePath, staged); err == nil {
 		return staged, true, nil
 	} else if !os.IsNotExist(err) {
 		return staged, false, err
@@ -671,7 +693,7 @@ func (m *Manager) writeTaskArchivePackage(path, payloadDir string, snapshot *pgd
 	}
 	compressedSize = stat.Size()
 	checksum = hex.EncodeToString(hasher.Sum(nil))
-	if err := os.Rename(temporary, path); err != nil {
+	if err := renameWithRetry(temporary, path); err != nil {
 		return 0, 0, "", err
 	}
 	committed = true

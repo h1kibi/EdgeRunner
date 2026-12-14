@@ -181,11 +181,12 @@ func (t *Traffic) setTag(f *proxy.Flow, tag exchangeTag) {
 	}
 }
 
-// clearPlainRequestTag drops the tag remembered for this plaintext request's
-// connection and client address. Without it an untagged request on a reused
-// keep-alive connection is stamped with the previous request's (TaskID,
-// IntentID).
-func (t *Traffic) clearPlainRequestTag(f *proxy.Flow) {
+// clearRequestTag drops the tag remembered for this request's connection and
+// client address. Without it a request that carries no credential on a reused
+// connection is stamped with the previous request's (TaskID, IntentID) — and a
+// CONNECT is the only place an HTTPS tunnel sends its credential, so an untagged
+// CONNECT must start from no task at all rather than inherit the previous one.
+func (t *Traffic) clearRequestTag(f *proxy.Flow) {
 	if k := tagKey(f); k != "" {
 		t.tags.Delete(k)
 	}

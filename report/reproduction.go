@@ -13,8 +13,10 @@ import (
 // produced by update_finding_report cannot leak into the delivered steps.
 func writeReproductionMarkdown(b *strings.Builder, rep db.Reproduction) {
 	b.WriteString("**复现步骤：**\n\n")
-	if len(rep.Steps) == 0 {
+	if rep.Status() == db.ReproductionIncomplete {
 		b.WriteString("复现步骤不完整。\n\n")
+	}
+	if len(rep.Steps) == 0 {
 		return
 	}
 	if entry := redactReproduction(rep.EntryPoint); entry != "" {

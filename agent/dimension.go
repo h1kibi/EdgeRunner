@@ -92,3 +92,97 @@ func intentDimension(n *db.Node) (dimension string, known bool) {
 	}
 	return NormalizeDimension(raw), true
 }
+
+// Intent risk labels are planning metadata. They do not replace the task
+// authorization profile: a low-risk label cannot authorize an action, and a
+// high-risk label does not block one by itself.
+const (
+	IntentRiskLow     = "low"
+	IntentRiskMedium  = "medium"
+	IntentRiskHigh    = "high"
+	IntentRiskUnknown = "unknown"
+)
+
+// IntentRiskChoices is the tool-schema enum.
+var IntentRiskChoices = []string{IntentRiskLow, IntentRiskMedium, IntentRiskHigh, IntentRiskUnknown}
+
+// NormalizeIntentRisk canonicalizes a declared risk label. Empty and unknown
+// values return "" so historical intents do not display a fabricated level.
+func NormalizeIntentRisk(raw string) string {
+	risk := strings.ToLower(strings.TrimSpace(raw))
+	switch risk {
+	case IntentRiskLow, IntentRiskMedium, IntentRiskHigh, IntentRiskUnknown:
+		return risk
+	default:
+		return ""
+	}
+}
+
+// Tactical labels are declared, multi-valued tags. They are not inferred from a
+// target response: private access, a file write or a high-privilege reply alone
+// does not prove lateral movement, persistence or privilege escalation.
+const (
+	TacticalUnknown      = "unknown"
+	TacticalPersistence  = "persistence"
+	TacticalExfiltration = "exfiltration"
+)
+
+// TacticalChoices is the tool-schema enum for intent tactics.
+var TacticalChoices = append(append([]string{}, DimensionChoices...),
+	TacticalUnknown, TacticalPersistence, TacticalExfiltration)
+
+// NormalizeIntentTactics canonicalizes and deduplicates declared tactics. It
+// returns false when any value is outside the vocabulary.
+func NormalizeIntentTactics(raw []string) ([]string, bool) {
+	out := make([]string, 0, len(raw))
+	seen := map[string]bool{}
+	for _, value := range raw {
+		value = strings.ToLower(strings.TrimSpace(value))
+		if value == "" {
+			continue
+		}
+		valid := false
+		for _, allowed := range TacticalChoices {
+			if value == allowed {
+				valid = true
+				break
+			}
+		}
+		if !valid {
+			return nil, false
+		}
+		if !seen[value] {
+			seen[value] = true
+			out = append(out, value)
+		}
+		if len(out) >= 8 {
+			break
+		}
+	}
+	return out, true
+}
+
+// rawPayloadTactics returns the tactics array a node payload declares.
+func rawPayloadTactics(n *db.Node) []string {
+	if n == nil {
+		return nil
+	}
+	var p struct {
+		Tactics []string `json:"tactics"`
+	}
+	_ = json.Unmarshal(n.Payload, &p)
+	return p.Tactics
+}
+
+// rawPayloadRisk returns the risk string a node payload declares, without
+// normalization.
+func rawPayloadRisk(n *db.Node) string {
+	if n == nil {
+		return ""
+	}
+	var p struct {
+		Risk string `json:"risk"`
+	}
+	_ = json.Unmarshal(n.Payload, &p)
+	return p.Risk
+}

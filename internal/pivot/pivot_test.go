@@ -273,7 +273,7 @@ func TestSocksAuthRejectionAndURLs(t *testing.T) {
 	if !strings.HasPrefix(session.InternalProxyURL(), "socks5://artex:") {
 		t.Fatalf("internal url = %s", session.InternalProxyURL())
 	}
-	if !strings.HasPrefix(session.ExternalProxyURL(), "socks5h://artex:") {
+	if !strings.HasPrefix(session.ExternalProxyURL(), "socks5://artex:") {
 		t.Fatalf("external url = %s", session.ExternalProxyURL())
 	}
 
@@ -329,32 +329,21 @@ func TestSocksAuthRejectionAndURLs(t *testing.T) {
 	}
 }
 
-func TestSSHDomainForwardingWithoutHostResolution(t *testing.T) {
+// The SOCKS5 listener cannot check an address the remote SSH server resolves, so
+// a hostname target is refused instead of being reported as scope-checked.
+func TestSSHDomainForwardingRejectsRemoteResolution(t *testing.T) {
 	echo := startEchoServer(t)
 	rewrite := map[string]string{"internal.invalid": echo.Addr().String()}
 	sshServer := newTestSSHServer(t, "secret", rewrite)
 	manager := newTestManager(t)
 	session := openSSHSession(t, manager, "domain", "127.0.0.1", sshServer.Port(), "secret")
 
-	conn, err := dialProxy(t, session, "internal.invalid:8080")
-	if err != nil {
-		t.Fatalf("domain dial: %v", err)
+	if conn, err := dialProxy(t, session, "internal.invalid:8080"); err == nil {
+		_ = conn.Close()
+		t.Fatal("remote-resolved domain was forwarded")
 	}
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
-	if _, err := conn.Write([]byte("ping")); err != nil {
-		t.Fatalf("write: %v", err)
-	}
-	response := make([]byte, 4)
-	if _, err := io.ReadFull(conn, response); err != nil {
-		t.Fatalf("read echo: %v", err)
-	}
-	if string(response) != "ping" {
-		t.Fatalf("echo = %q", response)
-	}
-	dests := sshServer.Destinations()
-	if len(dests) == 0 || dests[0] != "internal.invalid:8080" {
-		t.Fatalf("ssh destination = %v", dests)
+	if dests := sshServer.Destinations(); len(dests) != 0 {
+		t.Fatalf("rejected domain reached the SSH server: %v", dests)
 	}
 }
 

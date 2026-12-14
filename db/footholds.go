@@ -208,35 +208,12 @@ func scanTaskFoothold(sc interface{ Scan(...any) error }) (TaskFoothold, error) 
 }
 
 // UpsertTaskFoothold creates or refreshes a foothold and merges verified
-// internal networks, deduplicated by canonical CIDR.
+// internal networks, deduplicated by canonical CIDR. A row replaced by a newer
+// instance epoch is superseded together with the judgments its session
+// supported: its source fact, the observations bound to the old instance and
+// their dependents are marked for review in the same transaction.
 func (d *DB) UpsertTaskFoothold(in TaskFoothold) (TaskFoothold, error) {
-	if in.TaskID <= 0 || in.AssetID <= 0 {
-		return TaskFoothold{}, errors.New("foothold requires task_id and asset_id")
-	}
-	if strings.TrimSpace(in.Kind) == "" {
-		return TaskFoothold{}, errors.New("foothold requires kind")
-	}
-	nics, err := normalizeInternalNICs(in.InternalNICs)
-	if err != nil {
-		return TaskFoothold{}, err
-	}
-	encoded, err := json.Marshal(nics)
-	if err != nil {
-		return TaskFoothold{}, err
-	}
-	selfIPs, err := normalizeIPList(in.SelfIPs)
-	if err != nil {
-		return TaskFoothold{}, fmt.Errorf("foothold self ips: %w", err)
-	}
-	gatewayIPs, err := normalizeIPList(in.GatewayIPs)
-	if err != nil {
-		return TaskFoothold{}, fmt.Errorf("foothold gateway ips: %w", err)
-	}
-	selfEncoded, err := json.Marshal(selfIPs)
-	if err != nil {
-		return TaskFoothold{}, err
-	}
-	gatewayEncoded, err := json.Marshal(gatewayIPs)
+	w, err := prepareTaskFoothold(in)
 	if err != nil {
 		return TaskFoothold{}, err
 	}
@@ -245,13 +222,100 @@ func (d *DB) UpsertTaskFoothold(in TaskFoothold) (TaskFoothold, error) {
 		return TaskFoothold{}, err
 	}
 	defer tx.Rollback() //nolint:errcheck
+	out, err := upsertTaskFoothold(tx, w)
+	if err != nil {
+		return TaskFoothold{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return TaskFoothold{}, err
+	}
+	return out, nil
+}
 
+// RegisterTaskFoothold archives the other instances of the same entry asset and
+// records the new foothold in one transaction. The archived rows, the review of
+// the judgments their sessions supported and the new row commit together, so a
+// failed insert cannot leave the task with only archived footholds.
+func (d *DB) RegisterTaskFoothold(in TaskFoothold) (TaskFoothold, error) {
+	w, err := prepareTaskFoothold(in)
+	if err != nil {
+		return TaskFoothold{}, err
+	}
+	tx, err := d.Begin()
+	if err != nil {
+		return TaskFoothold{}, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if strings.TrimSpace(in.EntryFingerprint) != "" {
+		if _, err := supersedeTaskFootholdsForAsset(tx, in.TaskID, in.AssetID, in.PivotName, in.EntryFingerprint); err != nil {
+			return TaskFoothold{}, err
+		}
+	}
+	out, err := upsertTaskFoothold(tx, w)
+	if err != nil {
+		return TaskFoothold{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return TaskFoothold{}, err
+	}
+	return out, nil
+}
+
+// taskFootholdWrite is one validated foothold ready for the write path.
+type taskFootholdWrite struct {
+	in             TaskFoothold
+	nics           []InternalNIC
+	nicsJSON       string
+	selfIPsJSON    string
+	gatewayIPsJSON string
+}
+
+func prepareTaskFoothold(in TaskFoothold) (taskFootholdWrite, error) {
+	if in.TaskID <= 0 || in.AssetID <= 0 {
+		return taskFootholdWrite{}, errors.New("foothold requires task_id and asset_id")
+	}
+	if strings.TrimSpace(in.Kind) == "" {
+		return taskFootholdWrite{}, errors.New("foothold requires kind")
+	}
+	nics, err := normalizeInternalNICs(in.InternalNICs)
+	if err != nil {
+		return taskFootholdWrite{}, err
+	}
+	encoded, err := json.Marshal(nics)
+	if err != nil {
+		return taskFootholdWrite{}, err
+	}
+	selfIPs, err := normalizeIPList(in.SelfIPs)
+	if err != nil {
+		return taskFootholdWrite{}, fmt.Errorf("foothold self ips: %w", err)
+	}
+	gatewayIPs, err := normalizeIPList(in.GatewayIPs)
+	if err != nil {
+		return taskFootholdWrite{}, fmt.Errorf("foothold gateway ips: %w", err)
+	}
+	selfEncoded, err := json.Marshal(selfIPs)
+	if err != nil {
+		return taskFootholdWrite{}, err
+	}
+	gatewayEncoded, err := json.Marshal(gatewayIPs)
+	if err != nil {
+		return taskFootholdWrite{}, err
+	}
+	return taskFootholdWrite{
+		in: in, nics: nics, nicsJSON: string(encoded),
+		selfIPsJSON: string(selfEncoded), gatewayIPsJSON: string(gatewayEncoded),
+	}, nil
+}
+
+func upsertTaskFoothold(tx *sql.Tx, w taskFootholdWrite) (TaskFoothold, error) {
+	in := w.in
 	var id, epoch int64
+	var sourceFact sql.NullInt64
 	var stored, storedSelf, storedGateway []byte
-	err = tx.QueryRow(`SELECT id, instance_epoch, internal_nics, self_ips, gateway_ips FROM task_footholds
+	err := tx.QueryRow(`SELECT id, instance_epoch, source_fact_id, internal_nics, self_ips, gateway_ips FROM task_footholds
 WHERE task_id=$1 AND asset_id=$2 AND kind=$3 AND pivot_name=$4
   AND state IN ('active','degraded') AND ($5::bigint=0 OR state='active') FOR UPDATE`,
-		in.TaskID, in.AssetID, in.Kind, in.PivotName, in.ID).Scan(&id, &epoch, &stored, &storedSelf, &storedGateway)
+		in.TaskID, in.AssetID, in.Kind, in.PivotName, in.ID).Scan(&id, &epoch, &sourceFact, &stored, &storedSelf, &storedGateway)
 	if in.ID != 0 && (errors.Is(err, sql.ErrNoRows) || err == nil && (in.ID != id || in.InstanceEpoch != epoch)) {
 		return TaskFoothold{}, errors.New("foothold observation no longer refers to the current session")
 	}
@@ -260,6 +324,9 @@ WHERE task_id=$1 AND asset_id=$2 AND kind=$3 AND pivot_name=$4
 			return TaskFoothold{}, errors.New("foothold observation belongs to an older session")
 		}
 		if _, err := tx.Exec(`UPDATE task_footholds SET state='superseded', health_note='入口会话已更新' WHERE id=$1`, id); err != nil {
+			return TaskFoothold{}, err
+		}
+		if err := reviewSupersededFoothold(tx, in.TaskID, in.PivotName, epoch, sourceFact.Int64); err != nil {
 			return TaskFoothold{}, err
 		}
 		id = 0
@@ -272,13 +339,10 @@ WHERE task_id=$1 AND asset_id=$2 AND kind=$3 AND pivot_name=$4
 VALUES($1,$2,$3,COALESCE(NULLIF($4,''),'user'),$5,$6,$7,$8,COALESCE(NULLIF($9,''),'active'),$10,
        $11,$12,CASE WHEN COALESCE(NULLIF($9,''),'active') IN ('active','degraded') THEN now() END,$13)
 RETURNING `+taskFootholdCols,
-			in.TaskID, in.AssetID, in.Kind, in.Privilege, string(encoded),
-			string(selfEncoded), string(gatewayEncoded), in.PivotName,
+			in.TaskID, in.AssetID, in.Kind, in.Privilege, w.nicsJSON,
+			w.selfIPsJSON, w.gatewayIPsJSON, in.PivotName,
 			in.State, in.HealthNote, in.InstanceEpoch, in.EntryFingerprint, in.SourceFactID))
 		if err != nil {
-			return TaskFoothold{}, err
-		}
-		if err := tx.Commit(); err != nil {
 			return TaskFoothold{}, err
 		}
 		return out, nil
@@ -292,7 +356,7 @@ RETURNING `+taskFootholdCols,
 			return TaskFoothold{}, fmt.Errorf("decode foothold %d internal nics: %w", id, err)
 		}
 	}
-	merged, err := json.Marshal(mergeInternalNICs(existing, nics))
+	merged, err := json.Marshal(mergeInternalNICs(existing, w.nics))
 	if err != nil {
 		return TaskFoothold{}, err
 	}
@@ -304,11 +368,11 @@ RETURNING `+taskFootholdCols,
 	if err != nil {
 		return TaskFoothold{}, fmt.Errorf("decode foothold %d gateway ips: %w", id, err)
 	}
-	mergedSelf, err := json.Marshal(mergeIPLists(existingSelf, selfIPs))
+	mergedSelf, err := json.Marshal(mergeIPLists(existingSelf, in.SelfIPs))
 	if err != nil {
 		return TaskFoothold{}, err
 	}
-	mergedGateway, err := json.Marshal(mergeIPLists(existingGateway, gatewayIPs))
+	mergedGateway, err := json.Marshal(mergeIPLists(existingGateway, in.GatewayIPs))
 	if err != nil {
 		return TaskFoothold{}, err
 	}
@@ -325,31 +389,67 @@ WHERE id=$1 RETURNING `+taskFootholdCols,
 	if err != nil {
 		return TaskFoothold{}, err
 	}
-	if err := tx.Commit(); err != nil {
-		return TaskFoothold{}, err
-	}
 	return out, nil
+}
+
+// reviewSupersededFoothold invalidates the judgments one replaced session
+// supported. A normal epoch replacement is the same instance change the runtime
+// guard detects later, so the review is recorded here instead of waiting for a
+// mismatch to be seen on a later read.
+func reviewSupersededFoothold(tx *sql.Tx, taskID int64, pivotName string, epoch int64, sourceFactID int64) error {
+	var expID int64
+	if err := tx.QueryRow(`SELECT exploration_id FROM tasks WHERE id=$1`, taskID).Scan(&expID); err != nil {
+		return fmt.Errorf("resolve foothold task exploration: %w", err)
+	}
+	var sources []int64
+	if sourceFactID > 0 {
+		sources = []int64{sourceFactID}
+	}
+	return markFootholdSessionNeedsReview(tx, expID, pivotName, epoch, sources,
+		FootholdInstanceReviewReason(pivotName, epoch))
 }
 
 // ListTaskFootholds returns every foothold owned by a task.
 func (d *DB) ListTaskFootholds(taskID int64) ([]TaskFoothold, error) {
+	rows, _, err := d.listTaskFootholdsLimit(taskID, 0)
+	return rows, err
+}
+
+// listTaskFootholdsLimit returns at most limit footholds and whether older rows
+// were dropped. limit <= 0 keeps the unbounded list used by callers that need
+// the whole session history; bounded callers (the attack path) get a query that
+// cannot grow without limit.
+func (d *DB) listTaskFootholdsLimit(taskID int64, limit int) ([]TaskFoothold, bool, error) {
 	if taskID <= 0 {
-		return nil, nil
+		return nil, false, nil
 	}
-	rows, err := d.Query(`SELECT `+taskFootholdCols+` FROM task_footholds WHERE task_id=$1 ORDER BY id`, taskID)
+	query := `SELECT ` + taskFootholdCols + ` FROM task_footholds WHERE task_id=$1 ORDER BY id`
+	args := []any{taskID}
+	if limit > 0 {
+		query += ` LIMIT $2`
+		args = append(args, limit+1)
+	}
+	rows, err := d.Query(query, args...)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer rows.Close()
 	var out []TaskFoothold
 	for rows.Next() {
 		f, err := scanTaskFoothold(rows)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		out = append(out, f)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	truncated := limit > 0 && len(out) > limit
+	if truncated {
+		out = out[:limit]
+	}
+	return out, truncated, nil
 }
 
 // ListVerifiedFootholdCIDRs returns witnessed host addresses for one active
@@ -433,27 +533,94 @@ WHERE task_id=$1 AND state IN ('active','degraded') AND NOT (pivot_name = ANY($2
 // SupersedeTaskFootholdsForAsset marks older active footholds for one entry asset
 // superseded when a rebuilt instance is observed. The current pivot name is
 // exempt; a non-empty fingerprint only supersedes rows whose fingerprint differs
-// or was never recorded, so restarting the same instance is idempotent.
+// or was never recorded, so restarting the same instance is idempotent. Each
+// archived session is invalidated with the row: its source fact, its observations
+// and their dependents are marked for review in the same transaction.
 func (d *DB) SupersedeTaskFootholdsForAsset(taskID, assetID int64, exceptPivot, fingerprint string) (int64, error) {
 	if d == nil || taskID <= 0 || assetID <= 0 {
 		return 0, nil
 	}
-	fingerprint = strings.TrimSpace(fingerprint)
-	query := `UPDATE task_footholds
-SET state='superseded', health_note='入口实例已更新，旧立足点归档', updated_at=now()
-WHERE task_id=$1 AND asset_id=$2 AND state IN ('active','degraded')
-  AND (pivot_name <> $3`
-	args := []any{taskID, assetID, strings.TrimSpace(exceptPivot)}
-	if fingerprint != "" {
-		query += ` OR (pivot_name = $3 AND (entry_fingerprint = '' OR entry_fingerprint <> $4))`
-		args = append(args, fingerprint)
-	}
-	query += `)`
-	res, err := d.Exec(query, args...)
+	tx, err := d.Begin()
 	if err != nil {
 		return 0, err
 	}
-	return res.RowsAffected()
+	defer tx.Rollback() //nolint:errcheck
+	n, err := supersedeTaskFootholdsForAsset(tx, taskID, assetID, exceptPivot, fingerprint)
+	if err != nil {
+		return 0, err
+	}
+	return n, tx.Commit()
+}
+
+func supersedeTaskFootholdsForAsset(tx *sql.Tx, taskID, assetID int64, exceptPivot, fingerprint string) (int64, error) {
+	fingerprint = strings.TrimSpace(fingerprint)
+	where := `WHERE task_id=$1 AND asset_id=$2 AND state IN ('active','degraded')
+  AND (pivot_name <> $3`
+	args := []any{taskID, assetID, strings.TrimSpace(exceptPivot)}
+	if fingerprint != "" {
+		where += ` OR (pivot_name = $3 AND (entry_fingerprint = '' OR entry_fingerprint <> $4))`
+		args = append(args, fingerprint)
+	}
+	where += `)`
+
+	rows, err := tx.Query(`UPDATE task_footholds
+SET state='superseded', health_note='入口实例已更新，旧立足点归档', updated_at=now()
+`+where+`
+RETURNING pivot_name, instance_epoch, COALESCE(source_fact_id,0)`, args...)
+	if err != nil {
+		return 0, err
+	}
+	// One session can be recorded under several kinds. Group the rows by session
+	// so its observations are reviewed once while every row's source fact is
+	// invalidated; dropping the later rows would leave their facts valid.
+	type archivedSession struct {
+		pivot   string
+		epoch   int64
+		sources []int64
+	}
+	var archived []archivedSession
+	index := make(map[string]int, 2)
+	archivedRows := 0
+	for rows.Next() {
+		var pivot string
+		var epoch, source int64
+		if err := rows.Scan(&pivot, &epoch, &source); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		archivedRows++
+		key := PivotObservationInstance(pivot, epoch)
+		i, ok := index[key]
+		if !ok {
+			i = len(archived)
+			index[key] = i
+			archived = append(archived, archivedSession{pivot: pivot, epoch: epoch})
+		}
+		if source > 0 {
+			archived[i].sources = append(archived[i].sources, source)
+		}
+	}
+	err = rows.Err()
+	if closeErr := rows.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return 0, err
+	}
+	if len(archived) == 0 {
+		return 0, nil
+	}
+	var expID int64
+	if err := tx.QueryRow(`SELECT exploration_id FROM tasks WHERE id=$1`, taskID).Scan(&expID); err != nil {
+		return 0, fmt.Errorf("resolve foothold task exploration: %w", err)
+	}
+	for _, session := range archived {
+		if err := markFootholdSessionNeedsReview(tx, expID, session.pivot, session.epoch, session.sources,
+			FootholdInstanceReviewReason(session.pivot, session.epoch)); err != nil {
+			return 0, err
+		}
+	}
+	return int64(archivedRows), nil
 }
 
 // AppendFootholdProbedCIDR records a host verified by the runtime. A probe

@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	actool "github.com/Autumn-27/norma/tool"
 )
 
 func TestRenderTemplateCommand(t *testing.T) {
@@ -107,6 +109,24 @@ print("port=" + str(a["port"]))
 	}
 }
 
+// A custom command's stdout is target-controlled text. It must reach the model
+// inside the untrusted boundary, like a custom script or HTTP tool result.
+func TestRunCommandToolWrapsOutputAsUntrusted(t *testing.T) {
+	s := &Server{}
+	res, err := s.runCommandTool(context.Background(),
+		json.RawMessage(`{"command":"echo custom-command-marker"}`), nil,
+		&actool.ToolContext{})
+	if err != nil || res.IsError {
+		t.Fatalf("run command: err=%v result=%s", err, res.Flatten())
+	}
+	out := res.Flatten()
+	if !strings.HasPrefix(out, "<UNTRUSTED_TOOL_OUTPUT") ||
+		!strings.Contains(out, `source="custom_command"`) ||
+		!strings.Contains(out, "custom-command-marker") {
+		t.Fatalf("command output is not framed: %s", out)
+	}
+}
+
 // TestRunHTTPTool functionally exercises the http executor against a local server:
 // method/url/header/body templates are rendered from params, the request is sent,
 // and the response status+body are returned. No recording proxy → s.m untouched.
@@ -128,7 +148,8 @@ func TestRunHTTPTool(t *testing.T) {
 		"headers": map[string]string{"Authorization": "Bearer {token}"},
 		"body":    `{"flag":"{flag}"}`,
 	})
-	res, err := (&Server{}).runHTTPTool(context.Background(), execRaw,
+	toolServer := &Server{customToolEgress: func(int64, string, *http.Request) (bool, string) { return true, "" }}
+	res, err := toolServer.runHTTPTool(context.Background(), execRaw,
 		map[string]any{"flag": "CTF{x}", "token": "sekret"}, nil)
 	if err != nil {
 		t.Fatalf("runHTTPTool: %v", err)
@@ -206,7 +227,8 @@ func TestHTTPToolDoesNotFollowRedirect(t *testing.T) {
 	defer srv.Close()
 
 	execRaw, _ := json.Marshal(map[string]any{"method": "GET", "url": srv.URL + "/login"})
-	res, err := (&Server{}).runHTTPTool(context.Background(), execRaw, map[string]any{}, nil)
+	toolServer := &Server{customToolEgress: func(int64, string, *http.Request) (bool, string) { return true, "" }}
+	res, err := toolServer.runHTTPTool(context.Background(), execRaw, map[string]any{}, nil)
 	if err != nil {
 		t.Fatalf("runHTTPTool: %v", err)
 	}
@@ -253,7 +275,8 @@ func TestHTTPToolFollowRedirectsOptIn(t *testing.T) {
 	execRaw, _ := json.Marshal(map[string]any{
 		"method": "GET", "url": srv.URL + "/login", "follow_redirects": true,
 	})
-	res, err := (&Server{}).runHTTPTool(context.Background(), execRaw, map[string]any{}, nil)
+	toolServer := &Server{customToolEgress: func(int64, string, *http.Request) (bool, string) { return true, "" }}
+	res, err := toolServer.runHTTPTool(context.Background(), execRaw, map[string]any{}, nil)
 	if err != nil {
 		t.Fatalf("runHTTPTool: %v", err)
 	}
@@ -264,5 +287,16 @@ func TestHTTPToolFollowRedirectsOptIn(t *testing.T) {
 	_ = json.Unmarshal([]byte(res.Flatten()), &out)
 	if out.Status != http.StatusOK || !strings.Contains(out.Body, "destination") {
 		t.Fatalf("follow_redirects did not follow: %+v", out)
+	}
+}
+
+func TestRunHTTPToolWithoutEgressCheckerFailsClosed(t *testing.T) {
+	execRaw, _ := json.Marshal(map[string]any{"url": "http://127.0.0.1:1/"})
+	res, err := (&Server{}).runHTTPTool(context.Background(), execRaw, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.IsError || !strings.Contains(res.Flatten(), "出站检查") {
+		t.Fatalf("nil egress checker did not fail closed: %+v", res)
 	}
 }

@@ -120,6 +120,32 @@ func TestIntranetAPIsPivotsCredentialsStopAndPolicy(t *testing.T) {
 		t.Fatalf("list credentials leaked plaintext: %s", rec.Body.String())
 	}
 
+	// An unresolved reservation is visible and can be reviewed through the API.
+	reservation, err := m.pg.ReserveCredentialAttempt(taskID, createdCred.Credential.ID,
+		"10.20.0.5", 3306, "mysql", pgdb.CredentialCellKey{}, 3)
+	if err != nil || !reservation.Allowed {
+		t.Fatalf("reserve credential attempt = %+v err=%v", reservation, err)
+	}
+	if err := m.pg.MarkCredentialAttemptUnsettled(taskID, createdCred.Credential.ID,
+		reservation.ReservationID, "writeback failed"); err != nil {
+		t.Fatal(err)
+	}
+	rec = doReq(http.MethodGet, "/api/tasks/"+task.ID+"/credentials", nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"state":"unsettled"`) {
+		t.Fatalf("list credentials omitted the unresolved reservation: %s", rec.Body.String())
+	}
+	rec = doReq(http.MethodPost, "/api/tasks/"+task.ID+"/credentials/"+
+		strconv.FormatInt(createdCred.Credential.ID, 10)+"/reservations/"+
+		strconv.FormatInt(reservation.ReservationID, 10)+"/resolve",
+		map[string]any{"operator": "api-test", "reason": "确认该次认证结果不可得"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("resolve reservation status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if unresolved, err := m.pg.CredentialReservationUnresolved(taskID, createdCred.Credential.ID,
+		reservation.ReservationID); err != nil || unresolved {
+		t.Fatalf("reviewed reservation still unresolved: unresolved=%v err=%v", unresolved, err)
+	}
+
 	// 3. Upsert a foothold and verify GET /api/tasks/{id}/pivots.
 	assetID, err := m.Assets().UpsertIP(pgdb.UpsertIPReq{IP: "10.20.0.2", TaskID: taskID})
 	if err != nil {

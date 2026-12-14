@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/intercept"
@@ -23,9 +24,30 @@ import (
 const judgeWorkerLane = "judge"
 
 // chatGuard returns a guard wired with the manager's interceptor, used for chat
-// conversations. Called once per applyLLM so a new LLM config always gets a fresh guard.
+// conversations that have no task context. Called once per applyLLM so a new LLM
+// config always gets a fresh guard.
 func (s *Server) chatGuard() *guard.Guard {
 	return guard.NewWithInterceptor(s.m.interceptor)
+}
+
+// chatGuardForContext selects the task's fully wired guard for task-scoped chat
+// runs. Without this, chat/pentest agents execute injected tools with only the
+// interceptor, bypassing read-only, action, stop and business-health gates. A
+// run that names a missing task fails closed.
+func (s *Server) chatGuardForContext(ctx context.Context) *guard.Guard {
+	ri := agent.RunInfoFrom(ctx)
+	if ri.TaskID <= 0 {
+		return s.chatGuard()
+	}
+	taskID := strconv.FormatInt(ri.TaskID, 10)
+	if t, ok := s.m.Task(taskID); ok && t != nil && t.Guard != nil {
+		return t.Guard
+	}
+	g := s.chatGuard()
+	g.SetStopCheck(func() (bool, string) {
+		return true, "任务不存在或已卸载，禁止执行任务作用域工具"
+	})
+	return g
 }
 
 // wireInterceptReviewer installs the LLM fallback judge into the interceptor. The
@@ -373,7 +395,7 @@ func (s *Server) interceptDecide(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "decision 必须是 allowed 或 denied")
 		return
 	}
-	if err := s.m.interceptor.Decide(id, req.Decision == "allowed"); err != nil {
+	if err := s.m.interceptor.DecideBy(id, req.Decision == "allowed", auditOperator(r, "")); err != nil {
 		if errors.Is(err, intercept.ErrAlreadyDecided) {
 			writeErr(w, 409, err.Error())
 			return

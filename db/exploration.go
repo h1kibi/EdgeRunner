@@ -1229,6 +1229,23 @@ WHERE exploration_id=$1 AND kind='intent' AND state='open'`, s.expID).Scan(&n)
 	return n, err
 }
 
+// CountWaitingIntents counts this exploration's open intents held by a retry
+// backoff or a dependency wait. Frontier excludes them, so they occupy the open
+// quota without appearing in the claimable view; the planner needs this count
+// to tell a stalled task from one that is waiting for a dependency or a retry.
+func (s *ExplorationStore) CountWaitingIntents() (int, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM exploration_nodes
+WHERE exploration_id=$1 AND kind='intent' AND state='open'
+  AND (COALESCE(CASE WHEN payload->>'retry_unix' ~ '^[0-9]+$'
+                     THEN (payload->>'retry_unix')::bigint ELSE 0 END, 0)
+        > EXTRACT(EPOCH FROM now())::bigint
+    OR COALESCE(CASE WHEN payload->>'dependency_wait_until_unix' ~ '^[0-9]+$'
+                     THEN (payload->>'dependency_wait_until_unix')::bigint ELSE 0 END, 0)
+        > EXTRACT(EPOCH FROM now())::bigint)`, s.expID).Scan(&n)
+	return n, err
+}
+
 // CountRunningIntents counts this exploration's currently running intents.
 func (s *ExplorationStore) CountRunningIntents() (int, error) {
 	var n int
@@ -1428,7 +1445,7 @@ func (s *ExplorationStore) Edges(limit int) ([]Edge, error) {
 	if limit <= 0 {
 		limit = 5000
 	}
-	rows, err := s.db.Query(`SELECT src_id, rel, dst_id FROM exploration_edges WHERE exploration_id=$1 LIMIT $2`, s.expID, limit)
+	rows, err := s.db.Query(`SELECT src_id, rel, dst_id FROM exploration_edges WHERE exploration_id=$1 ORDER BY src_id, rel, dst_id LIMIT $2`, s.expID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -1578,8 +1595,77 @@ func (s *ExplorationStore) FindingIntentsTerminal() (map[int64]int64, error) {
 	return out, rows.Err()
 }
 
+// FrontierForClaim returns open intents whose retry backoff has elapsed, including
+// intents waiting on dependencies. The worker evaluates the dependency and either
+// claims the intent or writes dependency_wait_until_unix, so the next call skips
+// it until the wait expires. Frontier keeps excluding dependency waits for the
+// planner's claimable view.
+func (s *ExplorationStore) FrontierForClaim(limit int) ([]*Node, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	rows, err := s.db.Query(`SELECT `+nodeCols+` FROM exploration_nodes
+WHERE exploration_id=$1 AND kind='intent' AND state='open'
+  AND COALESCE(CASE WHEN payload->>'retry_unix' ~ '^[0-9]+$'
+                    THEN (payload->>'retry_unix')::bigint ELSE 0 END, 0)
+      <= EXTRACT(EPOCH FROM now())::bigint
+ORDER BY priority DESC, id ASC LIMIT $2`, s.expID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanNodes(rows)
+}
+
 // Frontier returns open intents ordered by priority desc then id (FIFO tiebreak).
 func (s *ExplorationStore) Frontier(limit int) ([]*Node, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	rows, err := s.db.Query(`SELECT `+nodeCols+` FROM exploration_nodes
+WHERE exploration_id=$1 AND kind='intent' AND state='open'
+  AND COALESCE(CASE WHEN payload->>'retry_unix' ~ '^[0-9]+$'
+                    THEN (payload->>'retry_unix')::bigint ELSE 0 END, 0)
+      <= EXTRACT(EPOCH FROM now())::bigint
+  AND COALESCE(CASE WHEN payload->>'dependency_wait_until_unix' ~ '^[0-9]+$'
+                    THEN (payload->>'dependency_wait_until_unix')::bigint ELSE 0 END, 0)
+      <= EXTRACT(EPOCH FROM now())::bigint
+ORDER BY priority DESC, id ASC LIMIT $2`, s.expID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanNodes(rows)
+}
+
+// ListWaitingIntents returns this exploration's open intents currently held by
+// a retry backoff or a dependency wait, in Frontier order (priority desc, id
+// asc). limit <= 0 falls back to 50, matching Frontier.
+func (s *ExplorationStore) ListWaitingIntents(limit int) ([]*Node, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	rows, err := s.db.Query(`SELECT `+nodeCols+` FROM exploration_nodes
+WHERE exploration_id=$1 AND kind='intent' AND state='open'
+  AND (COALESCE(CASE WHEN payload->>'retry_unix' ~ '^[0-9]+$'
+                     THEN (payload->>'retry_unix')::bigint ELSE 0 END, 0)
+        > EXTRACT(EPOCH FROM now())::bigint
+    OR COALESCE(CASE WHEN payload->>'dependency_wait_until_unix' ~ '^[0-9]+$'
+                     THEN (payload->>'dependency_wait_until_unix')::bigint ELSE 0 END, 0)
+        > EXTRACT(EPOCH FROM now())::bigint)
+ORDER BY priority DESC, id ASC LIMIT $2`, s.expID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanNodes(rows)
+}
+
+// ListOpenIntents returns open intents regardless of retry or dependency time
+// gates, in Frontier order. The planner's capacity error uses it to enumerate
+// every intent holding an open slot, including the ones Frontier hides while
+// they wait.
+func (s *ExplorationStore) ListOpenIntents(limit int) ([]*Node, error) {
 	if limit <= 0 {
 		limit = 50
 	}
@@ -1591,6 +1677,26 @@ ORDER BY priority DESC, id ASC LIMIT $2`, s.expID, limit)
 	}
 	defer rows.Close()
 	return scanNodes(rows)
+}
+
+// ScheduleIntentRetry returns a running intent to the open frontier after a
+// model-error backoff. The intent stays claimable only once retry_unix passes,
+// so the worker that reported the error releases its slot while the delay runs.
+func (s *ExplorationStore) ScheduleIntentRetry(intentID int64, retryAt time.Time, attempts int) (bool, error) {
+	if s == nil || s.db == nil || intentID <= 0 {
+		return false, errors.New("intent retry scheduling requires an intent id")
+	}
+	res, err := s.db.Exec(`UPDATE exploration_nodes SET
+ state='open',
+ payload = jsonb_set(jsonb_set(payload, '{retry_unix}', to_jsonb($2::bigint), true),
+                     '{retry_attempts}', to_jsonb($3::int), true),
+ updated_at=now()
+WHERE id=$1 AND state='running'`, intentID, retryAt.UTC().Unix(), attempts)
+	if err != nil {
+		return false, err
+	}
+	affected, _ := res.RowsAffected()
+	return affected > 0, nil
 }
 
 // HasActiveIntent reports whether this exploration has any intent still in play
@@ -2506,4 +2612,16 @@ func (s *ExplorationStore) ActivityByIDsForTerminalIntents(ids []int64) ([]Activ
 // exploration node is deleted). taskID and nodeID may be 0 (stored as NULL).
 func (s *ExplorationStore) AddStandaloneFinding(taskID, nodeID int64, vulnclass, name, severity, summary, evidence, worker string, assetIDs []int64) (int64, error) {
 	return s.db.AddFinding(taskID, nodeID, vulnclass, name, severity, summary, evidence, worker, assetIDs)
+}
+
+// CountByKind returns the exact number of nodes of one kind in this exploration.
+// ListByKind is a newest-first window, so it must not be used as a total.
+func (s *ExplorationStore) CountByKind(kind string) (int, error) {
+	if s == nil || s.db == nil {
+		return 0, nil
+	}
+	var total int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM exploration_nodes WHERE exploration_id=$1 AND kind=$2`,
+		s.expID, kind).Scan(&total)
+	return total, err
 }

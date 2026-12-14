@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -220,6 +221,18 @@ func (e *Engine) nextPlannerRound(taskID string) int {
 	return n
 }
 
+// PauseExecution stops new planning rounds and cancels the in-flight run without
+// reclaiming task runtime resources. Emergency stop uses it so the latch and the
+// cancellation take effect before the cleanup inventory is read, while live
+// pivot sessions remain observable for that inventory.
+func (e *Engine) PauseExecution(taskID string, cause error) {
+	e.paused.Store(taskID, true)
+	if e.monitor != nil {
+		e.monitor.PauseTask(taskID)
+	}
+	e.cancelExec(taskID, cause)
+}
+
 // Pause stops a task: marks it paused AND cancels any in-flight planner/worker run
 // for it (a long worker.Execute would otherwise keep going until it finishes).
 func (e *Engine) Pause(taskID string, cause error) {
@@ -302,7 +315,8 @@ func (e *Engine) registerTaskRoutines(parent context.Context, taskID string, cou
 
 // setTaskWorkerCount records the worker-loop count captured by Run. The planner
 // cap uses this snapshot rather than the global setting, so changing workers does
-// not resize a running task's frontier.
+// not resize a running task's frontier. TaskWorkerCount applies the task's live
+// ProgramProfile limit on top of this count.
 func (e *Engine) setTaskWorkerCount(taskID string, count int) {
 	e.runtimeMu.Lock()
 	defer e.runtimeMu.Unlock()
@@ -311,15 +325,29 @@ func (e *Engine) setTaskWorkerCount(taskID string, count int) {
 	}
 }
 
-// TaskWorkerCount returns the worker-loop count captured for a running task.
-// Zero means the task has not started yet.
+// TaskWorkerCount returns the effective worker-loop count for a running task,
+// after the task's current ProgramProfile max_concurrency. Zero means the task
+// has not started yet. The profile is read live so a policy edit both lowers and
+// raises the effective concurrency without restarting the task.
 func (e *Engine) TaskWorkerCount(taskID string) int {
 	e.runtimeMu.Lock()
-	defer e.runtimeMu.Unlock()
+	count := 0
 	if rt := e.runtimes[taskID]; rt != nil {
-		return rt.workerCount
+		count = rt.workerCount
 	}
-	return 0
+	e.runtimeMu.Unlock()
+	if count <= 0 || e.m == nil {
+		return count
+	}
+	t, ok := e.m.Task(taskID)
+	if !ok || t == nil {
+		return count
+	}
+	snap := t.lifecycleSnapshot()
+	if limit := db.ProgramWorkerLimit(snap.ProgramProfile, count); limit < count {
+		return limit
+	}
+	return count
 }
 
 func runTaskRoutine(rt *taskRuntime, fn func(context.Context)) {
@@ -1112,7 +1140,18 @@ func (e *Engine) ReadyFor(t *Task) bool {
 // but no-op until an LLM is configured (so a task created while idle picks up
 // automatically once LLM is set from the UI).
 func (e *Engine) Run(ctx context.Context, t *Task) {
+	if t == nil {
+		return
+	}
+	if snap := t.lifecycleSnapshot(); snap.EmergencyStopped {
+		log.Printf("[task %s] emergency stop active; refusing to start planner/worker loops", t.ID)
+		return
+	}
 	workers := e.m.Workers()
+	// Worker goroutines are started at the global count and the task's live
+	// ProgramProfile limit is enforced per claim in workerLoop. Starting every
+	// loop (instead of clamping the group here) is what lets a raised
+	// max_concurrency take effect without restarting the task.
 	e.deleteMu.RLock()
 	if e.IsDeleting(t.ID) {
 		e.deleteMu.RUnlock()
@@ -1131,9 +1170,10 @@ func (e *Engine) Run(ctx context.Context, t *Task) {
 		t.AcquireWakeLock()
 	}
 	runTaskRoutine(rt, func(loopCtx context.Context) { e.plannerLoop(loopCtx, t) })
-	for i := 0; i < workers; i++ {
+	for i := range workers {
 		name := fmt.Sprintf("work#%d", i+1)
-		runTaskRoutine(rt, func(loopCtx context.Context) { e.workerLoop(loopCtx, t, name) })
+		slot := i + 1
+		runTaskRoutine(rt, func(loopCtx context.Context) { e.workerLoop(loopCtx, t, name, slot) })
 	}
 	e.startDeadlineCoordinator(ctx, t) // 任务级超时定时器(仅 timeout>0;去重)
 	// 仅在「完全没有活动意图(open+running)」时才 kick 首轮规划。带种子意图的任务:种子已
@@ -1310,6 +1350,10 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 			if err := e.m.SetTaskStatusWithReason(t.ID, "done", finishReason); err != nil {
 				log.Printf("[planner] task %s 标记完成保存失败: %v", t.ID, err)
 			}
+			e.emitActivity(t, db.Activity{Worker: "scheduler", Kind: "scheduler_decision",
+				Summary: "调度决策：收尾（" + finishReason + "）",
+				Detail:  "planner 判定任务结束：" + firstLine(reason, 500),
+			})
 			e.cancelExec(t.ID, agent.AbortGoalMet)
 		default:
 			log.Printf("[planner] task %s 规划完成", t.ID)
@@ -1335,7 +1379,7 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 	}
 }
 
-func (e *Engine) workerLoop(ctx context.Context, t *Task, name string) {
+func (e *Engine) workerLoop(ctx context.Context, t *Task, name string, slot int) {
 	for {
 		select {
 		case <-ctx.Done():
@@ -1344,6 +1388,14 @@ func (e *Engine) workerLoop(ctx context.Context, t *Task, name string) {
 		}
 		if e.monitor != nil {
 			e.monitor.HeartbeatTask(t.ID)
+		}
+		if limit := e.TaskWorkerCount(t.ID); limit > 0 && slot > limit {
+			// max_concurrency was lowered after this loop started. Stay alive so a
+			// later raise can use the slot again, but claim nothing meanwhile.
+			if sleepCtx(ctx, 500*time.Millisecond) {
+				return
+			}
+			continue
 		}
 		_, worker := e.snapshotFor(t)
 		if worker == nil {
@@ -1517,30 +1569,25 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 			e.monitor.SetProviderError(runID, kind)
 		}
 	}
-	// model_error 收场 → 额外重跑几次（退避后再试）。仅在意图仍属本 work、任务
-	// 未暂停/未终止/未取消【且未进入收尾】时重试；否则让位给对应分支处理(收尾期不
-	// 再重试,避免退避挤占其他 worker 的优雅收尾窗口)。
+	// model_error 收场 → 把意图放回 frontier，等待退避后再由任意 worker 领取。
+	// 退避期间不占用当前 worker 槽位；意图保持 open，Frontier 通过 retry_unix
+	// 隐藏尚未到期的条目。重试次数写入 payload，跨进程/重启仍然生效。
 	maxRetries, retryBackoff := e.modelErrorRetryPolicy()
-	for attempt := 1; attempt <= maxRetries &&
+	retryAttempt := intentRetryAttempt(intent)
+	if !humanHandoff && retryAttempt < maxRetries &&
 		retryableWorkerModelError(reason, err) &&
-		workCtx.Err() == nil && ectx.Err() == nil && !e.IsPaused(t.ID) && !e.isSettling(t.ID); attempt++ {
-		log.Printf("[worker %s] task %s 意图 #%d model_error 收场，%v 后重试 (%d/%d)",
-			name, t.ID, intent.ID, retryBackoff, attempt, maxRetries)
-		if sleepCtx(workCtx, retryBackoff) {
-			break // 退避期间被取消（终止/暂停）→ 交给下方分支处理
-		}
-		if e.monitor != nil {
-			e.monitor.Phase(runID, db.WorkerRunPhaseLLM, "")
-		}
-		e.BeginLLMCall(t.ID)
-		if hasChatMessage {
-			reason, wrote, err = worker.ExecuteWithMessage(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, emit, e.m.enrich, t.NotifyFinding, requestID, message)
-		} else {
-			reason, wrote, err = worker.Execute(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, emit, e.m.enrich, t.NotifyFinding)
-		}
-		e.EndLLMCall(t.ID)
-		if wrote.HumanNeeded {
-			humanHandoff = true
+		workCtx.Err() == nil && ectx.Err() == nil && !e.IsPaused(t.ID) && !e.isSettling(t.ID) {
+		retryAt := time.Now().Add(retryBackoff)
+		scheduled, scheduleErr := t.Store.ScheduleIntentRetry(intent.ID, retryAt, retryAttempt+1)
+		if scheduleErr != nil {
+			log.Printf("[worker %s] task %s 意图 #%d 安排重试失败: %v", name, t.ID, intent.ID, scheduleErr)
+		} else if scheduled {
+			log.Printf("[worker %s] task %s 意图 #%d model_error，%v 后重试 (%d/%d)，已释放 worker 槽位",
+				name, t.ID, intent.ID, retryBackoff, retryAttempt+1, maxRetries)
+			if _, completeWork := e.detachWork(intent.ID); completeWork != nil {
+				completeWork(nil)
+			}
+			return true
 		}
 	}
 	// The worker returned; checkpointing, candidate reconciliation and the terminal
@@ -1597,9 +1644,14 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		if err := transitionIntentState(t.Store, intent.ID, "running", resolveIntentState(reason, err, wrote)); err != nil {
 			log.Printf("[worker %s] task %s 意图 #%d 挂起落库失败: %v", name, t.ID, intent.ID, err)
 		} else {
+			if err := t.Store.UpdateIntentPayloadFields(intent.ID, map[string]any{
+				"scheduler_decision": schedulerDecision("human_review", "need_human handoff", e.dependencyNow()),
+			}); err != nil {
+				log.Printf("[worker %s] task %s 意图 #%d 写入人工交接调度决策失败: %v", name, t.ID, intent.ID, err)
+			}
 			e.emitActivity(t, db.Activity{
-				NodeID: &intent.ID, Worker: "system", Kind: "text",
-				Summary: fmt.Sprintf("意图 #%d 主动挂起：等待人工介入", intent.ID),
+				NodeID: &intent.ID, Worker: "scheduler", Kind: "scheduler_decision",
+				Summary: fmt.Sprintf("调度决策：意图 #%d 等待人工", intent.ID),
 				Detail: "Worker 已写回 need_human 事实，本次运行由 " + checkpointReason +
 					" 结束；意图保留为 paused，人工在会话里接手即可继续。",
 			})
@@ -1920,12 +1972,96 @@ func sleepCtx(ctx context.Context, d time.Duration) (done bool) {
 	}
 }
 
+// schedulerDecision records why the engine claimed or deferred an intent. It is
+// planning evidence, not a timeout: a later wake can supersede it.
+func schedulerDecision(choice, reason string, now time.Time) map[string]any {
+	decision := map[string]any{"choice": choice, "at": now.UTC().Format(time.RFC3339)}
+	if strings.TrimSpace(reason) != "" {
+		decision["reason"] = reason
+	}
+	return decision
+}
+
+func intentRetryAttempt(n *db.Node) int {
+	if n == nil {
+		return 0
+	}
+	var payload struct {
+		RetryAttempts int `json:"retry_attempts"`
+	}
+	_ = json.Unmarshal(n.Payload, &payload)
+	return payload.RetryAttempts
+}
+
 func (e *Engine) claimNext(t *Task, name string) *db.Node {
-	fr, _ := t.Store.Frontier(20)
+	fr, _ := t.Store.FrontierForClaim(20)
+	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
 	for _, in := range fr {
+		if len(intentDependencyGroups(in.Payload)) > 0 {
+			status, err := e.evaluateIntentDependencies(taskID, in.Payload)
+			if err != nil {
+				log.Printf("[worker %s] 任务 %s 意图 #%d 依赖评估失败，暂不领取：%v", name, t.ID, in.ID, err)
+				continue
+			}
+			if status.State != db.IntentDependencyReady {
+				waitUntil := e.dependencyNow().Add(15 * time.Second).Unix()
+				if err := t.Store.UpdateIntentPayloadFields(in.ID, map[string]any{
+					"dependency_status":          status,
+					"dependency_checked_at":      status.CheckedAt,
+					"dependency_wait_until_unix": waitUntil,
+					"scheduler_decision":         schedulerDecision("wait", status.Reason, e.dependencyNow()),
+				}); err != nil {
+					log.Printf("[worker %s] 任务 %s 意图 #%d 写入依赖等待失败：%v", name, t.ID, in.ID, err)
+				}
+				continue
+			}
+			if err := t.Store.UpdateIntentPayloadFields(in.ID, map[string]any{
+				"dependency_status":          map[string]any{},
+				"dependency_checked_at":      status.CheckedAt,
+				"dependency_wait_until_unix": 0,
+				"scheduler_decision":         schedulerDecision("continue", "dependencies_ready", e.dependencyNow()),
+			}); err != nil {
+				log.Printf("[worker %s] 任务 %s 意图 #%d 清除依赖等待失败：%v", name, t.ID, in.ID, err)
+			}
+		}
 		if ok, _ := t.Store.ClaimIntent(in.ID, name); ok {
+			if err := t.Store.UpdateIntentPayloadFields(in.ID, map[string]any{
+				"scheduler_decision": schedulerDecision("continue", "frontier_claim", e.dependencyNow()),
+			}); err != nil {
+				log.Printf("[worker %s] 任务 %s 意图 #%d 写入调度决定失败：%v", name, t.ID, in.ID, err)
+			}
 			return in
 		}
 	}
 	return nil
+}
+
+// evaluateIntentDependencies resolves the intent's declared groups against the
+// task ledgers. Dependencies without a usable database are not evaluated as
+// satisfied: the scheduler leaves the intent queued.
+func (e *Engine) evaluateIntentDependencies(taskID int64, payload json.RawMessage) (db.IntentDependencyStatus, error) {
+	if e == nil || e.m == nil || e.m.pg == nil {
+		return db.IntentDependencyStatus{}, errors.New("database unavailable")
+	}
+	if taskID <= 0 {
+		return db.IntentDependencyStatus{}, errors.New("task id unavailable")
+	}
+	return agent.EvaluateIntentDependencies(e.m.pg, taskID, payload, e.dependencyNow())
+}
+
+func (e *Engine) dependencyNow() time.Time {
+	if e != nil && e.now != nil {
+		return e.now()
+	}
+	return time.Now()
+}
+
+func intentDependencyGroups(payload json.RawMessage) []db.IntentDependencyGroup {
+	var p struct {
+		DependsOn []db.IntentDependencyGroup `json:"depends_on"`
+	}
+	if len(payload) == 0 || json.Unmarshal(payload, &p) != nil {
+		return nil
+	}
+	return p.DependsOn
 }

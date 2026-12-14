@@ -255,7 +255,7 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool, m *Manager) {
 		// and therefore never includes ToolSet-backed domain tools. Per-task instances
 		// in the base always win: inList is built from the original incoming list so a
 		// worker's own upsert_asset is never shadowed by the server-level registry copy.
-		if len(domainReg) > 0 {
+		if len(domainReg) > 0 && runInfo.TaskID > 0 {
 			inList := make(map[string]bool, len(tools))
 			for _, t := range tools {
 				inList[t.Name()] = true
@@ -337,16 +337,17 @@ func wireHTTPConfigFor(m *Manager) {
 	agent.HTTPConfigFor = func(ctx context.Context) agent.HTTPRequestConfig {
 		ri := agent.RunInfoFrom(ctx)
 		cfg := agent.HTTPRequestConfig{
-			Proxy:       traffic.ProxyURLWithTag(m.ProxyAddr(), ri.TaskID, ri.IntentID),
-			CACert:      m.ProxyCACert(),
-			Egress:      m.egressGuard,
-			AuthLimiter: m.authLimiter,
-			RawRecorder: m.rawTrafficRecorder(),
-			Credentials: m.credService(),
-			OnResponse:  m.httpResponseRecorder(ri.TaskID),
-			WorkDir:     m.dir,
-			OnExfil:     m.httpExfilRecorder(ri.TaskID),
-			Defenses:    m.serviceDefenses,
+			RequireEgress: true,
+			Proxy:         traffic.ProxyURLWithTag(m.ProxyAddr(), ri.TaskID, ri.IntentID),
+			CACert:        m.ProxyCACert(),
+			Egress:        m.egressGuard,
+			AuthLimiter:   m.authLimiter,
+			RawRecorder:   m.rawTrafficRecorder(),
+			Credentials:   m.credService(),
+			OnResponse:    m.httpResponseRecorder(ri.TaskID),
+			WorkDir:       m.dir,
+			OnExfil:       m.httpExfilRecorder(ri.TaskID),
+			Defenses:      m.serviceDefenses,
 		}
 		if ri.TaskID > 0 {
 			taskDir := filepath.Join(m.dir, "tasks", strconv.FormatInt(ri.TaskID, 10))
@@ -418,6 +419,10 @@ func buildDomainRegWithManager(m *Manager) map[string]actool.CoreTool {
 	serverTS.SetCredentialService(m.credService())
 	serverTS.SetCredentialAttemptLimit(m.credentialPolicy.MaxAttemptsPerTarget)
 	serverTS.SetFootholdStore(m.footholdStore())
+	serverTS.SetLedgerStore(m.pg)
+	serverTS.SetChannelStore(m.pg)
+	serverTS.SetProgressStore(m.pg)
+	serverTS.SetApplicationModelStore(m.pg)
 	serverTS.SetServiceDefenses(m.serviceDefenses)
 	reg := make(map[string]actool.CoreTool)
 	for _, t := range serverTS.AllDomainTools() {

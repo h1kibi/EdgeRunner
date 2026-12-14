@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -64,28 +63,16 @@ func assetClosureHosts(a *db.Asset) []string {
 	return out
 }
 
-// normalizeClosureTargetHost drops an optional port. net.SplitHostPort handles
-// bracketed IPv6 correctly; a bare IPv6 or domain is left as-is.
+// normalizeClosureTargetHost drops an optional port. Target closures and
+// observation contexts share this form so both sides compare the same key.
 func normalizeClosureTargetHost(raw string) string {
-	host := strings.TrimSpace(raw)
-	if host == "" {
-		return ""
-	}
-	if value, _, err := net.SplitHostPort(host); err == nil {
-		return strings.Trim(value, "[]")
-	}
-	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
-		if ip := net.ParseIP(strings.Trim(host, "[]")); ip != nil {
-			return ip.String()
-		}
-	}
-	return host
+	return db.NormalizeObservationTarget(raw)
 }
 
 func IsHighValueProgress(event string) bool {
 	switch event {
 	case "validated_weakness", "credential_obtained", "auth_ok", "privilege_change",
-		"lateral_progress", "objective_milestone", "finding_written":
+		"lateral_progress", "objective_milestone", "finding_written", "cleanup_completed":
 		return true
 	default:
 		return false
@@ -94,6 +81,131 @@ func IsHighValueProgress(event string) bool {
 
 func factTypeList() string {
 	return strings.Join(db.FactTypes, "、")
+}
+
+const maxObservationContextRunes = 512
+
+// observationContextMap keeps the conditions that can invalidate a judgment.
+// Empty fields are omitted so an old observation without a condition is not
+// accidentally matched by a new selector. Target is stored in the closure host
+// form and a pivot instance in the canonical session form, so later selectors
+// compare the same values the writer saw.
+func (t *ToolSet) observationContextMap(it factItem) (map[string]any, error) {
+	values := []struct {
+		name  string
+		value string
+	}{
+		{"target", it.TargetHost},
+		{"object", it.Object},
+		{"identity", it.Identity},
+		{"channel", it.Channel},
+		{"instance", it.Instance},
+		{"action", it.Action},
+		{"result", it.Result},
+		{"result_kind", it.ResultKind},
+	}
+	out := map[string]any{}
+	for _, value := range values {
+		text := strings.TrimSpace(value.value)
+		if text == "" {
+			continue
+		}
+		switch value.name {
+		case "target":
+			text = db.NormalizeObservationTarget(text)
+		case "instance":
+			text = t.canonicalObservationInstance(text)
+		case "channel":
+			text = strings.ToLower(text)
+		case "result_kind":
+			normalized, ok := db.NormalizeObservationResultKind(text)
+			if !ok {
+				return nil, fmt.Errorf("observation_context.result_kind 只能是 %s", strings.Join(db.ObservationResultKinds, "、"))
+			}
+			text = normalized
+		}
+		if text == "" {
+			continue
+		}
+		if len([]rune(text)) > maxObservationContextRunes {
+			return nil, fmt.Errorf("observation_context.%s 超过 %d 个字符", value.name, maxObservationContextRunes)
+		}
+		out[value.name] = text
+	}
+	return out, nil
+}
+
+// canonicalObservationInstance binds a pivot-scoped observation to the exact live
+// session. record_fact accepts pivot:<name>@<epoch>, pivot:<name>, or the bare
+// session name; the last two are completed with the live epoch so a later session
+// with the same name stays a different instance. An explicit other epoch, or a
+// value that names no live session, is stored as written.
+func (t *ToolSet) canonicalObservationInstance(raw string) string {
+	value := strings.TrimSpace(raw)
+	if value == "" || t == nil || t.pivots == nil {
+		return value
+	}
+	name := value
+	if strings.HasPrefix(name, "pivot:") {
+		name = strings.TrimSpace(name[len("pivot:"):])
+	}
+	epoch := int64(0)
+	if i := strings.LastIndexByte(name, '@'); i >= 0 {
+		parsed, err := strconv.ParseInt(strings.TrimSpace(name[i+1:]), 10, 64)
+		if err != nil || parsed <= 0 {
+			return value
+		}
+		epoch = parsed
+		name = strings.TrimSpace(name[:i])
+	}
+	if name == "" {
+		return value
+	}
+	sess, ok := t.pivots.Get(name)
+	if !ok || sess == nil || sess.StartedAt.UnixNano() <= 0 {
+		return value
+	}
+	live := sess.StartedAt.UnixNano()
+	if epoch > 0 && epoch != live {
+		return value
+	}
+	return db.PivotObservationInstance(name, live)
+}
+
+// validateInvalidationIDs ensures invalidates_ids can only point at a judgment
+// this task may revise: a local fact or finding, not the task root, a checkpoint,
+// or an inherited read-only node.
+func (t *ToolSet) validateInvalidationIDs(ids []int64) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	if t.ts == nil {
+		return fmt.Errorf("invalidates_ids 需要任务探索图")
+	}
+	nodes, err := t.ts.NodesByIDs(ids)
+	if err != nil {
+		return err
+	}
+	byID := make(map[int64]*db.Node, len(nodes))
+	for _, n := range nodes {
+		byID[n.ID] = n
+	}
+	for _, id := range ids {
+		n := byID[id]
+		if n == nil {
+			return fmt.Errorf("invalidates_ids 中的 %d 不属于本任务", id)
+		}
+		if n.Inherited {
+			return fmt.Errorf("invalidates_ids 中的 %d 是关联任务的只读节点", id)
+		}
+		if n.Kind != db.KindFact && n.Kind != db.KindFinding {
+			return fmt.Errorf("invalidates_ids 中的 %d 不是事实或漏洞", id)
+		}
+		if n.Kind == db.KindFact && (n.State == db.StateOrigin || n.FactType() == db.FactTypeCheckpoint) {
+			return fmt.Errorf("invalidates_ids 中的 %d 是任务根或 checkpoint，不能标记失效", id)
+		}
+	}
+	return nil
 }
 
 // normalizeFactInput validates the information semantics and returns the payload
@@ -270,6 +382,19 @@ func (t *ToolSet) normalizeFactInput(ctx context.Context, it factItem, defaultIn
 	if inheritancePolicy != "" && !db.ValidInheritancePolicies[inheritancePolicy] {
 		return nil, 0, fmt.Errorf("不支持的 inheritance_policy %q；可用 auto/inheritable/local_only", it.InheritancePolicy)
 	}
+	observationContext, err := t.observationContextMap(it)
+	if err != nil {
+		return nil, 0, err
+	}
+	invalidates := pidList(it.InvalidatesIDs)
+	if len(invalidates) > 0 {
+		if len(invalidates) > 50 {
+			return nil, 0, fmt.Errorf("invalidates_ids 最多 50 个节点")
+		}
+		if err := t.validateInvalidationIDs(invalidates); err != nil {
+			return nil, 0, err
+		}
+	}
 
 	payload := map[string]any{"fact_type": factType, "summary": it.Summary}
 	if it.Detail != "" {
@@ -309,6 +434,12 @@ func (t *ToolSet) normalizeFactInput(ctx context.Context, it factItem, defaultIn
 	if validUntil != "" {
 		payload["valid_until"] = validUntil
 	}
+	if len(observationContext) > 0 {
+		payload["observation_context"] = observationContext
+	}
+	if len(invalidates) > 0 {
+		payload["invalidates_ids"] = invalidates
+	}
 	if sensitivity != "" {
 		payload["sensitivity"] = sensitivity
 	}
@@ -338,7 +469,7 @@ func (t *ToolSet) normalizeFactInput(ctx context.Context, it factItem, defaultIn
 
 	switch factType {
 	case db.FactTypeObservation:
-		if len(sourceIDs) == 0 && len(evidenceRefs) == 0 {
+		if !it.System && len(sourceIDs) == 0 && len(evidenceRefs) == 0 {
 			return nil, 0, fmt.Errorf("observation 必须带 source_activity_ids 或 evidence_refs（traffic:<id>/artifact:<path>）；模型文字本身不能作为观察来源")
 		}
 	case db.FactTypeClaim:
@@ -435,6 +566,12 @@ func FindingTriageState(n *db.Node) string {
 func (t *ToolSet) validateIntentAnchor(n *db.Node) error {
 	if n == nil {
 		return fmt.Errorf("节点不存在")
+	}
+	if state, reason, _ := db.ReviewState(n); state == db.ObservationReviewNeedsReview {
+		if strings.TrimSpace(reason) == "" {
+			reason = "存在未处理的复核标记"
+		}
+		return fmt.Errorf("节点 #%d 处于待复核状态（%s），不能作为意图锚点", n.ID, reason)
 	}
 	if n.Kind == db.KindFinding {
 		if n.State != "confirmed" {
@@ -781,4 +918,13 @@ func staleTriageVersion(n *db.Node) string {
 
 func itoa64(n int64) string {
 	return strconv.FormatInt(n, 10)
+}
+
+// joinInt64s renders an id list for compact tool output.
+func joinInt64s(ids []int64) string {
+	parts := make([]string, len(ids))
+	for i, id := range ids {
+		parts[i] = strconv.FormatInt(id, 10)
+	}
+	return strings.Join(parts, ",")
 }

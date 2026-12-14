@@ -169,6 +169,8 @@ func auditFor(ctx context.Context, dec Decision, input []byte, status string) *d
 		a = db.InterceptAudit{Correlation: "unavailable", InputDigest: digestInput(input), CapturedAt: time.Now().UTC()}
 	}
 	a.InitialAction, a.InitialReason = dec.Action, dec.Message
+	a.ApprovalTimeoutEnabled, a.ApprovalTimeoutSeconds, a.ApprovalTimeoutAction =
+		dec.TimeoutEnabled, dec.TimeoutSeconds, dec.TimeoutAction
 	a.ModelFallback = dec.ModelFallback
 	a.ModelInput, a.ModelInputDigest = dec.ModelInput, dec.ModelInputDigest
 	a.RuleName, a.ConfigDigest, a.ProfileID = dec.RuleName, dec.ConfigDigest, dec.ProfileID

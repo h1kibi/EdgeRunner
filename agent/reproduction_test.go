@@ -152,7 +152,7 @@ func TestReportFindingPersistsStructuredReproduction(t *testing.T) {
 	}
 }
 
-func TestReportFindingWithoutStepsStoresIncomplete(t *testing.T) {
+func TestReportFindingWithoutStepsIgnoresUnrelatedActivity(t *testing.T) {
 	d := testDB(t)
 	defer d.Close()
 	task, err := d.CreateTask("incomplete reproduction", "fixture", nil, 0, 0)
@@ -162,6 +162,14 @@ func TestReportFindingWithoutStepsStoresIncomplete(t *testing.T) {
 	defer d.DeleteTask(task.ID)
 	ts := NewToolSet(d.Exploration(task.ExplorationID), "worker")
 	ts.SetTaskID(task.ID)
+	for _, activity := range []db.Activity{
+		{Worker: "worker", Kind: "tool_use", Tool: "http_request", ToolUseID: "health-check", Summary: "GET /health"},
+		{Worker: "worker", Kind: "tool_result", Tool: "http_request", ToolUseID: "health-check", Summary: "HTTP200 OK"},
+	} {
+		if _, err := ts.ts.AppendActivity(activity); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	recorded, payload := callReportFinding(t, ts, `{
 		"vulnclass":"RCE","severity":"critical",
@@ -177,6 +185,46 @@ func TestReportFindingWithoutStepsStoresIncomplete(t *testing.T) {
 	}
 	if payload["reproduction_status"] != db.ReproductionIncomplete {
 		t.Fatalf("payload reproduction_status = %v", payload["reproduction_status"])
+	}
+}
+
+func TestReportFindingRequiresReproductionForRealEngagement(t *testing.T) {
+	d := testDB(t)
+	defer d.Close()
+	task, err := d.CreateTask("real engagement reproduction", "fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(task.ID)
+	ts := NewToolSet(d.Exploration(task.ExplorationID), "worker")
+	ts.SetTaskID(task.ID)
+	ts.SetEngagement(TaskEngagement{Type: db.EngagementSRC, RequireReproduction: true})
+	res, err := ts.addFinding().Call(t.Context(), json.RawMessage(`{"vulnclass":"IDOR","severity":"high","summary":"user A reads user B order","evidence":"GET /api/orders/2 returned order B with email and phone"}`), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.IsError || !strings.Contains(res.Flatten(), "可复现步骤") {
+		t.Fatalf("real engagement accepted high finding without reproduction: %s", res.Flatten())
+	}
+}
+
+func TestReportFindingRequiresReproductionForBenchmark(t *testing.T) {
+	d := testDB(t)
+	defer d.Close()
+	task, err := d.CreateTask("benchmark reproduction", "fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(task.ID)
+	ts := NewToolSet(d.Exploration(task.ExplorationID), "worker")
+	ts.SetTaskID(task.ID)
+	ts.SetEngagement(TaskEngagement{Type: db.EngagementBenchmark, RequireReproduction: true})
+	res, err := ts.addFinding().Call(t.Context(), json.RawMessage(`{"vulnclass":"RCE","severity":"critical","summary":"flag path","evidence":"命令执行返回 uid=0，flag 已读取"}`), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.IsError || !strings.Contains(res.Flatten(), "可复现步骤") {
+		t.Fatalf("benchmark accepted critical finding without reproduction: %s", res.Flatten())
 	}
 }
 

@@ -179,8 +179,9 @@ type Traffic struct {
 	wsl *wslBridge
 	// upstream is the global egress proxy every captured request is forwarded
 	// through (nil = dial targets directly). Both the intercepted and the
-	// transparent-passthrough paths honor it (go-mitmproxy's getUpstreamConn),
-	// so no host escapes it. Hot-swappable at runtime via SetUpstreamProxy.
+	// transparent-passthrough paths honor it (go-mitmproxy's getUpstreamConn).
+	// The target address is pinned locally before the proxy request is built.
+	// Hot-swappable at runtime via SetUpstreamProxy.
 	upstream atomic.Pointer[url.URL]
 	// defenseMu guards the optional defense observer installed by the server.
 	defenseMu sync.RWMutex
@@ -195,6 +196,17 @@ type Traffic struct {
 	// dialer, but nothing reaches the target through this proxy without passing
 	// here. nil = no gate.
 	egressGate atomic.Pointer[EgressGateFunc]
+	// egressDial, when set, resolves and authorizes the address of every direct
+	// upstream dial and returns the literal address to connect. It runs after the
+	// gate, immediately before the TCP dial, because only there are the actual
+	// addresses (and any DNS change since the request was admitted) known.
+	egressDial atomic.Pointer[EgressDialFunc]
+	// egressPin, when set, re-checks the target address of an already-open
+	// connection before another request is sent over it. An HTTPS tunnel opened
+	// under one policy can be reused after a rule or DNS change; the request gate
+	// sees only the name, so it cannot tell which address the tunnel still points
+	// at without this check.
+	egressPin atomic.Pointer[EgressPinFunc]
 	// blocked counts requests the gate refused (diagnostics/tests).
 	blocked atomic.Int64
 	// verifyUpstream, when set, makes the proxy verify target certificates. Off by
@@ -248,6 +260,34 @@ func (t *Traffic) Recording() bool {
 // agent. Implementations must be concurrency-safe.
 type EgressGateFunc func(taskID int64, host string, req *http.Request) (allowed bool, reason string)
 
+// EgressDialFunc decides one actual upstream TCP dial. host is the name or
+// literal address taken from the address about to be connected (not the request
+// URL), and rawURL is the full request URL except for CONNECT, which cannot
+// carry a path yet. allowed=false refuses the dial before the TCP handshake; the
+// returned IP is the address the connection must use, so a second DNS answer
+// between the decision and the dial cannot redirect it. Implementations must be
+// concurrency-safe and must not pace: one call is one connection, not one
+// request.
+type EgressDialFunc func(ctx context.Context, taskID int64, host string, port int, rawURL string) (ip net.IP, allowed bool, reason string)
+
+// EgressPinFunc decides whether an already-open target connection may carry
+// another request. ip is the address that connection actually reaches (the
+// pinned target, not the operator's proxy endpoint); host and rawURL are the
+// request's. It runs on each request inside a reused tunnel, after the request
+// gate, so a policy or rule change applies to the connection's real destination
+// instead of only to the name it was opened for.
+type EgressPinFunc func(ctx context.Context, taskID int64, host string, port int, rawURL string, ip net.IP) (allowed bool, reason string)
+
+// EgressDialRefusedError reports that the per-dial decision refused the address.
+type EgressDialRefusedError struct{ Reason string }
+
+func (e *EgressDialRefusedError) Error() string { return "egress blocked: " + e.Reason }
+
+// pinnedDialer is the connect boundary for proxy-side upstream dials when the
+// per-dial hook is installed. The timeouts match net/http's default transport
+// dialer, which the separate plaintext client would otherwise have used.
+var pinnedDialer = &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+
 // DefenseHook observes requests that reach the recording proxy, including Bash
 // curl and other tools that bypass http_request. It is optional: nil keeps the
 // proxy as a pure recorder.
@@ -295,6 +335,140 @@ func (t *Traffic) SetEgressGate(fn EgressGateFunc) {
 		return
 	}
 	t.egressGate.Store(&fn)
+}
+
+// SetEgressDial installs the per-dial address check. nil removes it, after which
+// direct dials use the platform resolver unchanged.
+func (t *Traffic) SetEgressDial(fn EgressDialFunc) {
+	if fn == nil {
+		t.egressDial.Store(nil)
+		return
+	}
+	t.egressDial.Store(&fn)
+}
+
+// SetEgressPin installs the reused-connection address check. nil removes it.
+func (t *Traffic) SetEgressPin(fn EgressPinFunc) {
+	if fn == nil {
+		t.egressPin.Store(nil)
+		return
+	}
+	t.egressPin.Store(&fn)
+}
+
+// pinUpstream fixes the address placed in an upstream proxy request. The proxy
+// resolves the name it is given, so handing it a hostname leaves the actual
+// address outside the host's control. The target is resolved and authorized
+// locally through egressDial, and the literal address is what the proxy receives;
+// the outer TLS handshake still uses the original name, so the target's
+// certificate and virtual host are unchanged. Returns ok=false when this request
+// does not use the global upstream proxy (direct dials and pivot listeners).
+func (t *Traffic) pinUpstream(ctx context.Context, req *http.Request, addr string) (string, bool, error) {
+	if t == nil || t.upstream.Load() == nil || req == nil {
+		return "", false, nil
+	}
+	if tag := t.tagForRequest(req); tag.PivotIndex > 0 {
+		return "", false, nil
+	}
+	host, portText, err := net.SplitHostPort(addr)
+	if err != nil || host == "" {
+		return "", false, &EgressDialRefusedError{Reason: "上游代理目标地址无效 " + addr}
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil || port < 1 || port > 65535 {
+		return "", false, &EgressDialRefusedError{Reason: "上游代理目标端口无效 " + portText}
+	}
+	check := t.egressDial.Load()
+	if check == nil {
+		// Without the per-dial check the host cannot verify the address the
+		// upstream proxy will resolve. A literal target is already fixed; a name
+		// would be resolved beyond this process, so it is refused.
+		if net.ParseIP(host) != nil {
+			return addr, true, nil
+		}
+		return "", false, &EgressDialRefusedError{Reason: "上游代理会自行解析目标域名，但未配置拨号核验，已拒绝 " + host}
+	}
+	rawURL := ""
+	if req.Method != http.MethodConnect && req.URL != nil && req.URL.Host != "" {
+		rawURL = req.URL.String()
+	}
+	tag := t.tagForRequest(req)
+	ip, allowed, reason := (*check)(ctx, tag.TaskID, host, port, rawURL)
+	if !allowed {
+		if reason == "" {
+			reason = "该目标地址不在本任务允许测试的资产范围内"
+		}
+		return "", false, &EgressDialRefusedError{Reason: reason}
+	}
+	if ip == nil {
+		return "", false, &EgressDialRefusedError{Reason: "出站检查未返回可拨号地址 " + host}
+	}
+	return net.JoinHostPort(ip.String(), portText), true, nil
+}
+
+// dialUpstream is the go-mitmproxy DialUpstream hook. It only judges target
+// dials. When the request is routed to a pivot, the address being dialed is that
+// pivot's local listener, not the target: it carries an authorized literal
+// address and is dialed as-is. When the operator's global upstream proxy is
+// configured, every target dial is opened by GetProxyConn from an address
+// pinUpstream already resolved and authorized, so a target dial arriving here is
+// refused rather than dialed from the host. In every other case the address about
+// to be connected is resolved, checked against the current rules and policy, and
+// pinned to the IP this function returns.
+func (t *Traffic) dialUpstream(ctx context.Context, req *http.Request, addr string) (net.Conn, error) {
+	check := t.egressDial.Load()
+	if check == nil {
+		return pinnedDialer.DialContext(ctx, "tcp", addr)
+	}
+	if t.upstream.Load() != nil {
+		// With a global upstream proxy every forwarded request is dialed by
+		// GetProxyConn after pinUpstream replaced the target with an authorized
+		// literal address, and the proxy endpoint itself is dialed by that helper,
+		// not here. A target dial reaching this hook while the upstream proxy is
+		// configured would connect from the host directly: no pin, no source-address
+		// masking. Refusing keeps that path closed even if a request is routed past
+		// the pin (the separate per-request client, a rewritten URL, an upstream
+		// proxy enabled between admission and the dial).
+		return nil, &EgressDialRefusedError{Reason: "全局上游代理已启用，但该连接未经目标地址固定，已拒绝直连"}
+	}
+	if req == nil {
+		// Without the inbound request this dial cannot be attributed to a task.
+		// Refusing keeps an unattributed direct connection from slipping past the
+		// policy instead of dialing it unchecked.
+		return nil, &EgressDialRefusedError{Reason: "无法确定实际拨号对应的请求，已拒绝连接"}
+	}
+	tag := t.tagForRequest(req)
+	if tag.PivotIndex > 0 && t.pivotResolver.Load() != nil {
+		// The pivot's local SOCKS listener: the target address was authorized by
+		// the gate before the tunnel was opened.
+		return pinnedDialer.DialContext(ctx, "tcp", addr)
+	}
+	host, portText, err := net.SplitHostPort(addr)
+	if err != nil || host == "" {
+		return nil, &EgressDialRefusedError{Reason: "无法确定实际拨号地址 " + addr}
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil || port < 1 || port > 65535 {
+		return nil, &EgressDialRefusedError{Reason: "实际拨号端口无效 " + portText}
+	}
+	rawURL := ""
+	if req.Method != http.MethodConnect {
+		if out := egressRequestForRule(req); out != nil && out.URL != nil && out.URL.Host != "" {
+			rawURL = out.URL.String()
+		}
+	}
+	ip, allowed, reason := (*check)(ctx, tag.TaskID, host, port, rawURL)
+	if !allowed {
+		if reason == "" {
+			reason = "该目标地址不在本任务允许测试的资产范围内"
+		}
+		log.Printf("[traffic] 出口拨号拦截 %s:%d: %s", host, port, reason)
+		return nil, &EgressDialRefusedError{Reason: reason}
+	}
+	if ip == nil {
+		return nil, &EgressDialRefusedError{Reason: "出站检查未返回可拨号地址 " + host}
+	}
+	return pinnedDialer.DialContext(ctx, "tcp", net.JoinHostPort(ip.String(), portText))
 }
 
 // BlockedCount reports how many requests the egress gate refused.
@@ -371,12 +545,12 @@ func (t *Traffic) egressDecision(req *http.Request) (allowed bool, reason string
 	return allowed, reason, true
 }
 
-// gateEgress applies the egress gate to one flow. A refusal answers 403 with an
-// explicit platform-governance body (so the agent does not read it as the target's
-// WAF and start evading) and reports true.
+// gateEgress applies the egress gate to one flow, then re-checks the address of
+// an already-open target connection. A refusal answers 403 with an explicit
+// platform-governance body (so the agent does not read it as the target's WAF and
+// start evading) and reports true.
 func (t *Traffic) gateEgress(f *mproxy.Flow) bool {
-	g := t.egressGate.Load()
-	if g == nil || f == nil || f.Request == nil || f.Request.URL == nil {
+	if f == nil || f.Request == nil || f.Request.URL == nil {
 		return false
 	}
 	tag := t.tagFor(f)
@@ -385,10 +559,80 @@ func (t *Traffic) gateEgress(f *mproxy.Flow) bool {
 	if host == "" {
 		host = egressDestinationHost(req)
 	}
-	allowed, reason := (*g)(tag.TaskID, host, req)
+	if g := t.egressGate.Load(); g != nil {
+		if allowed, reason := (*g)(tag.TaskID, host, req); !allowed {
+			return t.refuseFlow(f, reason)
+		}
+	}
+	pin := t.egressPin.Load()
+	if pin == nil && t.egressGate.Load() == nil {
+		return false
+	}
+	connCtx := f.ConnContext
+	if connCtx == nil || connCtx.ServerConn == nil || req == nil || req.Method == http.MethodConnect {
+		return false
+	}
+	serverConn := connCtx.ServerConn
+	requestDest := requestAddress(req)
+	// A TLS tunnel stays bound to the CONNECT authority: the library reuses its
+	// socket for every inner request and only closes/redials on a host change for
+	// plaintext connections. An inner Host that differs from the CONNECT target
+	// would therefore be sent to the CONNECT target's address while the request
+	// gate judged the inner name, so the authorized name and the bytes on the
+	// wire would disagree. Refusing the mismatch keeps them together.
+	if connCtx.ClientConn != nil && connCtx.ClientConn.Tls {
+		if requestDest == "" {
+			return t.refuseFlow(f, "请求未携带可确认的目标地址，已拒绝复用隧道")
+		}
+		if !sameDestination(serverConn.Address, requestDest) {
+			return t.refuseFlow(f, "请求目标 "+requestDest+" 与隧道连接目标 "+serverConn.Address+" 不一致，已拒绝")
+		}
+	} else if !sameDestination(serverConn.Address, requestDest) {
+		// A plaintext connection is dialed again for the new host before the
+		// request is written (see attacker.go), so this request's address is
+		// judged at that dial rather than against the previous socket.
+		return false
+	}
+	if pin == nil || tag.PivotIndex > 0 {
+		return false
+	}
+	// The address is pinned when the connection is opened, and the client can
+	// keep reusing that tunnel. Even with the destination names now in agreement,
+	// a rule or DNS change that forbids the tunnel's address would otherwise
+	// leave it carrying requests, so the literal address is re-checked here.
+	actual := serverConn.TargetAddress()
+	if actual == "" {
+		return false
+	}
+	pHost, pPortText, err := net.SplitHostPort(actual)
+	if err != nil {
+		return t.refuseFlow(f, "无法确认复用连接的实际目标地址")
+	}
+	ip := net.ParseIP(pHost)
+	if ip == nil {
+		return t.refuseFlow(f, "复用连接的目标地址不是已固定的 IP，已拒绝")
+	}
+	port, err := strconv.Atoi(pPortText)
+	if err != nil || port < 1 || port > 65535 {
+		return t.refuseFlow(f, "复用连接的目标端口无效")
+	}
+	rawURL := ""
+	if req != nil && req.Method != http.MethodConnect && req.URL != nil {
+		rawURL = req.URL.String()
+	}
+	ctx := context.Background()
+	if req != nil {
+		ctx = req.Context()
+	}
+	allowed, reason := (*pin)(ctx, tag.TaskID, host, port, rawURL, ip)
 	if allowed {
 		return false
 	}
+	return t.refuseFlow(f, reason)
+}
+
+// refuseFlow writes the platform's block response for one flow.
+func (t *Traffic) refuseFlow(f *mproxy.Flow, reason string) bool {
 	t.blocked.Add(1)
 	if reason == "" {
 		reason = "该目标不在本任务允许测试的资产范围内"
@@ -401,6 +645,35 @@ func (t *Traffic) gateEgress(f *mproxy.Flow) bool {
 	}
 	log.Printf("[traffic] 出口拦截 %s %s: %s", f.Request.Method, f.Request.URL.Host, reason)
 	return true
+}
+
+// requestAddress returns the host:port a request is addressed to, applying the
+// scheme defaults. It lets a reused connection's actual address be compared with
+// the request that is about to use it.
+func requestAddress(req *http.Request) string {
+	if req == nil || req.URL == nil {
+		return ""
+	}
+	host := req.URL.Hostname()
+	if host == "" {
+		return ""
+	}
+	port := req.URL.Port()
+	if port == "" {
+		switch strings.ToLower(req.URL.Scheme) {
+		case "http":
+			port = "80"
+		case "https":
+			port = "443"
+		default:
+			return ""
+		}
+	}
+	return net.JoinHostPort(host, port)
+}
+
+func sameDestination(a, b string) bool {
+	return a != "" && b != "" && strings.EqualFold(a, b)
 }
 
 // Open initializes the traffic tree, blob store and SQLite index under dir.
@@ -459,6 +732,23 @@ func OpenWith(dir, addr string, opts Options) (*Traffic, error) {
 		// verification, at the cost of the pentest targets above.
 		SslInsecure: !opts.VerifyUpstream,
 		CaRootPath:  filepath.Join(dir, "_ca"),
+		// Check and pin every direct target dial. The gate above judges the
+		// request (and its URL); this hook judges the address the TCP connection
+		// is actually opened to, after any DNS lookup, and hands back that literal
+		// address so the connection cannot be redirected by a later answer.
+		DialUpstream: t.dialUpstream,
+		// An upstream proxy resolves the name it receives. Resolve and authorize
+		// the target here first and hand the proxy a literal address, so the
+		// actual connection cannot be chosen by the proxy's DNS.
+		PinUpstream: t.pinUpstream,
+		// The separate per-request client would give an upstream proxy the target
+		// name directly. Route those requests through getUpstreamConn instead, where
+		// PinUpstream supplies the authorized literal address.
+		MustTunnel: func(req *http.Request) bool { return t.upstream.Load() != nil },
+		// Plaintext requests share the library's separate per-request client,
+		// whose idle-pooled connections would otherwise bypass the per-dial check
+		// after a rule or DNS change.
+		DisableRequestKeepAlives: true,
 	})
 	if err != nil {
 		db.Close()
@@ -471,7 +761,10 @@ func OpenWith(dir, addr string, opts Options) (*Traffic, error) {
 	// external proxy — which can't reach the target → 502. Returning nil forces
 	// a direct dial. When a global egress proxy IS configured (SetUpstreamProxy),
 	// every captured request — intercepted AND transparently tunneled — is
-	// forwarded through it instead, so no host leaks the real source IP.
+	// forwarded through it instead, so no host leaks the real source IP. The
+	// target address is resolved and authorized locally first (PinUpstream);
+	// the proxy is only handed a literal address, never a name it would resolve
+	// outside this process's policy.
 	p.SetUpstreamProxy(func(req *http.Request) (*url.URL, error) {
 		// The last dial point for every path: intercepted requests, transparent
 		// passthrough, raw CONNECT tunnels and WebSockets all go through here.
@@ -512,8 +805,14 @@ func OpenWith(dir, addr string, opts Options) (*Traffic, error) {
 		// The credential is still present here, before the Requestheaders addon
 		// runs; remember it by client address so later upstream dials can attribute
 		// the connection even after the header is stripped.
-		if tag, ok := tagFromProxyAuth(req.Header); ok {
+		if tag, ok := tagFromProxyAuth(req.Header); ok && !tag.zero() {
 			t.setAddrTag(req.RemoteAddr, tag)
+		} else if req.Method == http.MethodConnect {
+			// This rule runs before the addon, and egressDecision below reads the
+			// stored tag. An untagged CONNECT on a connection that carried another
+			// run's CONNECT must be judged as having no task instead of inheriting
+			// that run's scope.
+			t.tags.Delete(addrTagKey(req.RemoteAddr))
 		}
 		if allowed, _, configured := t.egressDecision(req); configured && !allowed {
 			return true
@@ -656,7 +955,11 @@ func (t *Traffic) ProxyAddr() string {
 // (http/https/socks5, optional user:pass in the URL). An empty raw string clears
 // it, restoring direct dialing. The change is atomic and takes effect on the next
 // connection — no restart, no proxy rebuild. go-mitmproxy dials all three schemes
-// itself, so socks5 works uniformly here regardless of the target tool.
+// itself, so socks5 works uniformly here regardless of the target tool. Target
+// hostnames are resolved and authorized locally before the proxy request is
+// built; the proxy receives a literal address. Without an installed EgressDial
+// check a hostname target is refused, because the proxy would otherwise resolve
+// it beyond this process's policy control.
 func (t *Traffic) SetUpstreamProxy(raw string) error {
 	if strings.TrimSpace(raw) == "" {
 		t.upstream.Store(nil)
@@ -867,17 +1170,23 @@ func (s *sink) Requestheaders(f *mproxy.Flow) {
 		return
 	}
 	tag, tagged := tagFromProxyAuth(f.Request.Header)
-	if tagged && !tag.zero() {
+	switch {
+	case tagged && !tag.zero():
 		s.t.setTag(f, tag)
 		s.t.setAddrTag(flowRemoteAddr(f), tag)
-	} else if f.Request.Method != http.MethodConnect && f.Request.URL != nil &&
-		strings.EqualFold(f.Request.URL.Scheme, "http") {
+	case f.Request.Method == http.MethodConnect:
+		// A CONNECT carries the credential for the whole tunnel, so a CONNECT
+		// without one belongs to no run. The client can send another CONNECT on the
+		// same proxy connection (a refused tunnel leaves it open), and the previous
+		// CONNECT's task must not authorize or label this one.
+		s.t.clearRequestTag(f)
+	case f.Request.URL != nil && strings.EqualFold(f.Request.URL.Scheme, "http"):
 		// A plaintext keep-alive connection can carry many requests. One without
 		// a credential must not inherit the previous request's tag, or its
 		// exchange is attributed to the wrong run. HTTPS requests inside a
 		// tunnel keep inheriting the CONNECT-time tag, which is the only place
 		// the credential is sent.
-		s.t.clearPlainRequestTag(f)
+		s.t.clearRequestTag(f)
 	}
 	f.Request.Header.Del(proxyAuthHeader)
 	// Egress scope gate: filling f.Response here makes go-mitmproxy answer the
@@ -890,7 +1199,10 @@ func (s *sink) Requestheaders(f *mproxy.Flow) {
 	// 取消请求。go-mitmproxy 默认把整条连接绑定到首个目标主机的上游套接字，后续
 	// 请求的响应会从该套接字读回，造成不同目标之间的响应串流。启用独立上游连接池
 	// 后每条请求由标准连接池按目标主机挑选上游连接，同时保留出口代理门禁与录制。
-	if f.Request.URL != nil && strings.EqualFold(f.Request.URL.Scheme, "http") {
+	// 配置了全局上游代理时不走独立客户端：该路径直接把目标主机名交给上游代理，
+	// 绕过了 pinUpstream 的本地解析与地址固定；普通路径的 getUpstreamConn 会固定
+	// 地址，连接池复用前的地址校验由 egressPin 完成。
+	if f.Request.URL != nil && strings.EqualFold(f.Request.URL.Scheme, "http") && s.t.upstream.Load() == nil {
 		f.UseSeparateClient = true
 	}
 }

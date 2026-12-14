@@ -1,4 +1,4 @@
-// ARTEX domain model — types used across the UI.
+// EdgeRunner domain model — types used across the UI.
 // Derived from the functional spec (section 7: 关键数据形状).
 
 export type TaskStatus = "created" | "queued" | "running" | "paused" | "done" | "failed" | "timeout";
@@ -10,8 +10,13 @@ export type TaskFinishReason =
   | "timeout"
   | "budget_exhausted"
   | "user_stopped"
+  | "emergency_stopped"
   | "manual_finish"
   | "failed";
+
+// EngagementType decides the authorization model at task creation. The create
+// form sends it explicitly; the backend rejects an omitted value.
+export type EngagementType = "benchmark" | "src" | "internal" | "ad" | "cloud" | "mobile" | "binary" | "whitebox";
 
 export interface Task {
   id: string;
@@ -50,8 +55,15 @@ export interface Task {
   coverage_enabled?: boolean; // 资产覆盖度功能开关(创建时定,默认开)；false=不计算/不展示覆盖度
   goal_status?: GoalStatus | string;
   finish_reason?: TaskFinishReason | string;
+  read_only?: boolean;
+  read_only_reason?: string;
+  emergency_stopped?: boolean;
+  emergency_reason?: string;
+  emergency_operator?: string;
   auto_pivot_scope?: boolean;
   pivot_cloud_metadata?: boolean;
+  engagement_type?: EngagementType;
+  program_profile?: ProgramProfile;
 }
 
 export interface TaskCategory {
@@ -724,6 +736,106 @@ export interface TaskConstraint {
   ts?: string;
 }
 
+export interface TaskPolicyChange {
+  id: number;
+  task_id: number;
+  kind: string;
+  operator: string;
+  reason: string;
+  before: string[];
+  after: string[];
+  created_at: string;
+}
+
+export type ProgramAction =
+  | "read"
+  | "write"
+  | "auth"
+  | "pivot"
+  | "intrusive"
+  | "script"
+  | "mcp"
+  | "persistence"
+  | "exfil";
+
+// 任务执行策略：范围、动作类别、审批、时间窗与并发上限。这个对象会随任务
+// 详情返回，界面上可修改；空数组表示该维度不额外限制。
+export interface ProgramProfile {
+  platform?: string;
+  handle?: string;
+  scope?: string[];
+  excluded?: string[];
+  sensitive_targets?: string[];
+  services?: string[];
+  allowed_actions?: ProgramAction[];
+  approval_required?: ProgramAction[];
+  emergency_contact?: string;
+  rps?: number;
+  window_start?: string;
+  window_end?: string;
+  max_concurrency?: number;
+  x_bug_bounty?: boolean;
+  scope_mode?: "inherit" | "open" | "fail_closed";
+  dry_run?: boolean;
+}
+
+export interface ProgramEnforcement {
+  status: "enforced" | "partial" | "unavailable" | string;
+  controls?: string[];
+  note?: string;
+}
+
+export type TaskChannelKind = "bridge_file" | "pivot" | "listener" | "process" | "account";
+export type TaskChannelState =
+  | "live"
+  | "local_closed"
+  | "pending"
+  | "active"
+  | "verified"
+  | "capability_unverified"
+  | "degraded"
+  | "expired"
+  | "closed"
+  | "cleanup_required"
+  | "cleaned";
+
+// 清理台账条目：目标侧会话、文件、账号与本地通道。表内不保存令牌或明文秘密。
+export interface TaskChannel {
+  id: number;
+  task_id: number;
+  kind: TaskChannelKind;
+  name: string;
+  state: TaskChannelState;
+  location: string;
+  expires_at?: string;
+  last_verified_at?: string;
+  capabilities: string[];
+  cleanup_required: boolean;
+  cleanup_note: string;
+  owner?: string;
+  cleanup_blocked_reason?: string;
+  credential_id?: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TaskChannelSummary {
+  total: number;
+  active: number;
+  verified: number;
+  capability_unverified: number;
+  expired: number;
+  closed: number;
+  cleanup_required: number;
+  cleaned: number;
+}
+
+export interface TaskChannelsResponse {
+  summary: TaskChannelSummary;
+  items: TaskChannel[];
+  total: number;
+}
+
 // ---- Findings ----
 export type Severity = "critical" | "high" | "medium" | "low";
 
@@ -772,6 +884,7 @@ export interface Finding {
   report_stale?: boolean;
   id: string;
   finding_id?: string; // 独立 findings 表的行 id,状态更新的句柄(任务内旧节点可能缺失)
+  case_id?: string; // 同根因归组 id;缺省=历史/未归组
   vulnclass: string;
   name?: string; // 漏洞名称;为空时展示回退到 vulnclass
   severity: Severity;
@@ -864,6 +977,31 @@ export interface FindingQuery {
   sort?: "severity" | "time";
   // 资产树节点 key;选中一个节点 = 选中它的整棵子树。空 = 不按资产筛选。
   assetScope?: string;
+  // 根因桶:case id 或 ungrouped;空 = 不按根因筛选。
+  caseId?: string;
+}
+
+export interface FindingCaseGroup {
+  key: string;
+  case_id?: string;
+  vulnclass: string;
+  count: number;
+  critical: number;
+  high: number;
+  medium: number;
+  low: number;
+  items: Finding[];
+}
+
+// FindingCase 是一个任务的根因归并记录。成员发现仍保留各自的行、证据与复现，
+// 合并只改 findings.case_id。
+export interface FindingCase {
+  id: number;
+  task_id: number;
+  root_cause_key: string;
+  vulnclass: string;
+  created_at: string;
+  updated_at: string;
 }
 
 // ---- Findings by asset (资产视图) ----
@@ -1187,6 +1325,36 @@ export interface BatchControlItem {
   status?: string;
   queued?: boolean;
   error?: string;
+}
+
+export interface TaskCleanupItem {
+  kind: string;
+  name: string;
+  state: string;
+  location?: string;
+  cleanup_note?: string;
+  owner?: string;
+  cleanup_blocked_reason?: string;
+}
+
+export interface TaskControlResult {
+  id: string;
+  paused?: boolean;
+  queued?: boolean;
+  status: string;
+  finish_reason?: string;
+  emergency_stopped?: boolean;
+  restart_protected?: boolean;
+  cleanup?: TaskCleanupItem[];
+  cleanup_incomplete?: boolean;
+  cleanup_error?: string;
+  stop_error?: string; // 停止已生效，但至少一个持久化/清单/审计步骤失败
+}
+
+export interface TaskCleanupResponse {
+  cleanup: TaskCleanupItem[];
+  cleanup_incomplete?: boolean;
+  cleanup_error?: string;
 }
 
 // 批量改分类的逐任务结果。失败只可能是任务已被删除，分类本身的写入是原子的。

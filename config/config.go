@@ -48,6 +48,14 @@ type Config struct {
 	Defenses Defenses `json:"defenses"`
 	// Cyberspace configures the passive space-search providers.
 	Cyberspace Cyberspace `json:"cyberspace"`
+	// Planner configures the planner projection budget. The budget is a
+	// serialization limit, not a model token count; operators can measure and
+	// lower/raise it per model and task scale.
+	Planner Planner `json:"planner"`
+}
+
+type Planner struct {
+	OverviewBudgetBytes int `json:"overview_budget_bytes"`
 }
 
 // Cyberspace carries the passive search provider credentials. An empty key
@@ -452,4 +460,31 @@ func Redact(dsn string) string {
 		}
 	}
 	return fmt.Sprintf("%s", u.String())
+}
+
+// PlannerOverviewBudget resolves the planner projection byte budget.
+// Precedence: ARTEX_PLANNER_OVERVIEW_BYTES > config planner.overview_budget_bytes
+// > 12288. Values are clamped to a conservative engineering range so a typo
+// cannot disable the projection guard or crowd out the whole context window.
+func PlannerOverviewBudget() int {
+	const (
+		defaultBytes = 12288
+		minBytes     = 2048
+		maxBytes     = 131072
+	)
+	value := defaultBytes
+	if raw := strings.TrimSpace(os.Getenv("ARTEX_PLANNER_OVERVIEW_BYTES")); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
+			value = parsed
+		}
+	} else if configured := Load().Planner.OverviewBudgetBytes; configured > 0 {
+		value = configured
+	}
+	if value < minBytes {
+		return minBytes
+	}
+	if value > maxBytes {
+		return maxBytes
+	}
+	return value
 }

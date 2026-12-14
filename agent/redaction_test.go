@@ -31,7 +31,7 @@ func TestRedactAuditInputUsesRegisteredRedactor(t *testing.T) {
 }
 
 func TestCaptureRunRedactsRegisteredSecretFromFinalText(t *testing.T) {
-	const secret = "ARTEX-SYNTHETIC-FINAL-7d1c4a09"
+	const secret = "EdgeRunner-SYNTHETIC-FINAL-7d1c4a09"
 	const finalText = "analysis complete for 10.0.0.5; token " + secret + " recorded"
 	intercept.RegisterSecretRedactor(func(text string) string {
 		return strings.ReplaceAll(text, secret, "[REDACTED]")
@@ -67,7 +67,7 @@ func TestCaptureRunRedactsRegisteredSecretFromFinalText(t *testing.T) {
 }
 
 func TestCaptureRunRedactsRegisteredSecretFromProviderError(t *testing.T) {
-	const secret = "ARTEX-SYNTHETIC-ERROR-2b8e71"
+	const secret = "EdgeRunner-SYNTHETIC-ERROR-2b8e71"
 	wantErr := errors.New("provider rejected request with credential " + secret)
 	intercept.RegisterSecretRedactor(func(text string) string {
 		return strings.ReplaceAll(text, secret, "[REDACTED]")
@@ -134,7 +134,7 @@ func TestRedactAuditInputMasksEscapedSecret(t *testing.T) {
 }
 
 func TestRedactAuditInputPreservesJSONNumber(t *testing.T) {
-	const secret = "ARTEX-SYNTHETIC-NUMBER-6a3f90"
+	const secret = "EdgeRunner-SYNTHETIC-NUMBER-6a3f90"
 	const number = "9007199254740993"
 	intercept.RegisterSecretRedactor(func(text string) string {
 		return strings.ReplaceAll(text, secret, "[REDACTED]")

@@ -82,9 +82,10 @@ func TestGraphOverviewExpandsAssociatedCompanyScope(t *testing.T) {
 	if !ok {
 		t.Fatalf("coverage missing: %#v", overview["coverage"])
 	}
-	scopeRows, ok := coverage["scope"].([]map[string]any)
+	// Scope is lifted to the top level so graph_overview does not carry it twice.
+	scopeRows, ok := overview["scope"].([]map[string]any)
 	if !ok || len(scopeRows) != 1 {
-		t.Fatalf("task scope missing: %#v", coverage["scope"])
+		t.Fatalf("task scope missing: %#v", overview["scope"])
 	}
 	companyScope, ok := scopeRows[0]["company_scope"].([]map[string]any)
 	if !ok || len(companyScope) != len(inputs) {
@@ -282,7 +283,7 @@ func TestBlackboardToolsReadDirectSources(t *testing.T) {
 	}
 	beforeFacts, _ := currentStore.ListByKind(db.KindFact, 100)
 	sourceIntentID, _ := json.Marshal(sourceIntent)
-	if _, err := tools.recordOneFact(context.Background(), factItem{
+	if _, _, err := tools.recordOneFact(context.Background(), factItem{
 		Summary: "must not attach to inherited intent", FactType: db.FactTypeObservation,
 		IntentID: json.RawMessage(sourceIntentID), EvidenceRefs: []string{"artifact:test-output"},
 	}, sourceIntent); err == nil {

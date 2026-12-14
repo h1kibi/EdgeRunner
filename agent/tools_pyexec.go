@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -60,7 +61,7 @@ func (t *ToolSet) intentSubdir(taskRoot string) string {
 // shared/exec and removed after the run; file mode resolves a path inside the
 // task directory or its shared/ subtree.
 func (t *ToolSet) pythonExec() actool.CoreTool {
-	return writeTool("python_exec", "直接执行 Python 3 脚本，不经过 PowerShell 或 Bash，因此代码里的引号、反斜杠和换行不需要为 shell 转义。code 与 file 二选一；脚本可放在 shared/scripts/ 下复用。工作目录默认任务根目录，可通过 cwd 指定任务内的子目录。输出合并 stdout/stderr，超过 12000 字符时完整内容写入 shared/evidence/ 并返回 artifact 指针，用 read_output 按行读取。超时或结束后回收整个子进程树。",
+	return writeTool("python_exec", "直接执行 Python 3 脚本，不经过 PowerShell 或 Bash，因此代码里的引号、反斜杠和换行不需要为 shell 转义。code 与 file 二选一；脚本可放在 shared/scripts/ 下复用。工作目录默认任务根目录，可通过 cwd 指定任务内的子目录。输出合并 stdout/stderr，超过 12000 字符时完整内容写入 shared/evidence/ 并返回 artifact 指针，用 read_output 按行读取。超时或结束后回收整个子进程树（Windows作业对象、Linux cgroup v2、macOS/BSD进程组）；资源限制绑定失败或平台不支持时结果标注 process_limit_unavailable。环境变量按白名单传入（PATH、SystemRoot、TEMP、TMP、TMPDIR、HOME、USERPROFILE、LANG、LC_ALL、PYTHON*、代理与 CA相关变量），其余变量不继承；env参数可追加。",
 		obj(map[string]any{
 			"code":       str("Python 源码；与 file 二选一"),
 			"file":       str("脚本路径，相对于任务目录或 shared/；与 code 二选一"),
@@ -68,7 +69,7 @@ func (t *ToolSet) pythonExec() actool.CoreTool {
 			"stdin":      str("写入子进程标准输入的内容（可选）"),
 			"timeout_ms": intp("执行超时毫秒数，默认 30000，范围 1000-300000"),
 			"cwd":        str("工作目录，必须是任务目录内的相对子目录（可选）"),
-			"pivot":      str("跳板名称（可选）：为该进程注入 socks5h 代理变量"),
+			"pivot":      str("跳板名称（可选）：为该进程注入 socks5 代理变量（域名需在本地解析，远端解析会被拒绝）"),
 			"env":        map[string]any{"type": "object", "description": "额外的环境变量（可选）"},
 		}),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
@@ -153,15 +154,23 @@ func (t *ToolSet) pythonExec() actool.CoreTool {
 			cmd.Stdout = combined
 			cmd.Stderr = combined
 
+			caps := toolguard.DetectCapabilities()
+			toolguard.PrepareCommand(cmd)
 			if err := cmd.Start(); err != nil {
-				return actool.Errorf(fmt.Sprintf("启动 Python 解释器 %s 失败：%v", interpreter, err)), nil
+				return actool.Errorf(fmt.Sprintf("启动 Python解释器 %s失败：%v", interpreter, err)), nil
 			}
 			reclaim := func() {}
+			processLimitNote := ""
 			if cleanup, bindErr := toolguard.BindProcess(cmd.Process.Pid, toolguard.Limits{
 				MaxMemoryBytes: 2 << 30,
 				MaxProcesses:   64,
-			}); bindErr == nil && cleanup != nil {
+			}); bindErr != nil {
+				processLimitNote = fmt.Sprintf("process_limit_unavailable: true（绑定子进程资源限制失败：%v）", bindErr)
+			} else if cleanup != nil {
 				reclaim = cleanup
+			}
+			if !caps.ProcessLimit && processLimitNote == "" {
+				processLimitNote = "process_limit_unavailable: true（当前平台不支持子进程树回收）"
 			}
 			done := make(chan error, 1)
 			go func() { done <- cmd.Wait() }()
@@ -179,6 +188,9 @@ func (t *ToolSet) pythonExec() actool.CoreTool {
 			reclaim()
 
 			text := formatPythonExecResult(interpreter, script, timeout, timedOut, waitErr, combined.String(), root)
+			if processLimitNote != "" {
+				text += "\n" + processLimitNote
+			}
 			if timedOut {
 				return actool.Errorf(text), nil
 			}
@@ -249,8 +261,8 @@ func pythonScriptPath(root, code, file string) (string, func(), error) {
 		return path, func() { _ = os.Remove(path) }, nil
 	}
 	candidates := []string{
-		filepath.Join(root, file),
-		filepath.Join(root, "shared", file),
+		file,
+		filepath.Join("shared", file),
 	}
 	var lastErr error
 	for _, candidate := range candidates {
@@ -259,13 +271,15 @@ func pythonScriptPath(root, code, file string) (string, func(), error) {
 			lastErr = err
 			continue
 		}
-		if fi, err := os.Stat(resolved); err == nil && !fi.IsDir() {
-			if err := ensureWithinRoot(root, resolved); err != nil {
-				lastErr = err
-				continue
-			}
-			return resolved, func() {}, nil
+		fi, statErr := os.Stat(resolved)
+		if statErr != nil || fi.IsDir() {
+			continue
 		}
+		if err := ensureWithinRoot(root, resolved); err != nil {
+			lastErr = err
+			continue
+		}
+		return resolved, func() {}, nil
 	}
 	if lastErr != nil {
 		return "", func() {}, lastErr
@@ -336,9 +350,32 @@ func findPythonInterpreter() (string, []string, error) {
 	return "", nil, fmt.Errorf("未找到 Python 3 解释器：请安装 Python 3 并确保 py、python 或 python3 在 PATH 中可执行")
 }
 
-// pythonExecEnv inherits the run's environment (including proxy and TLS
-// variables) and forces UTF-8 I/O so a Windows console code page cannot corrupt
-// non-ASCII output.
+// pythonExecEnvAllowed reports whether one inherited variable belongs to the
+// python_exec whitelist. Everything else, including provider keys and the
+// platform's own database DSN, stays out of the child process.
+var pythonExecEnvWhitelist = []string{
+	"PATH", "SYSTEMROOT", "TEMP", "TMP", "TMPDIR", "HOME", "USERPROFILE",
+	"LANG", "LC_ALL",
+	"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+	"SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
+}
+
+func pythonExecEnvAllowed(key string) bool {
+	upper := strings.ToUpper(key)
+	if strings.HasPrefix(upper, "PYTHON") {
+		return true
+	}
+	for _, name := range pythonExecEnvWhitelist {
+		if upper == name {
+			return true
+		}
+	}
+	return false
+}
+
+// pythonExecEnv keeps only whitelisted variables, adds the pivot proxy, CA and
+// caller overrides, and forces UTF-8 I/O so a Windows console code page cannot
+// corrupt non-ASCII output.
 func pythonExecEnv(proxy, caPath string, extra map[string]string) []string {
 	override := map[string]string{
 		"PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8",
@@ -359,25 +396,38 @@ func pythonExecEnv(proxy, caPath string, extra map[string]string) []string {
 	for k, v := range extra {
 		override[k] = v
 	}
-	env := make([]string, 0, len(os.Environ())+len(override))
+	overridden := func(key string) bool {
+		for name := range override {
+			if strings.EqualFold(key, name) {
+				return true
+			}
+		}
+		return false
+	}
+	env := make([]string, 0, len(override)+16)
+	seen := make(map[string]bool, len(override)+16)
 	for _, entry := range os.Environ() {
 		key := entry
 		if i := strings.IndexByte(entry, '='); i >= 0 {
 			key = entry[:i]
 		}
-		skip := false
-		for name := range override {
-			if strings.EqualFold(key, name) {
-				skip = true
-				break
-			}
+		if !pythonExecEnvAllowed(key) || overridden(key) {
+			continue
 		}
-		if !skip {
-			env = append(env, entry)
+		upper := strings.ToUpper(key)
+		if seen[upper] {
+			continue
 		}
+		seen[upper] = true
+		env = append(env, entry)
 	}
-	for name, value := range override {
-		env = append(env, name+"="+value)
+	names := make([]string, 0, len(override))
+	for name := range override {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		env = append(env, name+"="+override[name])
 	}
 	return env
 }
@@ -542,8 +592,17 @@ func isUntrustedArtifactPath(rel string) bool {
 	if strings.HasPrefix(slash, "downloads/") || strings.Contains(slash, "/downloads/") {
 		return true
 	}
+	if strings.Contains(slash, "/business-probe/") || strings.HasPrefix(slash, "business-probe/") {
+		return true
+	}
+	if strings.Contains(slash, "/shared/evidence/") || strings.HasPrefix(slash, "shared/evidence/") {
+		return true
+	}
 	base := filepath.Base(slash)
 	if ok, _ := filepath.Match("http-*.body", base); ok {
+		return true
+	}
+	if strings.HasPrefix(base, "ssh-stdout-") || strings.HasPrefix(base, "ssh-stderr-") {
 		return true
 	}
 	return false

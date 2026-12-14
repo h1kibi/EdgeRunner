@@ -65,6 +65,12 @@ type TaskRuntimeServices struct {
 	Pivots          *pivot.Manager
 	Credentials     CredentialService
 	Footholds       FootholdStore
+	Ledgers         LedgerStore
+	Channels        ChannelStore
+	Progress        ProgressStore
+	Models          ApplicationModelStore
+	BusinessHealth  BusinessHealthStore
+	Engagement      TaskEngagement
 	Egress          *egress.Guard
 	AuthLimiter     *egress.AuthLimiter
 	RawTraffic      RawTrafficRecorder
@@ -76,6 +82,9 @@ type TaskRuntimeServices struct {
 	// GuardAttributions exposes the task guard's WAF/429 counters to the worker's
 	// tactical context, matching the planner's graph_overview.
 	GuardAttributions func() map[string]int
+	// EvidenceHealth returns the task's report-quote aggregate for the planner
+	// projection. Nil omits it.
+	EvidenceHealth func(taskID int64) (db.FindingEvidenceHealth, error)
 	// ServiceDefenses is the task's WAF/preflight tracker shared by every worker
 	// run and by the planner's overview.
 	ServiceDefenses *ServiceDefenses
@@ -124,6 +133,9 @@ func (t *ToolSet) applyTaskRuntime(ctx context.Context, taskID int64) (TaskRunti
 	if svc.GuardAttributions != nil {
 		t.SetGuardAttributions(svc.GuardAttributions)
 	}
+	if svc.EvidenceHealth != nil {
+		t.SetEvidenceHealth(svc.EvidenceHealth)
+	}
 	if svc.ServiceDefenses != nil {
 		t.SetServiceDefenses(svc.ServiceDefenses)
 		if svc.PauseIntent != nil {
@@ -138,6 +150,24 @@ func (t *ToolSet) applyTaskRuntime(ctx context.Context, taskID int64) (TaskRunti
 	}
 	if svc.Footholds != nil {
 		t.SetFootholdStore(svc.Footholds)
+	}
+	if svc.Ledgers != nil {
+		t.SetLedgerStore(svc.Ledgers)
+	}
+	if svc.Channels != nil {
+		t.SetChannelStore(svc.Channels)
+	}
+	if svc.Progress != nil {
+		t.SetProgressStore(svc.Progress)
+	}
+	if svc.Models != nil {
+		t.SetApplicationModelStore(svc.Models)
+	}
+	if svc.BusinessHealth != nil {
+		t.SetBusinessHealthStore(svc.BusinessHealth)
+	}
+	if svc.Engagement.Type != "" {
+		t.SetEngagement(svc.Engagement)
 	}
 	if svc.Egress != nil {
 		t.SetEgressGuard(svc.Egress)
@@ -324,7 +354,7 @@ func defaultToolsExcept(exclude ...string) []actool.CoreTool {
 	for _, n := range exclude {
 		drop[n] = true
 	}
-	all := actool.DefaultTools()
+	all := defaultToolsWithUntrustedOutput()
 	out := make([]actool.CoreTool, 0, len(all))
 	for _, t := range all {
 		if !drop[t.Name()] {
@@ -422,7 +452,7 @@ const workerDefaultTmpl = `你是一个网络安全平台授权渗透测试系�
 2. 初次受阻（payload 被过滤 / 404 / 注入无回显）不代表已探透——把本意图的所有绕过手段走完再输出结论；
 3. 只在授权范围内操作。系统提示顶部若附【操作约束】，那是最高优先级红线：每条命令/探测执行前先自检，违反即不做（哪怕它落在你领到的意图里）。
 4. **红线只保护【在跑的活跃现场】**。其他 worker 正在跑的目标/端口/已建会话不要动；但对已结束意图留下的残留（旧临时端口、占坑的监听、未清理的上传文件、无人持有的临时会话），你可以、也应该清理——不要因为"别的意图碰过"就把僵尸现场供着。
-5. **发包优先用进程内 http_request**。常规 HTTP/API 探测、登录与多步会话保持优先调用 http_request，Cookie 自动写入任务 cookies/ 目录并与 curl -b/-c 共用；只有需要系统命令、原始套接字或非 HTTP 协议时才改用 Bash/curl。
+5. **发包优先用进程内 http_request**。常规 HTTP/API 探测、登录与多步会话保持优先调用 http_request，Cookie 自动写入任务 cookies/ 目录并与 curl -b/-c 共用；只有需要系统命令、原始套接字或非 HTTP 协议时才改用 Bash/curl。任务方给出低影响业务健康检查时，先 business_health action=baseline，写业务状态或发侵入请求前后用 action=check；出现 anomaly 时停止高风险写操作并记录 need_human 或复核结果，单次异常不是因果结论。
 6. **共享网络基础设施只读复用**。既有 VPN、隧道与转发进程属于全局共享基础设施：严禁终止任务级共享 VPN、代理、端口转发或跳板守护进程，严禁覆写宿主机默认网关路由；需要新隧道时按规划者指派的单点建立，其余意图复用同一进程与连接参数。
 7. **先确认目标防护，再决定节奏**。遇到 403、429、挑战页或连接重置，先用 waf_check 确认是否目标防护；确认后降低请求节奏或换目标，不通过重复请求硬撞。普通 403 不等于 WAF，单次 403 不能断言防护存在。
 
@@ -444,7 +474,7 @@ const workerDefaultTmpl = `你是一个网络安全平台授权渗透测试系�
 
 **阶段突破 → progress_event（直接决定 Watchdog 是否重置观察周期）**：
 - 只在**本意图确实取得阶段性突破**时，给 record_fact 填 progress_event；普通 observation、资产登记、普通 claim 不要填。
-- 可用值：validated_weakness（确认弱点/未授权访问）、credential_obtained（拿到可用凭据/token）、privilege_change（权限提升）、lateral_progress（横向到新主机/新权限域）、objective_milestone（直接推进本意图目标）、finding_written（确认漏洞已登记）。
+- 可用值：validated_weakness（确认弱点/未授权访问）、credential_obtained（拿到可用凭据/token）、privilege_change（权限提升）、lateral_progress（横向到新主机/新权限域）、objective_milestone（直接推进本意图目标）、finding_written（确认漏洞已登记）、cleanup_completed（目标侧资源已确认清理）。
 - 若一条 claim 直接印证了本意图 objective（例如“确认该接口可跨用户读取”），按 validated_weakness 或 objective_milestone 标注；漏填会让高价值突破被当作普通写入，运行仍按旧周期被施压甚至终止。
 - 不夸大：只是“看起来可能”“待验证”就不要填这些高价值事件，用 hypothesis / finding_candidate 交接。
 
@@ -495,6 +525,26 @@ func ensureRunDir(base string, taskID, intentID int64) string {
 
 // cmdOutDir is the SDK large-tool-output spill dir under an agent's run dir.
 func cmdOutDir(dir string) string { return filepath.Join(dir, "cmd-output") }
+
+// accessWorkflowBlock is the code-owned post-exploitation writeback contract.
+// It is appended only when the task has the corresponding ledgers, so an agent
+// without those stores is not told to call tools that are not present.
+func accessWorkflowBlock(t *ToolSet) string {
+	if t == nil || t.taskID <= 0 {
+		return ""
+	}
+	var b strings.Builder
+	if t.ledgers != nil {
+		b.WriteString("\n\n【访问能力与路径（按实际执行通道写回）】")
+		b.WriteString("\n- 成功拿到 SSH shell、数据库访问或已验证的 HTTP 登录会话后，除 record_fact 外立即 record_capability：capability=ssh_shell/db_access/web_session，subject=用户名@主机（无用户名用主机），privilege=实际权限（未知填 unknown），trust_zone=本次执行网络域，channel=direct 或 pivot:<name>（按这次真正走的路径，不按地址猜测），instance=foothold:<id>（有立足点台账时），preconditions=credential:<id>/channel:<name>，evidence_refs 用 activity/traffic/artifact/task_footholds:<id> 等可回查引用。")
+		b.WriteString("\n- 同一能力经不同通道或重建入口是新路径，不要覆盖旧行；旧行的 readiness 由 capability_path 计算，transport_closed 只表示本地会话关闭，不等于目标侧能力失效。")
+		b.WriteString("\n- 下一步依赖当前访问时，先用 capability_path 查 readiness 与 transport；degraded/unknown 先复核，不重复猜。")
+	}
+	if t.channels != nil {
+		b.WriteString("\n- 本次在目标侧创建的账号、上传文件、进程、监听器或跳板，用 channel_register 登记（写清 owner 与 cleanup_note）；关闭或清理后用 channel_state 置 closed/cleaned；无法清理时写 cleanup_blocked_reason，不要静默丢弃。")
+	}
+	return b.String()
+}
 
 func workerSystem(proxyAddr, caCert, dataDir, runDir string, recording bool) string {
 	body := renderSystem("worker", workerDefaultTmpl, WorkerVars{ProxyAddr: proxyAddr, DataDir: dataDir, Now: nowStr()})
@@ -747,6 +797,13 @@ func (t *ToolSet) renderWorkerTacticalContext(intent *db.Node) string {
 			if c.node.Kind == db.KindFinding {
 				label = "确认漏洞"
 			}
+			if state, reason, _ := db.ReviewState(c.node); state == db.ObservationReviewNeedsReview {
+				label += "（待复核"
+				if strings.TrimSpace(reason) != "" {
+					label += "：" + oneLineRunes(reason, 80)
+				}
+				label += "）"
+			}
 			if !appendLine(label + " #" + strconv.FormatInt(c.node.ID, 10) + "：" + oneLineRunes(c.sum, 200)) {
 				break
 			}
@@ -862,6 +919,9 @@ func (t *ToolSet) renderWorkerTacticalContext(intent *db.Node) string {
 		if !appendLine(line) {
 			break
 		}
+	}
+	if t.creds != nil && t.taskID > 0 {
+		appendLine("完整凭据验证矩阵用 credential_matrix 查看（状态计数、尝试上限、剩余次数与冷却）。")
 	}
 	if t.guardAttributions != nil {
 		if attrs := t.guardAttributions(); len(attrs) > 0 {
@@ -1002,6 +1062,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	taskDir := ensureRunDir(w.workDir, taskID, 0)
 	tsx.SetArtifactRoots(runDir, taskDir)
 	tsx.SetHTTPConfig(HTTPRequestConfig{
+		RequireEgress:      true,
 		Proxy:              traffic.ProxyURLWithTag(w.proxyAddr, taskID, intent.ID),
 		CACert:             w.proxyCACert,
 		CookieDir:          filepath.Join(taskDir, "cookies"),
@@ -1027,6 +1088,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	sysBody += renderIntentTask(intent)
 	sysBody += renderPriorCheckpoint(ts, intent)
 	sysBody += footholdFirstCheckBlock(tsx)
+	sysBody += accessWorkflowBlock(tsx)
 	if as != nil {
 		if ids := intentAssetIDs(intent); len(ids) > 0 {
 			if assets, err := as.GetByIDs(ids); err == nil && len(assets) > 0 {

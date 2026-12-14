@@ -55,6 +55,12 @@ type Task struct {
 	// AutoPivotScope and PivotCloudMetadata gate pivot target selection.
 	AutoPivotScope     bool `json:"auto_pivot_scope"`
 	PivotCloudMetadata bool `json:"pivot_cloud_metadata"`
+	// EngagementType selects benchmark/real-task semantics. Real tasks without a
+	// company, authorized CIDR, or program scope are read-only.
+	EngagementType EngagementType `json:"engagement_type"`
+	ProgramProfile ProgramProfile `json:"program_profile"`
+	ReadOnly       bool           `json:"read_only"`
+	ReadOnlyReason string         `json:"read_only_reason"`
 }
 
 // TaskDeleteResult reports optional related-data cleanup performed in the same
@@ -166,6 +172,10 @@ type TaskCreateOptions struct {
 	AuthorizedCIDRs []string
 	// AutoPivotScope 是创建时的自动跳板范围开关。nil=关闭；空范围也可开启。
 	AutoPivotScope *bool
+	// EngagementType 选择 benchmark 或真实任务语义；空=benchmark。
+	EngagementType EngagementType
+	// ProgramProfile 是非秘密的项目范围/节奏元数据。
+	ProgramProfile ProgramProfile
 }
 
 // CreateTaskWithOptions creates an exploration, task, direct source relations,
@@ -179,6 +189,28 @@ func (d *DB) CreateTaskWithOptions(description, goal string, opts TaskCreateOpti
 		return nil, err
 	}
 	opts.CompanyIDs = companyIDs
+	engagementType, err := NormalizeEngagementType(string(opts.EngagementType))
+	if err != nil {
+		return nil, err
+	}
+	profile := opts.ProgramProfile
+	// A default benchmark keeps its profile as the empty object. Every real task
+	// and any explicitly configured profile gets the pacing defaults.
+	if engagementType != EngagementBenchmark || !profile.IsEmpty() {
+		profile, err = ValidateProgramProfile(profile)
+		if err != nil {
+			return nil, err
+		}
+	}
+	authorizedCIDRs, err := NormalizeAuthorizedCIDRs(opts.AuthorizedCIDRs)
+	if err != nil {
+		return nil, err
+	}
+	readOnly, readOnlyReason := TaskReadOnly(engagementType, companyIDs, authorizedCIDRs, profile)
+	profileJSON, err := json.Marshal(profile)
+	if err != nil {
+		return nil, err
+	}
 	tx, err := d.Begin()
 	if err != nil {
 		return nil, err
@@ -235,11 +267,13 @@ VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); 
 		CompanyIDs:     append([]int64(nil), opts.CompanyIDs...),
 		TimeoutSeconds: opts.TimeoutSeconds, PlanHeartbeatSeconds: opts.PlanHeartbeatSeconds,
 		CoverageEnabled: coverageEnabled, AutoPivotScope: autoPivotScope,
+		EngagementType: engagementType, ProgramProfile: profile,
+		ReadOnly: readOnly, ReadOnlyReason: readOnlyReason,
 	}
 	if err := tx.QueryRow(`
-INSERT INTO tasks(name, category_id, description, goal, exploration_id, llm_profile_id, active_llm_profile_id, timeout_seconds, plan_heartbeat_seconds, coverage_enabled, auto_pivot_scope)
-VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8,$9,$10)
-RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, description, goal, expID, active, opts.TimeoutSeconds, opts.PlanHeartbeatSeconds, coverageEnabled, autoPivotScope).Scan(&t.ID, &t.Status, &t.Paused, &t.CreatedAt); err != nil {
+INSERT INTO tasks(name, category_id, description, goal, exploration_id, llm_profile_id, active_llm_profile_id, timeout_seconds, plan_heartbeat_seconds, coverage_enabled, auto_pivot_scope, engagement_type, program_profile, read_only, read_only_reason)
+VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8,$9,$10,$11,$12::jsonb,$13,$14)
+RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, description, goal, expID, active, opts.TimeoutSeconds, opts.PlanHeartbeatSeconds, coverageEnabled, autoPivotScope, string(engagementType), string(profileJSON), readOnly, readOnlyReason).Scan(&t.ID, &t.Status, &t.Paused, &t.CreatedAt); err != nil {
 		return nil, err
 	}
 	if err := insertTaskRelations(tx, t.ID, opts.SourceTaskIDs); err != nil {
@@ -252,10 +286,6 @@ RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, descripti
 		return nil, err
 	}
 	if err := insertTaskInterceptRules(tx, t.ID, opts.InterceptRules); err != nil {
-		return nil, err
-	}
-	authorizedCIDRs, err := NormalizeAuthorizedCIDRs(opts.AuthorizedCIDRs)
-	if err != nil {
 		return nil, err
 	}
 	for _, cidr := range authorizedCIDRs {
@@ -399,19 +429,27 @@ func insertTaskLLMProfiles(tx *sql.Tx, taskID int64, profileIDs []int64) error {
 const taskCols = `id, COALESCE(name,''), category_id,
 COALESCE((SELECT category.name FROM task_categories category WHERE category.id=tasks.category_id),''),
 description, goal, exploration_id, status, paused, queued, queued_at, COALESCE(queue_mode,''), llm_profile_id, active_llm_profile_id, COALESCE(parent_ref,''), pinned_at, created_at, completed_at, COALESCE(timeout_seconds,0), COALESCE(plan_heartbeat_seconds,300), COALESCE(coverage_enabled,true), first_run_at, deadline_at,
-COALESCE(finish_reason,''), COALESCE(auto_pivot_scope,true), COALESCE(pivot_cloud_metadata,false)`
+COALESCE(finish_reason,''), COALESCE(auto_pivot_scope,true), COALESCE(pivot_cloud_metadata,false),
+COALESCE(engagement_type,'benchmark'), COALESCE(program_profile,'{}'::jsonb), COALESCE(read_only,false), COALESCE(read_only_reason,'')`
 
 func scanTask(sc interface{ Scan(...any) error }) (*Task, error) {
 	var t Task
+	var profile []byte
 	if err := sc.Scan(&t.ID, &t.Name, &t.CategoryID, &t.CategoryName, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.Queued, &t.QueuedAt, &t.QueueMode, &t.LLMProfileID, &t.ActiveLLMProfileID, &t.ParentRef, &t.PinnedAt, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.PlanHeartbeatSeconds, &t.CoverageEnabled, &t.FirstRunAt, &t.DeadlineAt,
-		&t.FinishReason, &t.AutoPivotScope, &t.PivotCloudMetadata); err != nil {
+		&t.FinishReason, &t.AutoPivotScope, &t.PivotCloudMetadata,
+		&t.EngagementType, &profile, &t.ReadOnly, &t.ReadOnlyReason); err != nil {
 		return nil, err
+	}
+	if len(profile) > 0 {
+		if err := json.Unmarshal(profile, &t.ProgramProfile); err != nil {
+			return nil, fmt.Errorf("decode task %d program profile: %w", t.ID, err)
+		}
 	}
 	t.Pinned = t.PinnedAt != nil
 	return &t, nil
 }
 
-// SetParentRef records a task's parent task id (编排 agent spawn_task 关联).
+// SetParentRef records a task's parent task id.
 func (d *DB) SetParentRef(id int64, parentRef string) error {
 	_, err := d.Exec(`UPDATE tasks SET parent_ref=NULLIF($2,'') WHERE id=$1`, id, parentRef)
 	return err

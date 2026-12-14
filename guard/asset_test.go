@@ -24,6 +24,7 @@ type stubInterceptor struct {
 	matched  string
 	judged   string
 	loggedIn string
+	onAsk    func()
 }
 
 func newStubInterceptor(t *testing.T) *stubInterceptor {
@@ -88,6 +89,12 @@ func (s *stubInterceptor) Log(_ context.Context, _ int64, dec intercept.Decision
 }
 
 func (s *stubInterceptor) HandleAsk(context.Context, int64, intercept.Decision, string, []byte) bool {
+	s.mu.Lock()
+	onAsk := s.onAsk
+	s.mu.Unlock()
+	if onAsk != nil {
+		onAsk()
+	}
 	return true
 }
 

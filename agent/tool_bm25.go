@@ -42,6 +42,10 @@ var deferredWorkerDomainTools = map[string]bool{
 	"credential_verify": true,
 	"session_login":     true,
 	"ssrf_encode":       true,
+	"upload_probe":      true,
+	"injection_probe":   true,
+	"ssh_file_write":    true,
+	"ssh_process":       true,
 }
 
 // intranetWorkerTools is the whole group mounted together once the task shows
@@ -61,6 +65,8 @@ var intranetWorkerTools = map[string]bool{
 	"credential_add":    true,
 	"credential_verify": true,
 	"session_login":     true,
+	"ssh_file_write":    true,
+	"ssh_process":       true,
 }
 
 var internalTargetText = regexp.MustCompile(`(?i)\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2[0-9]|3[01])\.\d{1,3}\.\d{1,3})\b`)
@@ -302,8 +308,8 @@ func tokenizeBM25(text string) []string {
 
 // applyWorkerToolSelection mounts the intranet tool group deterministically from
 // task state and uses BM25 only for the remaining peripheral domain tools
-// (listeners, ssrf_encode, net_context). A pure external web intent
-// keeps a small toolset without guessing from keywords.
+// (listeners, ssrf_encode, upload/injection probes, net_context). A pure external
+// web intent keeps a small toolset without guessing from keywords.
 func applyWorkerToolSelection(t *ToolSet, intent *db.Node, tools []actool.CoreTool, def DeferredInfo) DeferredInfo {
 	alreadyDeferred := make(map[string]bool, len(def.Deferred))
 	for _, name := range def.Deferred {

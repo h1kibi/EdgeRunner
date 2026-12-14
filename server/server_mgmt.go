@@ -202,6 +202,34 @@ func writeCommittedTaskDelete(w http.ResponseWriter, result DeleteTaskResult, er
 	writeJSON(w, http.StatusOK, result)
 }
 
+// taskConversationsBusy reports whether any conversation bound to the task is
+// still streaming. A read failure is treated as busy so a delete/archive barrier
+// cannot snapshot rows while it cannot prove the task is quiescent.
+func (s *Server) taskConversationsBusy(taskID string) bool {
+	id, err := strconv.ParseInt(taskID, 10, 64)
+	if err != nil || id <= 0 || s.m == nil || s.m.pg == nil {
+		return false
+	}
+	rows, err := s.m.pg.Query(`SELECT id FROM conversations WHERE task_id=$1`, id)
+	if err != nil {
+		return true
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var convID int64
+		if err := rows.Scan(&convID); err != nil {
+			return true
+		}
+		s.chatMu.Lock()
+		busy := s.chatBusy[s.convBusyKey(convID)]
+		s.chatMu.Unlock()
+		if busy {
+			return true
+		}
+	}
+	return rows.Err() != nil
+}
+
 func (s *Server) waitTaskQuiescent(ctx context.Context, taskID string) error {
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
@@ -209,7 +237,7 @@ func (s *Server) waitTaskQuiescent(ctx context.Context, taskID string) error {
 		s.chatMu.Lock()
 		chatBusy := s.chatBusy[taskID]
 		s.chatMu.Unlock()
-		if s.engine.inflightCount(taskID) == 0 && !chatBusy {
+		if s.engine.inflightCount(taskID) == 0 && !chatBusy && !s.taskConversationsBusy(taskID) {
 			return nil
 		}
 		select {

@@ -1,6 +1,7 @@
 package egress
 
 import (
+	"context"
 	"errors"
 	"net"
 	"strings"
@@ -164,12 +165,12 @@ func TestGuardPivot(t *testing.T) {
 		{"白名单不能越过窄包络", CheckRequest{Host: "10.1.2.3", Port: 80, TaskID: 1, AuthorizedCIDRs: mustCIDRs("192.168.0.0/16"), AllowRules: allowPrivate}, "envelope_not_matched"},
 		{"拒绝规则优先", CheckRequest{Host: "10.1.2.3", Port: 80, AllowRules: allowPrivate, BlockRules: []db.AssetInterceptRule{rule("exact_ip", "10.1.2.3", "block")}}, "block_rule"},
 		{"共享地址无包络默认放行", CheckRequest{Host: "100.64.1.2", Port: 80}, ""},
-		{"内网短域名无包络默认放行", CheckRequest{Host: "intranet", Port: 80}, ""},
+		{"经跳板域名由远端解析时拒绝", CheckRequest{Host: "intranet", Port: 80}, "dns_uncontrolled"},
 		{"预授权范围命中", CheckRequest{Host: "10.1.2.3", Port: 80, AuthorizedCIDRs: mustCIDRs("10.0.0.0/8")}, ""},
 		{"预授权范围未命中", CheckRequest{Host: "10.1.2.3", Port: 80, AuthorizedCIDRs: mustCIDRs("192.168.0.0/16")}, "envelope_not_matched"},
 		{"预授权范围仍需观测", CheckRequest{Host: "10.1.2.3", Port: 80, AutoPivotScope: true, AuthorizedCIDRs: mustCIDRs("10.0.0.0/8")}, "observation_not_matched"},
 		{"预授权范围与观测相交", CheckRequest{Host: "10.1.2.3", Port: 80, AutoPivotScope: true, AuthorizedCIDRs: mustCIDRs("10.0.0.0/8"), FootholdCIDRs: observed}, ""},
-		{"主机名不能匹配预授权范围", CheckRequest{Host: "intranet", Port: 80, AuthorizedCIDRs: mustCIDRs("10.0.0.0/8")}, "envelope_not_matched"},
+		{"经跳板域名不能匹配预授权范围", CheckRequest{Host: "intranet", Port: 80, AuthorizedCIDRs: mustCIDRs("10.0.0.0/8")}, "dns_uncontrolled"},
 		{"公网未配置白名单", CheckRequest{Host: "192.0.2.3", Port: 443}, ""},
 		{"公网未命中已启用白名单", CheckRequest{Host: "192.0.2.3", Port: 443, AllowRules: allowPrivate}, "allow_not_matched"},
 		{"策略读取故障", CheckRequest{Host: "192.0.2.3", Port: 443, RuleErr: errors.New("数据库不可读")}, "rule_read_failed"},
@@ -259,5 +260,370 @@ func TestCheckHostIdentityExfil(t *testing.T) {
 	}
 	if hit, _ := CheckHostIdentityExfil("ab", "bob", `C:\w`, []byte("ab")); hit {
 		t.Fatal("过短特征不应参与匹配")
+	}
+}
+
+func TestGuardProgramWindowAndService(t *testing.T) {
+	guard := NewGuard()
+	guard.SetProgramLoader(func(taskID int64) (db.ProgramProfile, error) {
+		return db.ProgramProfile{
+			Services: []string{"https"}, WindowStart: "09:00", WindowEnd: "17:00",
+		}, nil
+	})
+	guard.SetClock(func() time.Time {
+		return time.Date(2026, 12, 9, 10, 0, 0, 0, time.Local)
+	})
+	allowed := guard.Check(CheckRequest{TaskID: 7, Host: "app.example", Port: 443, RawURL: "https://app.example/"})
+	if !allowed.Allowed {
+		t.Fatalf("in-window, in-service request rejected: %s", allowed.Reason)
+	}
+	service := guard.Check(CheckRequest{TaskID: 7, Host: "app.example", Port: 22})
+	if service.Allowed || service.ReasonCode != ReasonCodeServiceNotAllowed {
+		t.Fatalf("service check = %+v", service)
+	}
+	guard.SetClock(func() time.Time {
+		return time.Date(2026, 12, 9, 18, 0, 0, 0, time.Local)
+	})
+	closed := guard.Check(CheckRequest{TaskID: 7, Host: "app.example", Port: 443})
+	if closed.Allowed || closed.ReasonCode != ReasonCodeWindowClosed {
+		t.Fatalf("window check = %+v", closed)
+	}
+	readErr := NewGuard()
+	readErr.SetProgramLoader(func(int64) (db.ProgramProfile, error) { return db.ProgramProfile{}, errors.New("db down") })
+	if decision := readErr.Check(CheckRequest{TaskID: 7, Host: "app.example", Port: 443}); decision.Allowed ||
+		decision.ReasonCode != ReasonCodePolicyReadFailed {
+		t.Fatalf("policy read failure = %+v", decision)
+	}
+}
+
+func TestGuardUsesCurrentProgramPolicy(t *testing.T) {
+	guard := NewGuard()
+	current := db.ProgramProfile{Services: []string{"https"}}
+	guard.SetProgramLoader(func(int64) (db.ProgramProfile, error) { return current, nil })
+
+	req := CheckRequest{TaskID: 7, Host: "app.example", Port: 443}
+	if decision := guard.Check(req); !decision.Allowed {
+		t.Fatalf("current policy rejected the request: %+v", decision)
+	}
+	// A policy change must reach the next decision, not a later cache expiry.
+	current = db.ProgramProfile{Services: []string{"http"}}
+	if decision := guard.Check(req); decision.Allowed || decision.ReasonCode != ReasonCodeServiceNotAllowed {
+		t.Fatalf("service change did not take effect: %+v", decision)
+	}
+	current = db.ProgramProfile{Services: []string{"https"}, Scope: []string{"other.example"}}
+	if decision := guard.Check(req); decision.Allowed || decision.ReasonCode != ReasonCodeScopeNotAllowed {
+		t.Fatalf("scope change did not take effect: %+v", decision)
+	}
+	current = db.ProgramProfile{Services: []string{"https"}, Scope: []string{"app.example"}, WindowStart: "09:00", WindowEnd: "10:00"}
+	guard.SetClock(func() time.Time { return time.Date(2026, 12, 9, 11, 0, 0, 0, time.Local) })
+	if decision := guard.Check(req); decision.Allowed || decision.ReasonCode != ReasonCodeWindowClosed {
+		t.Fatalf("window change did not take effect: %+v", decision)
+	}
+}
+
+// 限速等待可能跨越时间窗边界；等待结束后必须按当前策略重新判断，不能直接发出请求。
+func TestWaitRechecksWindowAfterPacing(t *testing.T) {
+	guard := NewGuard()
+	open := db.ProgramProfile{RPS: 50, WindowStart: "09:00", WindowEnd: "17:00"}
+	closed := db.ProgramProfile{RPS: 50, WindowStart: "09:00", WindowEnd: "10:00"}
+	guard.SetClock(func() time.Time { return time.Date(2026, 12, 9, 11, 0, 0, 0, time.Local) })
+	calls := 0
+	guard.SetProgramLoader(func(int64) (db.ProgramProfile, error) {
+		calls++
+		if calls <= 2 {
+			return open, nil
+		}
+		return closed, nil
+	})
+	if paced, err := guard.Wait(t.Context(), 7); err != nil || paced {
+		t.Fatalf("first pacing slot = (%v, %v), want no wait", paced, err)
+	}
+	paced, err := guard.Wait(t.Context(), 7)
+	if err == nil || !strings.Contains(err.Error(), "时间窗已关闭") {
+		t.Fatalf("post-wait policy recheck = %v, want a closed-window error", err)
+	}
+	if !paced {
+		t.Fatal("second pacing slot did not report the delay it took")
+	}
+	if calls < 3 {
+		t.Fatalf("policy was read %d times, want a re-read after the delay", calls)
+	}
+	if _, delay := guard.reserveRateSlot(7, 20*time.Millisecond); delay != 20*time.Millisecond {
+		t.Fatalf("aborted wait did not release its slot: delay = %s", delay)
+	}
+}
+
+func TestGuardProgramRateWait(t *testing.T) {
+	guard := NewGuard()
+	guard.SetProgramLoader(func(int64) (db.ProgramProfile, error) {
+		return db.ProgramProfile{RPS: 100}, nil
+	})
+	start := time.Now()
+	if paced, err := guard.Wait(t.Context(), 7); err != nil || paced {
+		t.Fatalf("first wait = (%v, %v), want no delay", paced, err)
+	}
+	if paced, err := guard.Wait(t.Context(), 7); err != nil || !paced {
+		t.Fatalf("second wait = (%v, %v), want a rate slot", paced, err)
+	}
+	if elapsed := time.Since(start); elapsed < 5*time.Millisecond {
+		t.Fatalf("second paced request returned after %s; expected a rate slot", elapsed)
+	}
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := guard.Wait(cancelled, 7); err == nil {
+		t.Fatal("cancelled wait returned nil")
+	}
+}
+
+// An idle period must not leave a claimed slot in the past: the next caller
+// starts from the current time, so subsequent requests keep the full interval
+// instead of bursting right after an old slot.
+func TestRateReservationDoesNotReuseElapsedSlot(t *testing.T) {
+	guard := NewGuard()
+	now := time.Date(2026, 12, 12, 10, 0, 0, 0, time.Local)
+	guard.SetClock(func() time.Time { return now })
+
+	if _, delay := guard.reserveRateSlot(7, 100*time.Millisecond); delay != 0 {
+		t.Fatalf("first slot delay = %s, want 0", delay)
+	}
+	now = now.Add(150 * time.Millisecond)
+	reservation, delay := guard.reserveRateSlot(7, 100*time.Millisecond)
+	if delay != 0 || !reservation.at.Equal(now) {
+		t.Fatalf("idle claim = (%s, %s), want slot at %s", reservation.at, delay, now)
+	}
+	if _, delay := guard.reserveRateSlot(7, 100*time.Millisecond); delay != 100*time.Millisecond {
+		t.Fatalf("next slot delay = %s, want one full interval after the idle claim", delay)
+	}
+}
+
+// A slower RPS re-anchors the next slot to the last claim; the old interval's
+// already-scheduled slot must not be reused.
+func TestRateReservationAppliesNewIntervalFromLastClaim(t *testing.T) {
+	guard := NewGuard()
+	start := time.Date(2026, 12, 12, 10, 0, 0, 0, time.Local)
+	now := start
+	guard.SetClock(func() time.Time { return now })
+
+	guard.reserveRateSlot(7, 100*time.Millisecond)
+	now = start.Add(50 * time.Millisecond)
+	reservation, delay := guard.reserveRateSlot(7, 2*time.Second)
+	want := start.Add(2 * time.Second)
+	if delay != 1950*time.Millisecond || !reservation.at.Equal(want) {
+		t.Fatalf("changed-policy claim = (%s, %s), want slot at %s", reservation.at, delay, want)
+	}
+	now = start.Add(60 * time.Millisecond)
+	if _, delay := guard.reserveRateSlot(7, 2*time.Second); delay != 3940*time.Millisecond {
+		t.Fatalf("next slot delay = %s, want 2s after the previous claim", delay)
+	}
+}
+
+// A cancelled wait must give its slot back; otherwise the next request waits
+// behind a reservation nobody will ever use.
+func TestWaitReleasesCancelledRateReservation(t *testing.T) {
+	guard := NewGuard()
+	now := time.Date(2026, 12, 12, 10, 0, 0, 0, time.Local)
+	guard.SetClock(func() time.Time { return now })
+	guard.SetProgramLoader(func(int64) (db.ProgramProfile, error) {
+		return db.ProgramProfile{RPS: 100}, nil
+	})
+	if paced, err := guard.Wait(t.Context(), 7); err != nil || paced {
+		t.Fatalf("first wait = (%v, %v), want no delay", paced, err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if paced, err := guard.Wait(ctx, 7); err == nil || paced {
+		t.Fatalf("cancelled wait = (%v, %v), want an error without reporting a wait", paced, err)
+	}
+	if _, delay := guard.reserveRateSlot(7, 10*time.Millisecond); delay != 10*time.Millisecond {
+		t.Fatalf("post-cancellation delay = %s, want the released slot at one interval", delay)
+	}
+}
+
+func TestResolveAndCheckUsesResolvedAddresses(t *testing.T) {
+	guard := NewGuard()
+	guard.SetHostIPs(nil)
+	guard.SetResolver(func(_ context.Context, host string) ([]net.IP, error) {
+		switch host {
+		case "public.example":
+			return []net.IP{net.ParseIP("10.1.2.3")}, nil
+		case "metadata.example":
+			return []net.IP{net.ParseIP("169.254.169.254")}, nil
+		}
+		return nil, errors.New("no such host")
+	})
+	ctx := context.Background()
+
+	decision, ips := guard.ResolveAndCheck(ctx, CheckRequest{
+		Mode: ModeDirect, TaskID: 1, Host: "public.example", Port: 443,
+		AuthorizedCIDRs: mustCIDRs("192.168.0.0/16"),
+	})
+	if decision.Allowed || decision.ReasonCode != ReasonCodeEnvelopeNotMatched {
+		t.Fatalf("resolved private address escaped the envelope: %+v", decision)
+	}
+	if len(ips) != 1 || ips[0].String() != "10.1.2.3" {
+		t.Fatalf("returned addresses = %v, want the checked address", ips)
+	}
+
+	if decision, _ := guard.ResolveAndCheck(ctx, CheckRequest{
+		Mode: ModeDirect, Host: "metadata.example", Port: 80,
+	}); decision.Allowed {
+		t.Fatal("resolved metadata address was allowed")
+	}
+
+	if decision, _ := guard.ResolveAndCheck(ctx, CheckRequest{
+		Mode: ModeDirect, Host: "missing.example", Port: 80,
+	}); decision.Allowed || decision.ReasonCode != ReasonCodeDNSResolutionFailed {
+		t.Fatalf("resolution failure = %+v", decision)
+	}
+}
+
+func TestGuardAppliesAddressPolicyToResolvedIPs(t *testing.T) {
+	guard := NewGuard()
+	guard.SetHostIPs(nil)
+	block := []db.AssetInterceptRule{rule("cidr", "10.8.0.0/16", "block")}
+	decision := guard.Check(CheckRequest{
+		Mode: ModeDirect, Host: "public.example", Port: 443,
+		ResolvedIPs: []net.IP{net.ParseIP("10.8.0.5")},
+		BlockRules:  block,
+	})
+	if decision.Allowed || decision.ReasonCode != ReasonCodeBlockRule {
+		t.Fatalf("resolved address did not hit the block rule: %+v", decision)
+	}
+
+	decision = guard.Check(CheckRequest{
+		Mode: ModePivot, Host: "public.example", Port: 443,
+		ResolvedIPs:     []net.IP{net.ParseIP("10.1.2.3")},
+		AuthorizedCIDRs: mustCIDRs("192.168.0.0/16"),
+	})
+	if decision.Allowed || decision.ReasonCode != ReasonCodeEnvelopeNotMatched {
+		t.Fatalf("pivot envelope ignored the resolved address: %+v", decision)
+	}
+}
+
+// 主机名命中 scope 不代表它解析出的地址都在授权范围内；每个最终地址都要
+// 经过 scope 与 excluded 的地址条目检查。
+func TestGuardAppliesProgramAddressScopeToResolvedIPs(t *testing.T) {
+	guard := NewGuard()
+	guard.SetHostIPs(nil)
+	current := db.ProgramProfile{Scope: []string{"app.example", "10.0.0.0/8"}}
+	guard.SetProgramLoader(func(int64) (db.ProgramProfile, error) { return current, nil })
+
+	req := CheckRequest{
+		Mode: ModeDirect, TaskID: 1, Host: "app.example", Port: 443,
+		ResolvedIPs: []net.IP{net.ParseIP("10.1.2.3")},
+	}
+	if decision := guard.Check(req); !decision.Allowed {
+		t.Fatalf("in-scope address rejected: %+v", decision)
+	}
+	req.ResolvedIPs = []net.IP{net.ParseIP("192.0.2.5")}
+	if decision := guard.Check(req); decision.Allowed || decision.ReasonCode != ReasonCodeScopeNotAllowed {
+		t.Fatalf("resolved address outside scope = %+v", decision)
+	}
+
+	current = db.ProgramProfile{Scope: []string{"app.example"}, Excluded: []string{"10.8.0.0/16"}}
+	req.ResolvedIPs = []net.IP{net.ParseIP("10.8.0.5")}
+	if decision := guard.Check(req); decision.Allowed || decision.ReasonCode != ReasonCodeScopeNotAllowed {
+		t.Fatalf("resolved address in excluded = %+v", decision)
+	}
+	// Domain-only scope constrains the name, not the hosting address.
+	req.ResolvedIPs = []net.IP{net.ParseIP("192.0.2.5")}
+	if decision := guard.Check(req); !decision.Allowed {
+		t.Fatalf("domain-scoped name with an unrestricted address rejected: %+v", decision)
+	}
+}
+
+func TestGuardPivotRequiresLocalResolution(t *testing.T) {
+	guard := NewGuard()
+	guard.SetHostIPs(nil)
+	decision := guard.Check(CheckRequest{Mode: ModePivot, Host: "public.example", Port: 443})
+	if decision.Allowed || decision.ReasonCode != ReasonCodeDNSUncontrolled {
+		t.Fatalf("remote-resolved pivot name = %+v", decision)
+	}
+	decision, ips := guard.ResolveAndCheck(context.Background(), CheckRequest{
+		Mode: ModePivot, Host: "public.example", Port: 443,
+		ResolvedIPs: []net.IP{net.ParseIP("192.0.2.10")},
+	})
+	if !decision.Allowed || len(ips) != 1 || ips[0].String() != "192.0.2.10" {
+		t.Fatalf("checked pivot addresses = %+v %v", decision, ips)
+	}
+}
+
+func TestReleaseMiddleRateReservationReschedulesWaiters(t *testing.T) {
+	guard := NewGuard()
+	now := time.Date(2026, 12, 12, 10, 0, 0, 0, time.Local)
+	guard.SetClock(func() time.Time { return now })
+
+	first, _ := guard.reserveRateSlot(7, 100*time.Millisecond)
+	middle, _ := guard.reserveRateSlot(7, 100*time.Millisecond)
+	third, _ := guard.reserveRateSlot(7, 100*time.Millisecond)
+	if !middle.at.Equal(now.Add(100*time.Millisecond)) || !third.at.Equal(now.Add(200*time.Millisecond)) {
+		t.Fatalf("initial slots = %s, %s", middle.at, third.at)
+	}
+	window := guard.rates[7]
+	changed := window.changed
+	guard.releaseRateSlot(7, middle)
+
+	pending := guard.rates[7].pending
+	if len(pending) != 2 || pending[0].id != first.id || pending[1].id != third.id {
+		t.Fatalf("pending after cancellation = %+v", pending)
+	}
+	if !pending[1].at.Equal(now.Add(100 * time.Millisecond)) {
+		t.Fatalf("later waiter was not advanced: %s", pending[1].at)
+	}
+	select {
+	case <-changed:
+	default:
+		t.Fatal("cancellation did not wake the remaining waiters")
+	}
+	if _, delay := guard.reserveRateSlot(7, 100*time.Millisecond); delay != 200*time.Millisecond {
+		t.Fatalf("new reservation delay = %s, want the rescheduled tail", delay)
+	}
+}
+
+// A caller whose computed delay is zero must still queue behind an earlier
+// reservation that has not been consumed or cancelled.
+func TestWaitDoesNotSkipOverdueReservation(t *testing.T) {
+	guard := NewGuard()
+	now := time.Date(2026, 12, 12, 10, 0, 0, 0, time.Local)
+	guard.SetClock(func() time.Time { return now })
+	guard.SetProgramLoader(func(int64) (db.ProgramProfile, error) {
+		return db.ProgramProfile{RPS: 100}, nil
+	})
+	first, _ := guard.reserveRateSlot(7, 10*time.Millisecond)
+	now = now.Add(20 * time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	if paced, err := guard.Wait(ctx, 7); err == nil || paced {
+		t.Fatalf("Wait skipped the overdue reservation: paced=%v err=%v", paced, err)
+	}
+	guard.releaseRateSlot(7, first)
+}
+
+// Auto pivot scope must load observations for the live session epoch; without
+// the epoch it has no observation set and refuses the target.
+func TestGuardPivotLoadsFootholdCIDRsForLiveEpoch(t *testing.T) {
+	guard := NewGuard()
+	guard.SetHostIPs(nil)
+	observed := mustCIDRs("10.1.2.3/32")
+	var gotName string
+	var gotEpoch int64
+	guard.SetFootholdCIDRsLoader(func(_ int64, name string, epoch int64) ([]*net.IPNet, error) {
+		gotName, gotEpoch = name, epoch
+		return observed, nil
+	})
+	req := CheckRequest{
+		Mode: ModePivot, TaskID: 7, Host: "10.1.2.3", Port: 80,
+		AutoPivotScope: true, AuthorizedCIDRs: mustCIDRs("10.0.0.0/8"),
+		PivotName: "pf", PivotEpoch: 12345,
+	}
+	if decision := guard.Check(req); !decision.Allowed {
+		t.Fatalf("live epoch was not used: %+v", decision)
+	}
+	if gotName != "pf" || gotEpoch != 12345 {
+		t.Fatalf("foothold loader saw name=%q epoch=%d", gotName, gotEpoch)
+	}
+	req.PivotEpoch = 0
+	if decision := guard.Check(req); decision.Allowed || decision.ReasonCode != ReasonCodeObservationNotMatched {
+		t.Fatalf("zero epoch = %+v, want observation_not_matched", decision)
 	}
 }

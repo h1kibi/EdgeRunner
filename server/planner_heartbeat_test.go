@@ -3,6 +3,8 @@ package server
 import (
 	"context"
 	"testing"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 // 心跳规划只有在所有槽位满载、前沿仍有排队意图、Watchdog 开启且没有待处理
@@ -87,4 +89,32 @@ func TestShouldSkipIdleHeartbeat(t *testing.T) {
 		t.Fatal("heartbeat skipped while a trigger was waiting")
 	}
 	task.drainTriggers()
+}
+
+// max_concurrency from a running task's ProgramProfile is read on every count,
+// so a policy edit changes both worker claims and the planner's derived caps
+// without restarting the task.
+func TestTaskWorkerCountAppliesLiveProgramPolicy(t *testing.T) {
+	m := &Manager{tasks: map[string]*Task{}}
+	task := &Task{ID: "7", ProgramProfile: db.ProgramProfile{MaxConcurrency: 1}}
+	m.tasks["7"] = task
+	e := NewEngine(m)
+	e.registerTaskRoutines(context.Background(), "7", 0)
+	e.setTaskWorkerCount("7", 3)
+
+	if got := e.TaskWorkerCount("7"); got != 1 {
+		t.Fatalf("worker count = %d, want live limit 1", got)
+	}
+	task.updateLifecycle(func(state *taskLifecycleState) {
+		state.ProgramProfile = db.ProgramProfile{MaxConcurrency: 2}
+	})
+	if got := e.TaskWorkerCount("7"); got != 2 {
+		t.Fatalf("worker count = %d, want raised limit 2", got)
+	}
+	task.updateLifecycle(func(state *taskLifecycleState) {
+		state.ProgramProfile = db.ProgramProfile{}
+	})
+	if got := e.TaskWorkerCount("7"); got != 3 {
+		t.Fatalf("worker count = %d, want goroutine count 3 after limit removed", got)
+	}
 }

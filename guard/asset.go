@@ -133,7 +133,11 @@ func (g *Guard) assetGateDecision(tool string, input json.RawMessage) (bool, str
 		exempt := groupPivotExempt(grp, allowedPorts)
 		for _, ip := range grp.IPs {
 			for _, port := range groupPorts(grp.Ports) {
-				decision := eg.Check(egress.CheckRequest{Mode: egress.ModeDirect, Host: ip, Port: port})
+				// This call is only the host-protection portion of the guard:
+				// loopback/link-local/metadata/control-port checks. Authorization
+				// and private-range policy are decided by the task rule table
+				// below, so do not let the task-less egress default deny here.
+				decision := eg.Check(egress.CheckRequest{Mode: egress.ModeDirect, Host: ip, Port: port, AllowBoundedProbe: true})
 				if decision.Allowed {
 					continue
 				}

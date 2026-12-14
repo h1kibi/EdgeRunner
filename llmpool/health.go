@@ -15,10 +15,10 @@ import (
 )
 
 // backoff is the cooling-off ladder, indexed by trip count: the 1st trip cools
-// for a minute, the 2nd for five, everything after that for half an hour. A
-// profile that is merely rate-limited recovers quickly; one that keeps failing
-// stops being probed every round.
-var backoff = []time.Duration{time.Minute, 5 * time.Minute, 30 * time.Minute}
+// for a minute, the 2nd for five, everything after that for ten. The ceiling is
+// ten minutes so one provider fault cannot leave a route waiting for half an
+// hour; a permanently failing profile is re-probed at that bounded interval.
+var backoff = []time.Duration{time.Minute, 5 * time.Minute, 10 * time.Minute}
 
 // State is one profile's circuit-breaker state.
 type State struct {
@@ -60,7 +60,7 @@ type Registry struct {
 // SetPolicy overrides the breaker's two knobs. softTrip: how many consecutive
 // transient failures trip it (0 = default softTripAfter; negative = transient
 // failures never trip it, leaving only the deterministic ones). cooldown: a fixed
-// cooling-off window (0 = the 1min/5min/30min ladder). Safe to call at any time.
+// cooling-off window (0 = the 1min/5min/10min ladder). Safe to call at any time.
 func (r *Registry) SetPolicy(softTrip int, cooldown time.Duration) {
 	r.mu.Lock()
 	defer r.mu.Unlock()

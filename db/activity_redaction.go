@@ -89,3 +89,49 @@ WHERE task_id = $1::text
 	}
 	return total, nil
 }
+
+// CountActivitySecretMatches counts activity rows containing find for one task.
+// It never returns the matched text, only the row count, so an audit can run
+// before a destructive replacement.
+func (d *DB) CountActivitySecretMatches(taskID int64, find string) (int64, error) {
+	if d == nil {
+		return 0, nil
+	}
+	if taskID <= 0 {
+		return 0, errors.New("activity redaction requires task id")
+	}
+	find = strings.TrimSpace(find)
+	if find == "" {
+		return 0, nil
+	}
+	var count int64
+	err := d.QueryRow(`SELECT COUNT(*) FROM activity
+WHERE exploration_id = (SELECT exploration_id FROM tasks WHERE id=$1)
+  AND (position($2 in COALESCE(summary,'')) > 0 OR position($2 in COALESCE(detail,'')) > 0)`,
+		taskID, find).Scan(&count)
+	return count, err
+}
+
+// CountLLMRecordSecretMatches counts recorded LLM rows containing find for one
+// task. It never returns the matched text.
+func (d *DB) CountLLMRecordSecretMatches(taskID int64, find string) (int64, error) {
+	if d == nil {
+		return 0, nil
+	}
+	if taskID <= 0 {
+		return 0, errors.New("llm record redaction requires task id")
+	}
+	find = strings.TrimSpace(find)
+	if find == "" {
+		return 0, nil
+	}
+	var count int64
+	err := d.QueryRow(`SELECT COUNT(*) FROM llm_records
+WHERE task_id=$1::text
+  AND (position($2 in COALESCE(request_body,'')) > 0
+    OR position($2 in COALESCE(response_body,'')) > 0
+    OR position($2 in COALESCE(raw_request,'')) > 0
+    OR position($2 in COALESCE(raw_response,'')) > 0)`,
+		strconv.FormatInt(taskID, 10), find).Scan(&count)
+	return count, err
+}

@@ -161,6 +161,18 @@ func (s *Server) agentFindingTrafficAccessTyped(ctx context.Context, id int64, k
 			return 0, fmt.Errorf("%w：漏洞记录 #%d 不存在。请确认编号来源：finding_id 是漏洞记录编号，finding_node_id 是探索节点编号（两者不能互填）", db.ErrFindingNotFound, id)
 		}
 	default:
+		// An explicit finding_id on a read prefers the exact record id. Only when no
+		// such record exists do we fall back to the legacy node-id interpretation;
+		// otherwise a node-id collision could redirect the read to another finding.
+		if !write {
+			findingID, err = s.m.pg.FindingIDByRecordIDAnyTask(id)
+			if err != nil {
+				return 0, err
+			}
+			if findingID > 0 {
+				break
+			}
+		}
 		// Legacy callers (older prompts, UI paths) still send one bare number. It is
 		// resolved as before — task-scoped when a task is known — and the ambiguity is
 		// logged in db.FindingIDForAnyIDInTask.

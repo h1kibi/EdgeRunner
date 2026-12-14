@@ -82,9 +82,15 @@ type Spec struct {
 	BridgeLang  string // php | jsp | aspx | node | python
 	BridgeMode  string // full | half | oneshot；空值默认 full
 	TargetHint  string
+	// DialAddr is the checked host:port the driver dials. Empty means Host:Port
+	// (or the bridge URL host). Host stays the identity used for registration,
+	// fingerprints and SSH host-key checks; this pins the socket to an address
+	// the outbound policy already inspected.
+	DialAddr string
 }
 
-// Driver 是通道驱动接口。DialContext 的 addr 允许为域名，由跳板远端解析。
+// Driver 是通道驱动接口。DialContext 的 addr 应为已检查的 IP:port；
+// 调用方先用 Guard 解析并核验，远端解析的域名会被 SOCKS5 前检查拒绝。
 type Driver interface {
 	DialContext(ctx context.Context, network, addr string) (net.Conn, error)
 	Healthy(ctx context.Context) error
@@ -157,12 +163,14 @@ func (s *Session) InternalProxyURL() string {
 	return "socks5://artex:" + s.token + "@127.0.0.1:" + strconv.Itoa(s.port)
 }
 
-// ExternalProxyURL 返回供外部 CLI 使用的 socks5h 地址，域名由跳板远端解析。
+// ExternalProxyURL 返回供外部 CLI 使用的 socks5 地址。使用 socks5（而不是
+// socks5h）让客户端在本地解析域名，SOCKS5 服务端看到的才是实际拨号地址；
+// 远端解析无法在连接前核验，服务端已拒绝域名目标。
 func (s *Session) ExternalProxyURL() string {
 	if s == nil {
 		return ""
 	}
-	return "socks5h://artex:" + s.token + "@127.0.0.1:" + strconv.Itoa(s.port)
+	return "socks5://artex:" + s.token + "@127.0.0.1:" + strconv.Itoa(s.port)
 }
 
 // Stats 返回会话当前统计快照。
@@ -209,6 +217,27 @@ type Config struct {
 	IdleTimeout time.Duration
 	// Now 供测试替换时钟。
 	Now func() time.Time
+}
+
+// LocalError marks a pivot-open failure caused by local configuration or
+// registration. TargetContacted distinguishes a failure before any target
+// connection from one after the target was reached, so credential accounting
+// does not treat either as an authentication rejection.
+type LocalError struct {
+	err       error
+	contacted bool
+}
+
+func (e *LocalError) Error() string         { return e.err.Error() }
+func (e *LocalError) Unwrap() error         { return e.err }
+func (e *LocalError) TargetContacted() bool { return e.contacted }
+
+func localErrorf(format string, args ...any) error {
+	return &LocalError{err: fmt.Errorf(format, args...)}
+}
+
+func postContactLocalErrorf(format string, args ...any) error {
+	return &LocalError{err: fmt.Errorf(format, args...), contacted: true}
 }
 
 // Manager 在进程内管理任务的全部跳板会话。
@@ -312,36 +341,36 @@ func entryFingerprint(spec Spec) string {
 
 func (m *Manager) OpenWithAuth(ctx context.Context, spec Spec, auth Auth) (*Session, error) {
 	if spec.Name == "" {
-		return nil, errors.New("跳板名称不能为空")
+		return nil, localErrorf("跳板名称不能为空")
 	}
 	switch spec.Mode {
 	case ModeSSH:
 		if spec.Host == "" || spec.Port <= 0 || spec.User == "" {
-			return nil, errors.New("SSH 跳板必须填写 host、port 与 user")
+			return nil, localErrorf("SSH 跳板必须填写 host、port 与 user")
 		}
 		if auth.Password == "" && len(auth.PrivateKey) == 0 {
-			return nil, errors.New("SSH 跳板缺少密码或私钥")
+			return nil, localErrorf("SSH 跳板缺少密码或私钥")
 		}
 	case ModeHTTPBridge:
 		if spec.BridgeURL == "" {
-			return nil, errors.New("HTTP 桥接必须填写 bridge_url")
+			return nil, localErrorf("HTTP 桥接必须填写 bridge_url")
 		}
 	case ModePortForward:
 		if spec.Host == "" || spec.Port <= 0 {
-			return nil, errors.New("端口转发必须填写 host 与 port")
+			return nil, localErrorf("端口转发必须填写 host 与 port")
 		}
 	default:
-		return nil, fmt.Errorf("不支持的跳板模式：%s", spec.Mode)
+		return nil, localErrorf("不支持的跳板模式：%s", spec.Mode)
 	}
 
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
-		return nil, errors.New("跳板管理器已关闭")
+		return nil, localErrorf("跳板管理器已关闭")
 	}
 	if _, exists := m.sessions[spec.Name]; exists {
 		m.mu.Unlock()
-		return nil, fmt.Errorf("跳板名称已存在：%s", spec.Name)
+		return nil, localErrorf("跳板名称已存在：%s", spec.Name)
 	}
 	m.mu.Unlock()
 
@@ -350,7 +379,7 @@ func (m *Manager) OpenWithAuth(ctx context.Context, spec Spec, auth Auth) (*Sess
 		var ok bool
 		parent, ok = m.Get(spec.ViaPivot)
 		if !ok {
-			return nil, fmt.Errorf("上级跳板不存在：%s", spec.ViaPivot)
+			return nil, localErrorf("上级跳板不存在：%s", spec.ViaPivot)
 		}
 	}
 
@@ -372,19 +401,19 @@ func (m *Manager) OpenWithAuth(ctx context.Context, spec Spec, auth Auth) (*Sess
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		_ = driver.Close()
-		return nil, fmt.Errorf("创建回环监听失败：%w", err)
+		return nil, postContactLocalErrorf("创建回环监听失败：%w", err)
 	}
 	token, err := randomToken(24)
 	if err != nil {
 		_ = listener.Close()
 		_ = driver.Close()
-		return nil, err
+		return nil, postContactLocalErrorf("生成回环口令失败：%w", err)
 	}
 	addr, ok := listener.Addr().(*net.TCPAddr)
 	if !ok {
 		_ = listener.Close()
 		_ = driver.Close()
-		return nil, errors.New("回环监听地址类型异常")
+		return nil, postContactLocalErrorf("回环监听地址类型异常")
 	}
 
 	rt := newSessionRuntime(driver, token, m.cfg.OnDegraded)
@@ -420,13 +449,13 @@ func (m *Manager) OpenWithAuth(ctx context.Context, spec Spec, auth Auth) (*Sess
 		m.mu.Unlock()
 		_ = listener.Close()
 		_ = driver.Close()
-		return nil, errors.New("跳板管理器已关闭")
+		return nil, postContactLocalErrorf("跳板管理器已关闭")
 	}
 	if _, exists := m.sessions[spec.Name]; exists {
 		m.mu.Unlock()
 		_ = listener.Close()
 		_ = driver.Close()
-		return nil, fmt.Errorf("跳板名称已存在：%s", spec.Name)
+		return nil, postContactLocalErrorf("跳板名称已存在：%s", spec.Name)
 	}
 	m.sessions[spec.Name] = sess
 	m.order = append(m.order, sess)
@@ -658,18 +687,34 @@ func (m *Manager) checkTarget(session *Session, host string, port int) egress.De
 	}
 	cfg := m.cfg
 	m.mu.Unlock()
-	return cfg.Guard.Check(egress.CheckRequest{
-		Mode:               egress.ModePivot,
-		TaskID:             cfg.TaskID,
-		Host:               host,
-		Port:               port,
-		BlockRules:         cfg.BlockRules,
-		AllowRules:         cfg.AllowRules,
-		AutoPivotScope:     cfg.AutoPivotScope,
-		PivotCloudMetadata: cfg.PivotCloudMetadata,
-		PivotName:          session.Name,
-		PivotEpoch:         session.StartedAt.UnixNano(),
-	})
+	check := func() egress.Decision {
+		return cfg.Guard.Check(egress.CheckRequest{
+			Mode:               egress.ModePivot,
+			TaskID:             cfg.TaskID,
+			Host:               host,
+			Port:               port,
+			BlockRules:         cfg.BlockRules,
+			AllowRules:         cfg.AllowRules,
+			AutoPivotScope:     cfg.AutoPivotScope,
+			PivotCloudMetadata: cfg.PivotCloudMetadata,
+			PivotName:          session.Name,
+			PivotEpoch:         session.StartedAt.UnixNano(),
+		})
+	}
+	decision := check()
+	if !decision.Allowed || cfg.Guard == nil {
+		return decision
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	paced, err := cfg.Guard.Wait(ctx, cfg.TaskID)
+	if err != nil {
+		return egress.Decision{Reason: "出站限速等待失败：" + err.Error()}
+	}
+	if paced {
+		decision = check()
+	}
+	return decision
 }
 
 func randomToken(n int) (string, error) {

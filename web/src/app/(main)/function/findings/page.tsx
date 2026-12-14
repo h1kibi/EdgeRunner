@@ -11,6 +11,7 @@ import {
   ClockIcon,
   DownloadIcon,
   InfoIcon,
+  RefreshCwIcon,
   SearchIcon,
   ShieldAlertIcon,
   TriangleAlertIcon,
@@ -45,6 +46,7 @@ import type {
   ActiveFindingRetest,
   Finding,
   FindingAssetNode,
+  FindingCaseGroup,
   FindingGroup,
   FindingStats,
   FindingStatus,
@@ -53,6 +55,7 @@ import type {
 import { cn } from "@/lib/utils";
 
 import { AssetTree, assetPathOf } from "./_components/asset-tree";
+import { CaseGroups } from "./_components/case-groups";
 import {
   FINDING_STATUSES,
   type FindingEdit,
@@ -68,10 +71,10 @@ import {
 const FINDING_LIST_PREFERENCE_KEY = "artex_finding_list_preferences";
 
 // 列表视图:flat = 跨任务平铺大表(默认);grouped = 按任务分组折叠;
-// asset = 左侧资产树 + 右侧该子树下的发现。
-type FindingView = "flat" | "grouped" | "asset";
+// case = 按 finding_cases 根因归组;asset = 左侧资产树 + 右侧该子树下的发现。
+type FindingView = "flat" | "grouped" | "case" | "asset";
 
-const FINDING_VIEWS: FindingView[] = ["flat", "grouped", "asset"];
+const FINDING_VIEWS: FindingView[] = ["flat", "grouped", "case", "asset"];
 
 // 资产树的一次性快照。与另外两个视图不同,资产视图不轮询:进入视图、改筛选、
 // 或本页改动了发现之后才重新查询。
@@ -117,6 +120,12 @@ function findingGroupKey(group: FindingGroup) {
   return group.task_id === null ? UNASSIGNED_TASK : String(group.task_id);
 }
 
+function findingGroupLabel(group: FindingGroup) {
+  if (group.task_id === null) return "未关联任务";
+  if (group.task_name) return `${group.task_name}（任务 #${group.task_id}）`;
+  return `任务 #${group.task_id}`;
+}
+
 const EMPTY_STATS: FindingStats = {
   total: 0,
   pending: 0,
@@ -139,6 +148,14 @@ export default function FindingsPage() {
   const [query, setQuery] = React.useState("");
   const [expanded, setExpanded] = React.useState<string | null>(null);
   const [flat, setFlat] = React.useState<FlatFindingsState>(EMPTY_FLAT_STATE);
+  const [caseGroups, setCaseGroups] = React.useState<FindingCaseGroup[]>([]);
+  const [caseTotal, setCaseTotal] = React.useState(0);
+  const [caseGroupTotal, setCaseGroupTotal] = React.useState(0);
+  const [casePage, setCasePage] = React.useState(1);
+  const [casePageSize, setCasePageSize] = React.useState(10);
+  const [caseLoading, setCaseLoading] = React.useState(false);
+  const [caseError, setCaseError] = React.useState("");
+  const [caseMembersRefresh, setCaseMembersRefresh] = React.useState(0);
   const [flatPage, setFlatPage] = React.useState(1);
   const [flatPageSize, setFlatPageSize] = React.useState(20);
   const [assetTree, setAssetTree] = React.useState<AssetTreeState>(EMPTY_ASSET_TREE);
@@ -251,7 +268,7 @@ export default function FindingsPage() {
   // 导出弹窗状态:范围(当前筛选/全部/选中) × 格式(md 单文件/md 分文件 zip/csv/json)。
   const [exportOpen, setExportOpen] = React.useState(false);
   const [exportScope, setExportScope] = React.useState<"filtered" | "all" | "selected">("filtered");
-  const [exportFormat, setExportFormat] = React.useState<"md-single" | "md-zip" | "csv" | "json">("md-single");
+  const [exportFormat, setExportFormat] = React.useState<"md-single" | "docx" | "md-zip" | "csv" | "json">("md-single");
   const [exporting, setExporting] = React.useState(false);
 
   const toggleSelected = React.useCallback((id: string, checked: boolean) => {
@@ -299,6 +316,9 @@ export default function FindingsPage() {
   }
 
   const flatRequest = React.useRef(0);
+  const caseRequest = React.useRef(0);
+  const caseLoadingRef = React.useRef(false);
+  const casePagingRef = React.useRef({ page: casePage, pageSize: casePageSize });
   const assetTreeRequest = React.useRef(0);
   const groupRequests = React.useRef<Record<string, number>>({});
   const groupsRequest = React.useRef(0);
@@ -307,6 +327,7 @@ export default function FindingsPage() {
   const groupFindingsRef = React.useRef(groupFindings);
   const visibleGroupKeysRef = React.useRef<Set<string>>(new Set());
   flatStateRef.current = flat;
+  caseLoadingRef.current = caseLoading;
   expandedGroupsRef.current = expandedGroups;
   groupFindingsRef.current = groupFindings;
   visibleGroupKeysRef.current = new Set(groups.map(findingGroupKey));
@@ -340,6 +361,59 @@ export default function FindingsPage() {
       setFlat((current) => ({ ...current, loading: false }));
     }
   }, [activeAssetScope, filterFingerprint, flatPage, flatPageSize, severity, status, vulnclass, task, query, sort]);
+
+  // 按根因视图分页：服务端返回当前页的根因桶与每桶第一页成员；桶内翻页走
+  // case_id 过滤的平铺接口。请求失败时保留上次快照并显式提示。
+  const loadCases = React.useCallback(async () => {
+    const requestFilter = filterFingerprint;
+    const request = ++caseRequest.current;
+    if (activeFilterFingerprint.current !== requestFilter) {
+      setCaseLoading(false);
+      return;
+    }
+    setCaseLoading(true);
+    try {
+      const result = await api.findingsCaseView(
+        { severity, status, vulnclass, task, query, sort },
+        {
+          page: casePage,
+          pageSize: casePageSize,
+        },
+      );
+      if (request !== caseRequest.current) return;
+      if (activeFilterFingerprint.current !== requestFilter) {
+        setCaseLoading(false);
+        return;
+      }
+      setCaseGroups(result.groups);
+      setCaseTotal(result.total);
+      setCaseGroupTotal(result.group_total);
+      setCaseError("");
+      setCaseLoading(false);
+    } catch (error) {
+      if (request !== caseRequest.current) return;
+      if (activeFilterFingerprint.current !== requestFilter) {
+        setCaseLoading(false);
+        return;
+      }
+      setCaseError((error as Error).message || "根因视图加载失败");
+      setCaseLoading(false);
+    }
+  }, [casePage, casePageSize, filterFingerprint, query, severity, sort, status, task, vulnclass]);
+  const loadCasesRef = React.useRef(loadCases);
+  loadCasesRef.current = loadCases;
+
+  const loadCaseMembers = React.useCallback(
+    (caseKey: string, page: number, pageSize: number) =>
+      api.findingsPage({ page, pageSize, severity, status, vulnclass, task, query, sort, caseId: caseKey }),
+    [query, severity, sort, status, task, vulnclass],
+  );
+
+  // 人工调整根因成员后同时重拉桶与已展开的成员页，避免计数和列表停留在旧值。
+  const refreshCaseMembership = React.useCallback(() => {
+    setCaseMembersRefresh((n) => n + 1);
+    void loadCases();
+  }, [loadCases]);
 
   // loadAssetTree 取整棵资产树。树不随选中节点变化(否则选一下就塌成一条链),
   // 所以这里不带 assetScope。
@@ -487,6 +561,11 @@ export default function FindingsPage() {
         void loadFlat();
         return;
       }
+      if (view === "case") {
+        setCaseMembersRefresh((n) => n + 1);
+        void loadCases();
+        return;
+      }
       void refreshGroups();
       const key = finding.task_id ?? UNASSIGNED_TASK;
       const state = groupFindingsRef.current[key];
@@ -496,7 +575,7 @@ export default function FindingsPage() {
         void loadGroup(key, Math.min(state.page, lastPage), state.pageSize);
       }
     },
-    [loadAssetTree, loadFlat, loadGroup, refreshGroups, view],
+    [loadAssetTree, loadCases, loadFlat, loadGroup, refreshGroups, view],
   );
 
   // Reset every view's pagination and expansion when a shared finding filter changes.
@@ -508,6 +587,11 @@ export default function FindingsPage() {
     setGroupFindings({});
     setFlatPage(1);
     setFlat(EMPTY_FLAT_STATE);
+    setCaseGroups([]);
+    setCaseTotal(0);
+    setCaseGroupTotal(0);
+    setCasePage(1);
+    setCaseError("");
     // 筛选变了树也会变,原先选中的节点可能已经不在树里,退回「全部资产」。
     setAssetScope(null);
     setAssetTree(EMPTY_ASSET_TREE);
@@ -527,6 +611,25 @@ export default function FindingsPage() {
     void loadAssetTree();
   }, [activeRetestFingerprint, loadAssetTree, preferencesHydrated, view]);
 
+  // A page or page-size change is itself a retry. Issue the request directly so
+  // a previous in-flight load or error cannot suppress it.
+  React.useEffect(() => {
+    const previous = casePagingRef.current;
+    casePagingRef.current = { page: casePage, pageSize: casePageSize };
+    if (previous.page === casePage && previous.pageSize === casePageSize) return;
+    setCaseError("");
+    if (preferencesHydrated && view === "case") void loadCasesRef.current();
+  }, [casePage, casePageSize, preferencesHydrated, view]);
+
+  // Retest completion can change member rows without changing the group total.
+  // Bump a token so open member pages re-read their current page.
+  const retestFingerprintRef = React.useRef(activeRetestFingerprint);
+  React.useEffect(() => {
+    if (retestFingerprintRef.current === activeRetestFingerprint) return;
+    retestFingerprintRef.current = activeRetestFingerprint;
+    if (view === "case") setCaseMembersRefresh((n) => n + 1);
+  }, [activeRetestFingerprint, view]);
+
   // 只轮询当前视图:平铺视图刷当前页,分组视图刷组头与每个已展开的组(其分页彼此独立)。
   // 资产视图只查一次(见下面的 return),它的左树是导航结构,没必要每 5 秒重算。
   // 等偏好水合后再发首个请求,否则会先按默认视图/筛选白拉一次。
@@ -536,6 +639,10 @@ export default function FindingsPage() {
     const refresh = () => {
       if (view === "flat" || view === "asset") {
         if (!flatStateRef.current.loading) void loadFlat();
+        return;
+      }
+      if (view === "case") {
+        if (!caseLoadingRef.current) void loadCases();
         return;
       }
       void refreshGroups();
@@ -549,7 +656,7 @@ export default function FindingsPage() {
     if (view === "asset") return;
     const timer = setInterval(refresh, 5000);
     return () => clearInterval(timer);
-  }, [activeRetestFingerprint, loadFlat, loadGroup, preferencesHydrated, refreshGroups, view]);
+  }, [activeRetestFingerprint, loadCases, loadFlat, loadGroup, preferencesHydrated, refreshGroups, view]);
 
   React.useEffect(() => {
     const lastPage = Math.max(1, Math.ceil(groupTotal / pageSize));
@@ -561,6 +668,11 @@ export default function FindingsPage() {
     const lastPage = Math.max(1, Math.ceil(flat.total / flatPageSize));
     if (flatPage > lastPage) setFlatPage(lastPage);
   }, [flat.loaded, flat.total, flatPage, flatPageSize]);
+
+  React.useEffect(() => {
+    const lastPage = Math.max(1, Math.ceil(caseGroupTotal / casePageSize));
+    if (casePage > lastPage) setCasePage(lastPage);
+  }, [caseGroupTotal, casePage, casePageSize]);
 
   // Whole-table aggregates (stat cards + vuln-class options) — independent of the
   // current page, so they stay exact.
@@ -761,8 +873,10 @@ export default function FindingsPage() {
   ];
 
   // 导出弹窗里「当前筛选」的条数:两个视图的筛选一致,只是统计口径来源不同。
-  // 平铺与资产视图共用 flat 列表状态,分组视图的口径来自组接口的 finding_total。
-  const filteredTotal = view === "grouped" ? total : flat.total;
+  // 平铺/按根因/资产视图共用 flat 列表状态,分组视图的口径来自组接口的 finding_total。
+  let filteredTotal = flat.total;
+  if (view === "grouped") filteredTotal = total;
+  else if (view === "case") filteredTotal = caseTotal;
   const assetPath = React.useMemo(
     () => (view === "asset" ? assetPathOf(assetTree.nodes, assetScope) : []),
     [assetScope, assetTree.nodes, view],
@@ -807,11 +921,51 @@ export default function FindingsPage() {
                 setFlatPage(1);
               }}
               pageSizeOptions={[10, 20, 50, 100]}
+              label="发现列表分页"
             />
           </>
         )}
       </CardContent>
     </Card>
+  );
+
+  // 按根因:当前筛选下按 case_id 归并;每桶成员在卡片内单独分页。
+  const caseListCard = caseError ? (
+    <Card className="gap-0 py-0">
+      <CardContent className="px-0">
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-3 px-4 py-4 text-destructive text-sm"
+        >
+          <span className="min-w-0 break-words">根因视图加载失败：{caseError}</span>
+          <Button size="sm" variant="outline" onClick={() => void loadCases()}>
+            <RefreshCwIcon /> 重试
+          </Button>
+        </div>
+      </CardContent>
+    </Card>
+  ) : caseLoading && caseGroups.length === 0 ? (
+    <Card className="gap-0 py-0">
+      <CardContent className="flex min-h-36 items-center justify-center px-0">
+        <Spinner />
+      </CardContent>
+    </Card>
+  ) : (
+    <CaseGroups
+      groups={caseGroups}
+      groupPage={casePage}
+      groupPageSize={casePageSize}
+      groupTotal={caseGroupTotal}
+      memberRefresh={caseMembersRefresh}
+      onGroupPageChange={setCasePage}
+      onGroupPageSizeChange={(nextSize) => {
+        setCasePageSize(nextSize);
+        setCasePage(1);
+      }}
+      loadMembers={loadCaseMembers}
+      onMembershipChanged={refreshCaseMembership}
+      {...rowProps}
+    />
   );
 
   return (
@@ -825,6 +979,7 @@ export default function FindingsPage() {
           <TabsList>
             <TabsTrigger value="flat">全部发现</TabsTrigger>
             <TabsTrigger value="grouped">按任务分组</TabsTrigger>
+            <TabsTrigger value="case">按根因</TabsTrigger>
             <TabsTrigger value="asset">按资产</TabsTrigger>
           </TabsList>
         </Tabs>
@@ -961,6 +1116,8 @@ export default function FindingsPage() {
 
         {view === "flat" && flatListCard}
 
+        {view === "case" && <div className="flex flex-col gap-2">{caseListCard}</div>}
+
         {view === "asset" && (
           <div className="grid min-h-0 items-start gap-4 lg:grid-cols-[20rem_minmax(0,1fr)] xl:grid-cols-[24rem_minmax(0,1fr)]">
             <Card className="gap-0 py-3 lg:sticky lg:top-4">
@@ -1020,6 +1177,7 @@ export default function FindingsPage() {
             {groups.map((group) => {
               const key = findingGroupKey(group);
               const groupOpen = expandedGroups.has(key);
+              const groupLabel = findingGroupLabel(group);
               const state = groupFindings[key] ?? {
                 items: [],
                 total: group.count,
@@ -1046,11 +1204,7 @@ export default function FindingsPage() {
                         />
                         <div className="flex min-w-0 flex-col gap-1">
                           <CardTitle className="truncate text-sm">
-                            {group.task_id === null
-                              ? "未关联 / 任务已删除"
-                              : group.task_name
-                                ? `${group.task_name}（任务 #${group.task_id}）`
-                                : `任务 #${group.task_id}`}
+                            {group.task_id === null ? "未关联 / 任务已删除" : groupLabel}
                           </CardTitle>
                           <CardDescription className="truncate" title={group.task_description}>
                             {group.task_description || "来源任务不可用"}
@@ -1100,6 +1254,7 @@ export default function FindingsPage() {
                             total={state.total}
                             onPageChange={(nextPage) => void loadGroup(key, nextPage, state.pageSize)}
                             onPageSizeChange={(nextSize) => void loadGroup(key, 1, nextSize)}
+                            label={`${groupLabel}成员分页`}
                           />
                         </>
                       )}
@@ -1123,6 +1278,7 @@ export default function FindingsPage() {
                 setPage(1);
               }}
               pageSizeOptions={[5, 10, 20]}
+              label="任务分组分页"
             />
           </div>
         )}
@@ -1234,6 +1390,9 @@ export default function FindingsPage() {
               <RadioGroup value={exportFormat} onValueChange={(v) => setExportFormat(v as typeof exportFormat)}>
                 <label htmlFor="export-format-md-single" className="flex items-center gap-2 text-sm">
                   <RadioGroupItem id="export-format-md-single" value="md-single" /> Markdown 汇总报告（单个 .md 文件）
+                </label>
+                <label htmlFor="export-format-docx" className="flex items-center gap-2 text-sm">
+                  <RadioGroupItem id="export-format-docx" value="docx" /> Word 文档（.docx）
                 </label>
                 <label htmlFor="export-format-md-zip" className="flex items-center gap-2 text-sm">
                   <RadioGroupItem id="export-format-md-zip" value="md-zip" /> Markdown 分文件（一漏洞一 .md,打包 .zip）

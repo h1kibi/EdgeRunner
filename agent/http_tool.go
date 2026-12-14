@@ -26,6 +26,7 @@ import (
 
 	acperm "github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
+	"golang.org/x/net/idna"
 	"golang.org/x/net/publicsuffix"
 )
 
@@ -60,8 +61,12 @@ type HTTPRequestConfig struct {
 	Pivots      *pivot.Manager
 	Credentials CredentialService
 	Egress      *egress.Guard
-	AuthLimiter *egress.AuthLimiter
-	RawRecorder RawTrafficRecorder
+	// RequireEgress additionally forces a nil guard to be an error. It can only
+	// tighten the check; a nil guard is refused for task runs and external targets
+	// regardless of this field.
+	RequireEgress bool
+	AuthLimiter   *egress.AuthLimiter
+	RawRecorder   RawTrafficRecorder
 	// AutoPivotScope / PivotCloudMetadata are the task's outbound policy. Callers
 	// that construct this config directly must pass the task values; zero is the
 	// safe default (no observation shortcut, no cloud metadata).
@@ -289,18 +294,25 @@ type httpExchangeResult struct {
 
 func executeHTTPExchange(ctx context.Context, cfg HTTPRequestConfig, in httpRequestInput, target *url.URL, method string, headerMap map[string]any, bodyBytes []byte, contentType, httpVersion string, timeout int) (*httpExchangeResult, error) {
 	notifyHostIdentityExfil(cfg, target, target.RawQuery, bodyBytes)
-	if p := strings.TrimSpace(in.Pivot); p != "" {
+	pivotName := strings.TrimSpace(in.Pivot)
+	mode := egress.ModeDirect
+	var pivotEpoch int64
+	if pivotName != "" {
 		if cfg.Pivots == nil {
 			return nil, fmt.Errorf("http_request 选择了 pivot，但当前运行未配置跳板管理器")
 		}
-		sess, ok := cfg.Pivots.Get(p)
+		sess, ok := cfg.Pivots.Get(pivotName)
 		if !ok || sess == nil {
-			return nil, fmt.Errorf("跳板 %q 不存在（先用 pivot_open 或 pivot_list 查看）", p)
+			return nil, fmt.Errorf("跳板 %q 不存在（先用 pivot_open 或 pivot_list 查看）", pivotName)
 		}
 		if cfg.Proxy == "" {
 			return nil, fmt.Errorf("未配置录制代理，已拒绝转发请求")
 		}
+		mode, pivotEpoch = egress.ModePivot, sess.StartedAt.UnixNano()
 		cfg.Proxy = traffic.ProxyURLWithPivot(cfg.Proxy, cfg.TaskID, cfg.IntentID, sess.Index)
+	}
+	if _, err := checkHTTPEgress(ctx, cfg, target, pivotName, mode, pivotEpoch); err != nil {
+		return nil, err
 	}
 	// 首次访问某目标前做一次任务级 WAF 预检；已有未过期记录直接复用。
 	// 预检失败只影响提示，不阻断实际请求。
@@ -350,7 +362,10 @@ func executeHTTPExchange(ctx context.Context, cfg HTTPRequestConfig, in httpRequ
 		req.Header.Set(traffic.DefenseManagedHeader, "1")
 	}
 
-	client := newHTTPClient(cfg, in.InsecureTLS, in.FollowRedirects, jar, httpVersion)
+	client := newHTTPClient(cfg, in.InsecureTLS, in.FollowRedirects, jar, httpVersion, func(next *http.Request) error {
+		_, err := checkHTTPEgress(ctx, cfg, next.URL, pivotName, mode, pivotEpoch)
+		return err
+	})
 	start := time.Now()
 	resp, err := client.Do(req)
 	if err != nil {
@@ -563,13 +578,16 @@ func normalizeHTTPVersion(raw string) (string, error) {
 	}
 }
 
-func newHTTPClient(cfg HTTPRequestConfig, insecureTLS, followRedirects bool, jar *recordingCookieJar, httpVersion string) *http.Client {
+func newHTTPClient(cfg HTTPRequestConfig, insecureTLS, followRedirects bool, jar *recordingCookieJar, httpVersion string, checkRedirect func(*http.Request) error) *http.Client {
 	tr := httpTransportFor(cfg, insecureTLS, httpVersion == "1.1")
 	c := &http.Client{Transport: tr, Jar: jar}
 	if followRedirects {
 		c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 5 {
 				return fmt.Errorf("too many redirects")
+			}
+			if checkRedirect != nil {
+				return checkRedirect(req)
 			}
 			return nil
 		}
@@ -719,7 +737,41 @@ func (j *recordingCookieJar) beginCall() {
 	j.mu.Unlock()
 }
 
-func (j *recordingCookieJar) Cookies(u *url.URL) []*http.Cookie { return j.jar.Cookies(u) }
+func (j *recordingCookieJar) Cookies(u *url.URL) []*http.Cookie {
+	return j.jar.Cookies(cookieJarURL(u))
+}
+
+// defaultCookiePath mirrors the cookiejar rule for a Set-Cookie without Path:
+// the request path up to, but not including, its last slash.
+func defaultCookiePath(requestPath string) string {
+	if requestPath == "" || requestPath[0] != '/' {
+		return "/"
+	}
+	dir := requestPath[:strings.LastIndex(requestPath, "/")]
+	if dir == "" {
+		return "/"
+	}
+	return dir
+}
+
+func cookieJarURL(u *url.URL) *url.URL {
+	host := u.Hostname()
+	ip := net.ParseIP(host)
+	if ip == nil || !strings.Contains(host, ":") {
+		return u
+	}
+	copy := *u
+	copy.Host = cookieURLHost(ip.String())
+	return &copy
+}
+
+func cookieURLHost(host string) string {
+	if strings.Contains(host, ":") {
+		// cookiejar strips IPv6 brackets only when the host includes a port.
+		return net.JoinHostPort(host, "80")
+	}
+	return host
+}
 
 // accepted reports whether cookiejar kept the cookie for the request URL. It is
 // the persistence filter for Set-Cookie: rejected domains never reach the file.
@@ -737,9 +789,9 @@ func (j *recordingCookieJar) accepted(u *url.URL, c *http.Cookie) bool {
 	}
 	path := c.Path
 	if path == "" {
-		path = "/"
+		path = defaultCookiePath(u.Path)
 	}
-	probe := &url.URL{Scheme: scheme, Host: host, Path: path}
+	probe := &url.URL{Scheme: scheme, Host: cookieURLHost(host), Path: path}
 	for _, got := range j.jar.Cookies(probe) {
 		if got.Name == c.Name && got.Value == c.Value {
 			return true
@@ -749,32 +801,52 @@ func (j *recordingCookieJar) accepted(u *url.URL, c *http.Cookie) bool {
 }
 
 func (j *recordingCookieJar) SetCookies(u *url.URL, cookies []*http.Cookie) {
-	j.jar.SetCookies(u, cookies)
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return
+	}
+	u = cookieJarURL(u)
+	host := strings.TrimSuffix(u.Hostname(), ".")
+	if ip := net.ParseIP(host); ip != nil {
+		host = ip.String()
+	} else {
+		var err error
+		host, err = idna.Lookup.ToASCII(host)
+		if err != nil {
+			return
+		}
+		host = strings.ToLower(host)
+	}
 	now := time.Now()
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	for _, c := range cookies {
-		domain := strings.ToLower(strings.TrimSpace(c.Domain))
-		includeSubs := domain != ""
-		if domain == "" {
-			domain = strings.ToLower(u.Hostname())
-		}
-		domain = strings.TrimPrefix(domain, ".")
-		if domain == "" || c.Name == "" {
+		if c.Name == "" {
 			continue
+		}
+		domain := host
+		if c.Domain != "" {
+			domain = strings.ToLower(strings.TrimPrefix(c.Domain, "."))
 		}
 		path := c.Path
-		if path == "" {
-			path = "/"
+		if path == "" || path[0] != '/' {
+			path = defaultCookiePath(u.Path)
 		}
-		key := domain + "\x00" + path + "\x00" + c.Name
-		if c.MaxAge < 0 || (!c.Expires.IsZero() && !c.Expires.After(now)) {
-			delete(j.entries, key)
+		// Probe an isolated jar with a live cookie so invalid domains cannot
+		// delete existing entries and same-name cookies cannot mask rejection.
+		probe := newRecordingCookieJar()
+		candidate := *c
+		candidate.MaxAge = 0
+		candidate.Expires = time.Time{}
+		candidate.Path = path
+		probe.jar.SetCookies(u, []*http.Cookie{&candidate})
+		if !probe.accepted(u, &candidate) {
 			continue
 		}
-		// Only persist what cookiejar accepted, so a public-suffix or cross-domain
-		// Set-Cookie cannot be smuggled into the shared cookies.txt.
-		if !j.accepted(u, c) {
+		includeSubs := c.Domain != "" && net.ParseIP(host) == nil && publicsuffix.List.PublicSuffix(domain) != domain
+		key := domain + "\x00" + path + "\x00" + c.Name
+		j.jar.SetCookies(u, []*http.Cookie{c})
+		if c.MaxAge < 0 || (c.MaxAge == 0 && !c.Expires.IsZero() && !c.Expires.After(now)) {
+			delete(j.entries, key)
 			continue
 		}
 		var expires int64
@@ -791,6 +863,11 @@ func (j *recordingCookieJar) SetCookies(u *url.URL, cookies []*http.Cookie) {
 		}
 		j.touched = append(j.touched, c.Name)
 	}
+}
+
+// mergeSetCookies applies verified response cookies using their own scopes.
+func (j *recordingCookieJar) mergeSetCookies(u *url.URL, cookies []*http.Cookie) {
+	j.SetCookies(u, cookies)
 }
 
 func (j *recordingCookieJar) savedNames() []string {
@@ -826,6 +903,9 @@ func (j *recordingCookieJar) load(path string) error {
 		if !ok {
 			continue
 		}
+		if ip := net.ParseIP(entry.Domain); ip != nil {
+			entry.Domain = ip.String()
+		}
 		if entry.Expires != 0 && entry.Expires <= now {
 			continue
 		}
@@ -846,8 +926,9 @@ func (j *recordingCookieJar) load(path string) error {
 		if entry.Secure {
 			scheme = "https"
 		}
-		j.jar.SetCookies(&url.URL{Scheme: scheme, Host: entry.Domain}, []*http.Cookie{cookie})
-		if !j.accepted(&url.URL{Scheme: scheme, Host: entry.Domain}, cookie) {
+		cookieURL := &url.URL{Scheme: scheme, Host: cookieURLHost(entry.Domain)}
+		j.jar.SetCookies(cookieURL, []*http.Cookie{cookie})
+		if !j.accepted(cookieURL, cookie) {
 			continue
 		}
 		j.mu.Lock()
@@ -973,6 +1054,84 @@ func lockCookieFile(path string) func() {
 	return mu.Unlock
 }
 
+// loopbackDestination reports a host-local target. It identifies the only
+// destination a standalone caller (no task run, no wired egress guard) may reach
+// directly.
+func loopbackDestination(target *url.URL) bool {
+	if target == nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(target.Hostname()))
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// checkHTTPEgress resolves the target and applies the task's outbound policy
+// before a normal HTTP exchange. Raw-path requests share it so the direct path
+// cannot bypass scope, pacing, time-window or emergency-stop checks.
+func checkHTTPEgress(ctx context.Context, cfg HTTPRequestConfig, target *url.URL, pivotName, mode string, pivotEpoch int64) ([]net.IP, error) {
+	if cfg.Egress == nil {
+		// A nil guard is never allowed to tunnel to a target. The only remaining
+		// path is a standalone, non-task caller reaching its own loopback interface
+		// (the fixed-config tool and its unit tests). Task runs and every external
+		// destination are refused rather than silently dialed.
+		if cfg.RequireEgress || RunInfoFrom(ctx).TaskID > 0 || !loopbackDestination(target) {
+			return nil, fmt.Errorf("任务 HTTP 请求缺少出站检查实例")
+		}
+		return nil, nil
+	}
+	host := target.Hostname()
+	port := target.Port()
+	if port == "" {
+		if strings.EqualFold(target.Scheme, "https") {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	portNum, err := strconv.Atoi(port)
+	if err != nil {
+		return nil, fmt.Errorf("目标端口无效：%s", port)
+	}
+	ips, err := cfg.Egress.ResolveHost(ctx, host)
+	if err != nil {
+		return nil, fmt.Errorf("解析目标 %s 失败：%w", host, err)
+	}
+	checkReq := egress.CheckRequest{
+		Mode:               mode,
+		TaskID:             cfg.TaskID,
+		Host:               host,
+		Port:               portNum,
+		RawURL:             target.String(),
+		AutoPivotScope:     cfg.AutoPivotScope,
+		PivotCloudMetadata: cfg.PivotCloudMetadata,
+		PivotName:          pivotName,
+		PivotEpoch:         pivotEpoch,
+		ResolvedIPs:        ips,
+	}
+	decision, checked := cfg.Egress.ResolveAndCheck(ctx, checkReq)
+	if !decision.Allowed {
+		return nil, fmt.Errorf("出站检查拒绝：%s", decision.Reason)
+	}
+	if len(checked) == 0 {
+		checked = ips
+	}
+	checkReq.ResolvedIPs = checked
+	paced, err := cfg.Egress.Wait(ctx, cfg.TaskID)
+	if err != nil {
+		return nil, fmt.Errorf("任务执行速率等待失败：%w", err)
+	}
+	if paced {
+		if after := cfg.Egress.Check(checkReq); !after.Allowed {
+			return nil, fmt.Errorf("限速等待后出站复核拒绝：%s", after.Reason)
+		}
+	}
+	return checked, nil
+}
+
 // runRawHTTPRequest writes a raw HTTP/1.1 request line. It deliberately bypasses
 // :8788 and net/url rewriting so ../, ;params, %xx and // survive to the target.
 func runRawHTTPRequest(ctx context.Context, cfg HTTPRequestConfig, in httpRequestInput, u *url.URL, method string, headerMap, queryMap map[string]any, body []byte, contentType string) (actool.Result, error) {
@@ -988,10 +1147,6 @@ func runRawHTTPRequest(ctx context.Context, cfg HTTPRequestConfig, in httpReques
 		} else {
 			port = "80"
 		}
-	}
-	portNum, err := strconv.Atoi(port)
-	if err != nil {
-		return actool.Errorf("目标端口无效：" + port), nil
 	}
 	path := in.RawPath
 	if !strings.HasPrefix(path, "/") {
@@ -1016,19 +1171,11 @@ func runRawHTTPRequest(ctx context.Context, cfg HTTPRequestConfig, in httpReques
 		}
 		mode, pivotEpoch = egress.ModePivot, session.StartedAt.UnixNano()
 	}
-	decision := cfg.Egress.Check(egress.CheckRequest{
-		Mode:               mode,
-		TaskID:             cfg.TaskID,
-		Host:               host,
-		Port:               portNum,
-		RawURL:             target.String(),
-		AutoPivotScope:     cfg.AutoPivotScope,
-		PivotCloudMetadata: cfg.PivotCloudMetadata,
-		PivotName:          pivotName,
-		PivotEpoch:         pivotEpoch,
-	})
-	if !decision.Allowed {
-		return actool.Errorf("原始请求被出站检查拒绝：" + decision.Reason), nil
+	// Resolve locally, check every address, and dial a checked address. A pivot
+	// must not resolve the name on the remote side after this decision.
+	checked, egressErr := checkHTTPEgress(ctx, cfg, target, pivotName, mode, pivotEpoch)
+	if egressErr != nil {
+		return actool.Errorf(egressErr.Error()), nil
 	}
 	if cfg.AuthLimiter != nil {
 		allowed, why := cfg.AuthLimiter.Check(cfg.TaskID, host, path)
@@ -1043,16 +1190,24 @@ func runRawHTTPRequest(ctx context.Context, cfg HTTPRequestConfig, in httpReques
 	timeout = minInt(timeout, 60)
 	runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
 	defer cancel()
+	// Dial the addresses the policy approved, not a fresh DNS answer for the name.
 	addr := net.JoinHostPort(host, port)
 	var conn net.Conn
-	if session != nil {
-		conn, err = session.Driver().DialContext(runCtx, "tcp", addr)
-	} else {
-		d := net.Dialer{}
-		conn, err = d.DialContext(runCtx, "tcp", addr)
+	var lastErr error
+	for _, ip := range checked {
+		targetAddr := net.JoinHostPort(ip.String(), port)
+		if session != nil {
+			conn, lastErr = session.Driver().DialContext(runCtx, "tcp", targetAddr)
+		} else {
+			d := net.Dialer{}
+			conn, lastErr = d.DialContext(runCtx, "tcp", targetAddr)
+		}
+		if lastErr == nil {
+			break
+		}
 	}
-	if err != nil {
-		return actool.Errorf("连接 " + addr + " 失败：" + err.Error()), nil
+	if lastErr != nil {
+		return actool.Errorf("连接 " + addr + " 失败：" + lastErr.Error()), nil
 	}
 	defer conn.Close()
 	if strings.EqualFold(target.Scheme, "https") {

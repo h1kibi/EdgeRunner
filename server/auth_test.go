@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -59,6 +60,29 @@ func TestAuthInitFailsClosedWhenDataSourceUnavailable(t *testing.T) {
 	}
 	if strings.Contains(w.Body.String(), "token") {
 		t.Fatalf("读失败时不应签发 token: %s", w.Body.String())
+	}
+}
+
+func TestRequireAuthBindsAuditOperatorToTokenSubject(t *testing.T) {
+	s := &Server{jwtKey: []byte(strings.Repeat("k", 32))}
+	token, err := signJWT(s.jwtKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var operator string
+	h := s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		operator = auditOperator(r, "spoofed")
+		w.WriteHeader(http.StatusOK)
+	}))
+	req := httptest.NewRequest(http.MethodPost, "/api/tasks/1/control", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if operator != sharedAdminAuditLabel {
+		t.Fatalf("audit operator = %q, want %q", operator, sharedAdminAuditLabel)
 	}
 }
 

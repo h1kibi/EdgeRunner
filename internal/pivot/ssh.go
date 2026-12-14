@@ -120,12 +120,19 @@ type sshDriver struct {
 	entryFingerprint string
 }
 
+// DialError marks a failure before the SSH handshake, so no credential was
+// sent and an authentication-attempt budget may be refunded.
+type DialError struct{ err error }
+
+func (e *DialError) Error() string { return fmt.Sprintf("连接 SSH 跳板失败：%v", e.err) }
+func (e *DialError) Unwrap() error { return e.err }
+
 func newSSHDriver(ctx context.Context, spec Spec, auth Auth, parent *Session, cfg Config) (*sshDriver, error) {
 	var methods []ssh.AuthMethod
 	if len(auth.PrivateKey) > 0 {
 		signer, err := ssh.ParsePrivateKey(auth.PrivateKey)
 		if err != nil {
-			return nil, fmt.Errorf("解析 SSH 私钥失败：%w", err)
+			return nil, localErrorf("解析 SSH\u0020私钥失败：%w", err)
 		}
 		methods = append(methods, ssh.PublicKeys(signer))
 	}
@@ -136,6 +143,10 @@ func newSSHDriver(ctx context.Context, spec Spec, auth Auth, parent *Session, cf
 		return nil, errors.New("SSH 跳板缺少可用认证方式")
 	}
 	hostPort := net.JoinHostPort(spec.Host, fmt.Sprint(spec.Port))
+	dialAddr := strings.TrimSpace(spec.DialAddr)
+	if dialAddr == "" {
+		dialAddr = hostPort
+	}
 	var hostKeyCallback ssh.HostKeyCallback
 	if cfg.InsecureHostKeys {
 		hostKeyCallback = ssh.InsecureIgnoreHostKey()
@@ -155,12 +166,12 @@ func newSSHDriver(ctx context.Context, spec Spec, auth Auth, parent *Session, cf
 	var conn net.Conn
 	var err error
 	if parent != nil && parent.Driver() != nil {
-		conn, err = parent.Driver().DialContext(dialCtx, "tcp", hostPort)
+		conn, err = parent.Driver().DialContext(dialCtx, "tcp", dialAddr)
 	} else {
-		conn, err = (&net.Dialer{}).DialContext(dialCtx, "tcp", hostPort)
+		conn, err = (&net.Dialer{}).DialContext(dialCtx, "tcp", dialAddr)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("连接 SSH 跳板失败：%w", err)
+		return nil, &DialError{err: err}
 	}
 	sshConn, chans, reqs, err := ssh.NewClientConn(conn, hostPort, clientCfg)
 	if err != nil {

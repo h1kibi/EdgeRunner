@@ -69,6 +69,8 @@ func TestFindingDTOReadsReproductionFromNodePayload(t *testing.T) {
 			"steps": []map[string]any{{
 				"request":         "POST /admin/exec HTTP/1.1",
 				"response":        "HTTP/1.1 200 OK",
+				"expected":        "命令执行回显",
+				"proves":          "RCE 成立",
 				"traffic_id":      "abc123",
 				"evidence_status": "verified",
 			}},

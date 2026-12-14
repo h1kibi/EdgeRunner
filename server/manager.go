@@ -72,6 +72,14 @@ type Task struct {
 	FinishReason         string                 `json:"finish_reason"`          // 任务实际结束原因;空=未结束或历史未知
 	AutoPivotScope       bool                   `json:"auto_pivot_scope"`
 	PivotCloudMetadata   bool                   `json:"pivot_cloud_metadata"`
+	EngagementType       pgdb.EngagementType    `json:"engagement_type"`
+	ProgramProfile       pgdb.ProgramProfile    `json:"program_profile"`
+	ReadOnly             bool                   `json:"read_only"`
+	ReadOnlyReason       string                 `json:"read_only_reason"`
+	EmergencyStopped     bool                   `json:"emergency_stopped"`
+	EmergencyReason      string                 `json:"emergency_reason,omitempty"`
+	EmergencyOperator    string                 `json:"emergency_operator,omitempty"`
+	EmergencyAt          int64                  `json:"emergency_at,omitempty"`
 	FirstRunAt           int64                  `json:"first_run_at,omitempty"`
 	DeadlineAt           int64                  `json:"deadline_at,omitempty"`
 	Store                *pgdb.ExplorationStore `json:"-"`
@@ -122,6 +130,13 @@ type taskLifecycleState struct {
 	CategoryName       string
 	AutoPivotScope     bool
 	PivotCloudMetadata bool
+	ProgramProfile     pgdb.ProgramProfile
+	ReadOnly           bool
+	ReadOnlyReason     string
+	EmergencyStopped   bool
+	EmergencyReason    string
+	EmergencyOperator  string
+	EmergencyAt        int64
 }
 
 func (t *Task) lifecycleSnapshot() taskLifecycleState {
@@ -152,6 +167,13 @@ func (t *Task) lifecycleSnapshotLocked() taskLifecycleState {
 		CategoryName:       t.CategoryName,
 		AutoPivotScope:     t.AutoPivotScope,
 		PivotCloudMetadata: t.PivotCloudMetadata,
+		ProgramProfile:     cloneProgramProfile(t.ProgramProfile),
+		ReadOnly:           t.ReadOnly,
+		ReadOnlyReason:     t.ReadOnlyReason,
+		EmergencyStopped:   t.EmergencyStopped,
+		EmergencyReason:    t.EmergencyReason,
+		EmergencyOperator:  t.EmergencyOperator,
+		EmergencyAt:        t.EmergencyAt,
 	}
 }
 
@@ -301,6 +323,7 @@ func (t *Task) SuspendRuntime(listeners *agent.ListenerManager) {
 		return
 	}
 	t.CloseTaskPivots()
+	t.closeTagBridges()
 	if listeners != nil {
 		if taskID, err := strconv.ParseInt(t.ID, 10, 64); err == nil && taskID > 0 {
 			listeners.CloseTask(taskID)
@@ -411,6 +434,13 @@ func (t *Task) updateLifecycle(update func(*taskLifecycleState)) {
 	t.CategoryName = state.CategoryName
 	t.AutoPivotScope = state.AutoPivotScope
 	t.PivotCloudMetadata = state.PivotCloudMetadata
+	t.ProgramProfile = cloneProgramProfile(state.ProgramProfile)
+	t.ReadOnly = state.ReadOnly
+	t.ReadOnlyReason = state.ReadOnlyReason
+	t.EmergencyStopped = state.EmergencyStopped
+	t.EmergencyReason = state.EmergencyReason
+	t.EmergencyOperator = state.EmergencyOperator
+	t.EmergencyAt = state.EmergencyAt
 	t.lifecycleMu.Unlock()
 }
 
@@ -501,6 +531,11 @@ type Manager struct {
 	// their in-memory mirrors. lifecycleMu makes snapshots race-free, but without
 	// this outer write lock an older request could commit first and publish last.
 	taskStateMu sync.Mutex
+	// healthMu guards the short-lived business-health block cache. Only blocking
+	// answers are cached: an allow answer must not hide an anomaly written during
+	// the TTL. The guard runs before every tool call.
+	healthMu    sync.Mutex
+	healthCache map[int64]healthCacheEntry
 	mu          sync.RWMutex
 	tasks       map[string]*Task
 	active      string
@@ -707,6 +742,12 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	m.egressGuard = egress.NewTaskGuard(m.taskForwardRules, 8787, 8788, pgPort, proxyPort)
 	m.egressGuard.SetAuthorizedCIDRsLoader(pg.ListTaskAuthorizedCIDRs)
 	m.egressGuard.SetFootholdCIDRsLoader(m.verifiedFootholdCIDRs)
+	m.egressGuard.SetProgramLoader(func(taskID int64) (pgdb.ProgramProfile, error) {
+		if taskID <= 0 || pg == nil {
+			return pgdb.ProgramProfile{}, nil
+		}
+		return pg.GetTaskProgramProfile(taskID)
+	})
 	intercept.RegisterSecretRedactor(m.redactKnownSecrets)
 	if proxyAddr != "" {
 		// TLS policy is a config-file decision (see config.Traffic): the proxy is the
@@ -742,6 +783,13 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 			tr.SetEgressGate(func(taskID int64, host string, req *http.Request) (bool, string) {
 				return m.checkEgressAllowed(taskID, host, req)
 			})
+			// Second line, on the address actually dialed. The gate above sees the
+			// request (name and URL); this hook sees the resolved address after DNS
+			// and pins the connection to it.
+			tr.SetEgressDial(m.egressDial)
+			// Third line, on each reuse of an already-open tunnel: the address it
+			// still reaches is checked against the current rules and policy.
+			tr.SetEgressPin(m.egressPin)
 			tr.SetDefenseHook(&trafficDefenseHook{m: m, proxy: tr.ProxyAddr()})
 			tr.SetPivotResolver(m.resolvePivotUpstream)
 			go func() {
@@ -837,14 +885,14 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 
 // ensureWorkspaceModule writes a minimal nested go.mod at the workspace root.
 // The workspace is runtime data (agent-generated scripts included), not part of
-// the ARTEX Go module. Creating the boundary is idempotent and never overwrites
+// the EdgeRunner Go module. Creating the boundary is idempotent and never overwrites
 // an existing file.
 func ensureWorkspaceModule(dir string) {
 	path := filepath.Join(dir, "go.mod")
 	if _, err := os.Stat(path); err == nil {
 		return
 	}
-	body := "// Generated by ARTEX: keep the runtime workspace out of the parent Go module.\nmodule artex-workspace\n\ngo 1.26\n"
+	body := "// Generated by EdgeRunner: keep the runtime workspace out of the parent Go module.\nmodule artex-workspace\n\ngo 1.26\n"
 	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
 		log.Printf("[workspace] 写入 %s 失败（不影响运行）: %v", path, err)
 	}
@@ -1387,7 +1435,30 @@ func (m *Manager) wireTaskAssetRules(t *Task) {
 	if t == nil || t.Guard == nil {
 		return
 	}
+	snap := t.lifecycleSnapshot()
 	t.Guard.SetEgressGuard(m.egressGuard)
+	t.Guard.SetEngagementPolicy(snap.ReadOnly, snap.ReadOnlyReason)
+	t.Guard.SetProgramProfile(snap.ProgramProfile)
+	t.Guard.SetToolActionResolver(m.toolProgramAction)
+	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
+	t.Guard.SetBusinessHealthCheck(func() (bool, string) {
+		return m.businessHealthPause(taskID)
+	})
+	t.Guard.SetStopCheck(func() (bool, string) {
+		snap := t.lifecycleSnapshot()
+		if !snap.EmergencyStopped {
+			return false, ""
+		}
+		operator := strings.TrimSpace(snap.EmergencyOperator)
+		if operator == "" {
+			operator = "unknown"
+		}
+		reason := strings.TrimSpace(snap.EmergencyReason)
+		if reason == "" {
+			reason = "未填写原因"
+		}
+		return true, "任务已紧急停止（操作者 " + operator + "，原因：" + reason + "）；清理完成前禁止新动作"
+	})
 	t.Guard.SetAllowedLoopbackPorts(func() map[int]struct{} {
 		if pm := t.PeekPivotManager(); pm != nil {
 			return pm.ActivePorts()
@@ -1397,10 +1468,84 @@ func (m *Manager) wireTaskAssetRules(t *Task) {
 	if m.assets == nil {
 		return
 	}
-	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
 	t.Guard.SetAssetIntercept(func() (block, allow []pgdb.AssetInterceptRule, err error) {
 		return m.taskAssetRules(taskID)
 	})
+}
+
+// toolProgramAction classifies user-defined tools that are absent from guard's
+// static switch. Custom HTTP tools belong to the external-tool category; command,
+// shell and script tools belong to the script category. System tools keep their
+// existing explicit mapping or no-target-effect behavior.
+func (m *Manager) toolProgramAction(tool string) (string, bool) {
+	if m == nil || m.pg == nil || strings.TrimSpace(tool) == "" {
+		return "", false
+	}
+	row, err := m.pg.GetTool(tool)
+	if err != nil || row == nil || row.System {
+		return "", false
+	}
+	switch strings.ToLower(strings.TrimSpace(row.Kind)) {
+	case "http":
+		return pgdb.ProgramActionMCP, true
+	case "command", "script", "shell":
+		return pgdb.ProgramActionScript, true
+	default:
+		return pgdb.ProgramActionMCP, true
+	}
+}
+
+// healthCacheEntry is one cached business-health block. Ten seconds keeps a
+// blocking anomaly from re-querying the ledger on every tool call. Allow answers
+// are deliberately not cached: an anomaly written after the read must apply to
+// the next high-impact action, not after a TTL.
+type healthCacheEntry struct {
+	blocked bool
+	reason  string
+	expires time.Time
+}
+
+const businessHealthCacheTTL = 10 * time.Second
+
+// businessHealthPause reports whether the task has an unreviewed business-health
+// anomaly. The ledger is the source of truth. Only a block is cached, so a new
+// anomaly applies immediately; an unreadable ledger fails closed because it
+// cannot prove that no anomaly is awaiting review.
+func (m *Manager) businessHealthPause(taskID int64) (bool, string) {
+	if m == nil || m.pg == nil || taskID <= 0 {
+		return false, ""
+	}
+	now := time.Now()
+	m.healthMu.Lock()
+	if entry, ok := m.healthCache[taskID]; ok && entry.blocked && now.Before(entry.expires) {
+		m.healthMu.Unlock()
+		return true, entry.reason
+	}
+	m.healthMu.Unlock()
+
+	summary, err := m.pg.SummarizeBusinessHealth(taskID)
+	if err != nil {
+		log.Printf("[business_health] task %d: 读取台账失败，暂停高风险动作: %v", taskID, err)
+		return true, "业务健康台账读取失败，无法确认是否存在待复核异常"
+	}
+	if summary.UnreviewedAnomalies == 0 {
+		m.healthMu.Lock()
+		delete(m.healthCache, taskID)
+		m.healthMu.Unlock()
+		return false, ""
+	}
+	entry := healthCacheEntry{
+		blocked: true,
+		reason:  fmt.Sprintf("%d 个业务健康信号待复核", summary.UnreviewedAnomalies),
+		expires: now.Add(businessHealthCacheTTL),
+	}
+	m.healthMu.Lock()
+	if m.healthCache == nil {
+		m.healthCache = map[int64]healthCacheEntry{}
+	}
+	m.healthCache[taskID] = entry
+	m.healthMu.Unlock()
+	return true, entry.reason
 }
 
 // checkEgressAllowed applies the asset gate to one outbound request. The task is
@@ -1443,6 +1588,9 @@ func (m *Manager) checkEgressAllowed(taskID int64, host string, req *http.Reques
 	}
 
 	isConnect := req != nil && req.Method == http.MethodConnect
+	if blocked, reason := m.emergencyStopBlock(taskID); blocked {
+		return false, reason
+	}
 	rawURL := ""
 	_, port := egress.ExtractHostPort(host)
 	if req != nil {
@@ -1463,6 +1611,8 @@ func (m *Manager) checkEgressAllowed(taskID int64, host string, req *http.Reques
 			rawURL = req.URL.String()
 		}
 	}
+	// The outbound guard reads the task's current ProgramProfile on every call;
+	// the manager's task snapshot can be stale after an operator policy change.
 
 	mode := egress.ModeDirect
 	var autoPivotScope, pivotCloudMeta bool
@@ -1490,40 +1640,62 @@ func (m *Manager) checkEgressAllowed(taskID int64, host string, req *http.Reques
 		autoPivotScope, pivotCloudMeta = snap.AutoPivotScope, snap.PivotCloudMetadata
 	}
 
-	var block, effectiveAllow []pgdb.AssetInterceptRule
-	var ruleErr error
-	if mode == egress.ModeDirect {
-		block, effectiveAllow, ruleErr = m.taskAssetRules(taskID)
-		if isConnect && !allowHasHostRules(effectiveAllow) {
-			effectiveAllow = nil
-		}
-	}
-
 	eg := m.egressGuard
 	if eg == nil {
 		eg = egress.NewTaskGuard(m.taskForwardRules, 8787, 8788)
 		if m.pg != nil {
 			eg.SetAuthorizedCIDRsLoader(m.pg.ListTaskAuthorizedCIDRs)
 			eg.SetFootholdCIDRsLoader(m.verifiedFootholdCIDRs)
+			eg.SetProgramLoader(m.pg.GetTaskProgramProfile)
 		}
 	}
-	decision := eg.Check(egress.CheckRequest{
-		Mode:               mode,
-		TaskID:             taskID,
-		Host:               host,
-		Port:               port,
-		RawURL:             rawURL,
-		BlockRules:         block,
-		AllowRules:         effectiveAllow,
-		RuleErr:            ruleErr,
-		RulesLoaded:        mode == egress.ModeDirect,
-		AutoPivotScope:     autoPivotScope,
-		PivotCloudMetadata: pivotCloudMeta,
-		PivotName:          pivotName,
-		PivotEpoch:         pivotEpoch,
-	})
-	if !decision.Allowed {
-		return false, decision.Reason
+	// admit reads the task's rules and current policy at each call. It runs
+	// before pacing and again after it, so a rule or policy change during a
+	// rate-limit wait cannot ride on the earlier decision.
+	admit := func() (bool, string) {
+		var block, effectiveAllow []pgdb.AssetInterceptRule
+		var ruleErr error
+		if mode == egress.ModeDirect {
+			block, effectiveAllow, ruleErr = m.taskAssetRules(taskID)
+			if isConnect && !allowHasHostRules(effectiveAllow) {
+				effectiveAllow = nil
+			}
+		}
+		decision := eg.Check(egress.CheckRequest{
+			Mode:               mode,
+			TaskID:             taskID,
+			Host:               host,
+			Port:               port,
+			RawURL:             rawURL,
+			BlockRules:         block,
+			AllowRules:         effectiveAllow,
+			RuleErr:            ruleErr,
+			RulesLoaded:        mode == egress.ModeDirect,
+			AutoPivotScope:     autoPivotScope,
+			PivotCloudMetadata: pivotCloudMeta,
+			PivotName:          pivotName,
+			PivotEpoch:         pivotEpoch,
+		})
+		if !decision.Allowed {
+			return false, decision.Reason
+		}
+		return true, ""
+	}
+	if allowed, reason := admit(); !allowed {
+		return false, reason
+	}
+	waitCtx := context.Background()
+	if req != nil {
+		waitCtx = req.Context()
+	}
+	paced, err := eg.Wait(waitCtx, taskID)
+	if err != nil {
+		return false, "任务执行速率等待失败：" + err.Error()
+	}
+	if paced {
+		if allowed, reason := admit(); !allowed {
+			return false, "限速等待后复核拒绝：" + reason
+		}
 	}
 
 	if !isConnect && req != nil && req.URL != nil && m.authLimiter != nil {
@@ -1541,6 +1713,87 @@ func (m *Manager) checkEgressAllowed(taskID int64, host string, req *http.Reques
 				}
 			}
 		}
+	}
+	return true, ""
+}
+
+// egressDial applies the task's current policy to one actual direct dial and
+// returns the address the connection must use. It runs immediately before the
+// TCP handshake, after the request-level gate and after DNS, so it is the point
+// that can refuse a name whose answer changed, a private address a public name
+// rebinds to, or a resolved address the current rules no longer allow. Returning
+// a literal IP pins the dial: a second lookup cannot redirect it.
+//
+// Pacing is not repeated here — one dial is one connection, and the request-level
+// gate already paced the request that caused it.
+func (m *Manager) egressDial(ctx context.Context, taskID int64, host string, port int, rawURL string) (net.IP, bool, string) {
+	if strings.TrimSpace(host) == "" || port < 1 || port > 65535 {
+		return nil, false, fmt.Sprintf("实际拨号目标无效 %q:%d", host, port)
+	}
+	if blocked, reason := m.emergencyStopBlock(taskID); blocked {
+		return nil, false, reason
+	}
+	eg := m.egressGuard
+	if eg == nil {
+		return nil, false, "出站保护未配置，已拒绝实际拨号"
+	}
+	block, allow, ruleErr := m.taskAssetRules(taskID)
+	// A CONNECT carries no path yet, so URL-only allow rules cannot authorize it.
+	if rawURL == "" && !allowHasHostRules(allow) {
+		allow = nil
+	}
+	decision, ips := eg.ResolveAndCheck(ctx, egress.CheckRequest{
+		Mode:        egress.ModeDirect,
+		TaskID:      taskID,
+		Host:        host,
+		Port:        port,
+		RawURL:      rawURL,
+		BlockRules:  block,
+		AllowRules:  allow,
+		RuleErr:     ruleErr,
+		RulesLoaded: true,
+	})
+	if !decision.Allowed {
+		return nil, false, decision.Reason
+	}
+	if len(ips) == 0 {
+		return nil, false, "目标 " + host + " 没有可拨号地址"
+	}
+	return ips[0], true, ""
+}
+
+// egressPin re-checks an already-open target connection before another request
+// is sent over it. The request gate sees the name; the tunnel still points at the
+// address authorized when it was opened. This applies the task's current rules
+// and policy to that literal address, so a narrowed block list or an address the
+// policy no longer allows stops the request even though the tunnel is still
+// usable at the TCP level.
+func (m *Manager) egressPin(ctx context.Context, taskID int64, host string, port int, rawURL string, ip net.IP) (bool, string) {
+	if ip == nil || port < 1 || port > 65535 {
+		return false, "复用连接的目标地址无效"
+	}
+	if blocked, reason := m.emergencyStopBlock(taskID); blocked {
+		return false, reason
+	}
+	eg := m.egressGuard
+	if eg == nil {
+		return false, "出站保护未配置，已拒绝复用连接"
+	}
+	block, allow, ruleErr := m.taskAssetRules(taskID)
+	decision := eg.Check(egress.CheckRequest{
+		Mode:        egress.ModeDirect,
+		TaskID:      taskID,
+		Host:        host,
+		Port:        port,
+		RawURL:      rawURL,
+		BlockRules:  block,
+		AllowRules:  allow,
+		RuleErr:     ruleErr,
+		RulesLoaded: true,
+		ResolvedIPs: []net.IP{ip},
+	})
+	if !decision.Allowed {
+		return false, decision.Reason
 	}
 	return true, ""
 }
@@ -1645,6 +1898,8 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 		TimeoutSeconds: pt.TimeoutSeconds, PlanHeartbeatSeconds: pt.PlanHeartbeatSeconds,
 		CoverageEnabled: pt.CoverageEnabled, FinishReason: pt.FinishReason,
 		AutoPivotScope: pt.AutoPivotScope, PivotCloudMetadata: pt.PivotCloudMetadata,
+		EngagementType: pt.EngagementType, ProgramProfile: pt.ProgramProfile,
+		ReadOnly: pt.ReadOnly, ReadOnlyReason: pt.ReadOnlyReason,
 		FirstRunAt: unixOrZero(pt.FirstRunAt), DeadlineAt: unixOrZero(pt.DeadlineAt),
 		Store: store, Guard: guard.NewWithInterceptor(ic), notify: make(chan struct{}, 1),
 	}
@@ -1675,6 +1930,88 @@ func (m *Manager) UpdateTaskMetadata(taskID string, patch pgdb.TaskPatch) (*Task
 		state.PinnedAt = unixOrZero(updated.PinnedAt)
 	})
 	return task, nil
+}
+
+// UpdateTaskAuthorizedCIDRs replaces the task's authorized network envelope and
+// refreshes the live read-only state. The database recomputes read-only from the
+// persisted program profile; this method then applies the complete persisted
+// policy under taskStateMu, so a concurrent program-profile edit cannot leave
+// the guard holding the other update's stale read-only flag.
+func (m *Manager) UpdateTaskAuthorizedCIDRs(taskID string, cidrs []string, operator, reason string) (*Task, error) {
+	m.taskStateMu.Lock()
+	defer m.taskStateMu.Unlock()
+	id, err := strconv.ParseInt(taskID, 10, 64)
+	if err != nil || id <= 0 {
+		return nil, nil
+	}
+	if err := m.pg.SetTaskAuthorizedCIDRsWithChange(id, cidrs, operator, reason); err != nil {
+		return nil, err
+	}
+	updated, err := m.pg.GetTask(id)
+	if err != nil || updated == nil {
+		return nil, err
+	}
+	m.mu.RLock()
+	task := m.tasks[taskID]
+	m.mu.RUnlock()
+	if task == nil {
+		return nil, nil
+	}
+	task.updateLifecycle(func(state *taskLifecycleState) {
+		state.ProgramProfile = updated.ProgramProfile
+		state.ReadOnly = updated.ReadOnly
+		state.ReadOnlyReason = updated.ReadOnlyReason
+	})
+	if task.Guard != nil {
+		task.Guard.SetProgramProfile(updated.ProgramProfile)
+		task.Guard.SetEngagementPolicy(updated.ReadOnly, updated.ReadOnlyReason)
+	}
+	task.Notify()
+	return task, nil
+}
+
+// UpdateTaskProgramProfile replaces the task's execution policy, recomputes the
+// read-only mode from the persisted authorization boundary, and applies the new
+// action policy to the live guard. The outbound guard reloads the profile from
+// the database on every request, so scope, service, window and pacing limits
+// change immediately without restarting the task.
+func (m *Manager) UpdateTaskProgramProfile(taskID string, profile pgdb.ProgramProfile, operator, reason string) (*Task, error) {
+	m.taskStateMu.Lock()
+	defer m.taskStateMu.Unlock()
+	id, err := strconv.ParseInt(taskID, 10, 64)
+	if err != nil || id <= 0 {
+		return nil, nil
+	}
+	updated, err := m.pg.SetTaskProgramProfileWithChange(id, profile, operator, reason)
+	if err != nil || updated == nil {
+		return nil, err
+	}
+	m.mu.RLock()
+	task := m.tasks[taskID]
+	m.mu.RUnlock()
+	if task == nil {
+		return nil, nil
+	}
+	task.updateLifecycle(func(state *taskLifecycleState) {
+		state.ProgramProfile = updated.ProgramProfile
+		state.ReadOnly = updated.ReadOnly
+		state.ReadOnlyReason = updated.ReadOnlyReason
+	})
+	if task.Guard != nil {
+		task.Guard.SetProgramProfile(updated.ProgramProfile)
+		task.Guard.SetEngagementPolicy(updated.ReadOnly, updated.ReadOnlyReason)
+	}
+	task.Notify()
+	return task, nil
+}
+
+func cloneProgramProfile(profile pgdb.ProgramProfile) pgdb.ProgramProfile {
+	profile.Scope = append([]string(nil), profile.Scope...)
+	profile.Excluded = append([]string(nil), profile.Excluded...)
+	profile.Services = append([]string(nil), profile.Services...)
+	profile.AllowedActions = append([]string(nil), profile.AllowedActions...)
+	profile.ApprovalRequired = append([]string(nil), profile.ApprovalRequired...)
+	return profile
 }
 
 // CreateTask creates a task + its exploration and makes it active.

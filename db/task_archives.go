@@ -46,6 +46,11 @@ var (
 	ErrTaskArchiveState          = errors.New("task archive state does not allow this operation")
 	ErrTaskArchiveDeleteBlocked  = errors.New("task archive is required by another archive")
 	ErrTaskArchiveFormatMismatch = errors.New("task archive format is not supported")
+	// ErrTaskArchiveChannelConflict stops a restore whose cleanup ledger contains
+	// names that differ only by case. The archive cannot be restored without
+	// either changing an archived name or failing the unique identity index, and
+	// silently renaming would break references to the target-side resource.
+	ErrTaskArchiveChannelConflict = errors.New("归档清理台账存在仅大小写不同的重名行，需要人工处理")
 )
 
 // TaskArchive is the compact PostgreSQL record retained while a task is cold.
@@ -610,11 +615,21 @@ func (d *DB) snapshotTaskArchive(taskID int64, llmRecords io.Writer) (*TaskArchi
 		{"task_footholds", `SELECT * FROM task_footholds WHERE task_id=$1 ORDER BY id`, []any{taskID}},
 		{"target_closures", `SELECT * FROM target_closures WHERE task_id=$1 ORDER BY id`, []any{taskID}},
 		{"task_authorized_cidrs", `SELECT * FROM task_authorized_cidrs WHERE task_id=$1 ORDER BY id`, []any{taskID}},
+		{"task_policy_changes", `SELECT * FROM task_policy_changes WHERE task_id=$1 ORDER BY id`, []any{taskID}},
 		{"task_cyberspace_candidates", `SELECT * FROM task_cyberspace_candidates WHERE task_id=$1 ORDER BY id`, []any{taskID}},
 		{"task_cyberspace_queries", `SELECT * FROM task_cyberspace_queries WHERE task_id=$1 ORDER BY id`, []any{taskID}},
 		{"task_service_defenses", `SELECT * FROM task_service_defenses WHERE task_id=$1 ORDER BY id`, []any{taskID}},
+		{"task_business_health", `SELECT * FROM task_business_health WHERE task_id=$1 ORDER BY id`, []any{taskID}},
+		{"coverage_ledger", `SELECT * FROM coverage_ledger WHERE task_id=$1 ORDER BY id`, []any{taskID}},
+		{"capability_ledger", `SELECT * FROM capability_ledger WHERE task_id=$1 ORDER BY id`, []any{taskID}},
+		{"task_channels", `SELECT * FROM task_channels WHERE task_id=$1 ORDER BY id`, []any{taskID}},
+		{"application_models", `SELECT * FROM application_models WHERE task_id=$1 ORDER BY id`, []any{taskID}},
 		{"task_credentials", `SELECT * FROM task_credentials WHERE task_id=$1 ORDER BY id`, []any{taskID}},
+		{"credential_attempts", `SELECT * FROM credential_attempts WHERE task_id=$1 ORDER BY id`, []any{taskID}},
+		{"credential_attempt_reservations", `SELECT * FROM credential_attempt_reservations WHERE task_id=$1 ORDER BY id`, []any{taskID}},
+		{"finding_cases", `SELECT * FROM finding_cases WHERE task_id=$1 ORDER BY id`, []any{taskID}},
 		{"findings", `SELECT * FROM findings WHERE task_id=$1 ORDER BY id`, []any{taskID}},
+		{"finding_retests", `SELECT r.* FROM finding_retests r JOIN findings f ON f.id=r.finding_id WHERE f.task_id=$1 ORDER BY r.id`, []any{taskID}},
 		{"finding_followups", `SELECT * FROM finding_followups WHERE task_id=$1 ORDER BY id`, []any{taskID}},
 		{"finding_traffic_bindings", `SELECT b.* FROM finding_traffic_bindings b JOIN findings f ON f.id=b.finding_id WHERE f.task_id=$1 ORDER BY b.finding_id,b.position,b.id`, []any{taskID}},
 		{"traffic_evidence_snapshots", `SELECT s.* FROM traffic_evidence_snapshots s WHERE EXISTS(SELECT 1 FROM finding_traffic_bindings b JOIN findings f ON f.id=b.finding_id WHERE b.snapshot_id=s.id AND f.task_id=$1) ORDER BY s.id`, []any{taskID}},
@@ -781,6 +796,18 @@ SELECT skill,count(*) calls,0 tasks,
 FROM skill_usage WHERE (task_id=$1 OR exploration_id=$2) AND NOT found GROUP BY skill) x`, []any{taskID, expID}},
 		{"tools", `SELECT COALESCE(jsonb_object_agg(name,n),'{}'::jsonb) FROM (SELECT tool_key name,count(*) n FROM tool_usage WHERE task_id=$1 OR exploration_id=$2 GROUP BY tool_key) x`, []any{taskID, expID}},
 		{"findings", `SELECT COALESCE(jsonb_object_agg(name,n),'{}'::jsonb) FROM (SELECT COALESCE(NULLIF(severity,''),'unknown') name,count(*) n FROM findings WHERE task_id=$1 GROUP BY severity) x`, []any{taskID}},
+		// Cleanup inventory summary: the table dump still carries every row;
+		// this lets an archive listing show whether target-side resources were
+		// confirmed gone, who owns them and why cleanup is blocked without
+		// opening the table payload.
+		{"cleanup", `SELECT jsonb_build_object(
+ 'total',count(*),
+ 'cleanup_required',count(*) FILTER (WHERE cleanup_required AND state<>'cleaned'),
+ 'cleaned',count(*) FILTER (WHERE state='cleaned'),
+ 'closed',count(*) FILTER (WHERE state='closed'),
+ 'owner_missing',count(*) FILTER (WHERE cleanup_required AND state<>'cleaned' AND owner=''),
+ 'blocked',count(*) FILTER (WHERE cleanup_required AND state<>'cleaned' AND cleanup_blocked_reason<>''))
+FROM task_channels WHERE task_id=$1`, []any{taskID}},
 		{"finding_stats", `SELECT jsonb_build_object(
  'total',count(*),'pending',count(*) FILTER (WHERE status='pending'),
  'critical',count(*) FILTER (WHERE severity='critical'),'high',count(*) FILTER (WHERE severity='high'),

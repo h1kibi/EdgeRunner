@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"net/url"
 	"regexp"
@@ -79,6 +80,41 @@ func reproductionSchema() map[string]any {
 		})},
 		"provenance": str("可选：复现来源说明"),
 	}, "entry_point")
+}
+
+// validateReproductionRefs applies the same evidence-reference validation used
+// by report_finding's top-level refs to every step. In particular an
+// artifact:<path> must resolve inside a registered task root; the resolver in
+// information.go rejects missing files and path escapes.
+func (t *ToolSet) validateReproductionRefs(ctx context.Context, rep *db.Reproduction) error {
+	if rep == nil {
+		return nil
+	}
+	for i := range rep.Steps {
+		step := &rep.Steps[i]
+		normalized, err := db.NormalizeEvidenceRefs(t.normalizeEvidenceRefPaths(step.EvidenceRefs))
+		if err != nil {
+			return fmt.Errorf("复现第 %d 步 evidence_refs 无效：%w", i+1, err)
+		}
+		step.EvidenceRefs = normalized
+		for _, ref := range normalized {
+			parsed, err := db.ParseEvidenceRef(ref)
+			if err != nil {
+				return fmt.Errorf("复现第 %d 步 evidence_refs 无效：%w", i+1, err)
+			}
+			// Traffic/activity/node/finding refs are resolved by
+			// resolveReproductionEvidence with the reproduction's own
+			// inheritance rules; artifacts are filesystem claims, so their
+			// existence and containment are checked here and now.
+			if parsed.Kind != "artifact" {
+				continue
+			}
+			if err := t.validateEvidenceRef(ctx, parsed); err != nil {
+				return fmt.Errorf("复现第 %d 步：%w", i+1, err)
+			}
+		}
+	}
+	return nil
 }
 
 // resolveReproductionEvidence marks each step's traffic reference as verified

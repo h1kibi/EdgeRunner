@@ -46,10 +46,20 @@ type Reproduction struct {
 	Provenance    string             `json:"provenance"`
 }
 
-// Status reports whether the reproduction has at least one usable step.
+// Status reports whether a documented reproduction contains at least one
+// reviewable step with request, response, expected result and proof. Historical
+// steps synthesized from activity summaries remain readable for inspection but
+// never count as complete: the model did not supply them, and the summary bytes
+// do not demonstrate the reported impact.
 func (r Reproduction) Status() string {
-	if len(r.Steps) > 0 {
-		return ReproductionComplete
+	if strings.HasPrefix(strings.TrimSpace(r.Provenance), "auto_from_activity") {
+		return ReproductionIncomplete
+	}
+	for _, step := range r.Steps {
+		if strings.TrimSpace(step.Request) != "" && strings.TrimSpace(step.Response) != "" &&
+			strings.TrimSpace(step.Expected) != "" && strings.TrimSpace(step.Proves) != "" {
+			return ReproductionComplete
+		}
 	}
 	return ReproductionIncomplete
 }

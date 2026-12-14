@@ -59,7 +59,7 @@ func TestTargetClosureBlocksStandardIntentAndReopens(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	id, err := tsx.recordOneFact(context.Background(), factItem{
+	id, _, err := tsx.recordOneFact(context.Background(), factItem{
 		Summary: "no viable path remains", FactType: db.FactTypeObservation,
 		ProgressEvent: "target_closed", TargetHost: "10.1.2.3:8443",
 		SourceActivityIDs: []json.RawMessage{json.RawMessage(itoa64(actID))},
@@ -91,7 +91,7 @@ func TestTargetClosureBlocksStandardIntentAndReopens(t *testing.T) {
 		t.Fatalf("probe intent rejected on a closed target: %v", err)
 	}
 
-	if _, err := tsx.recordOneFact(context.Background(), factItem{
+	if _, _, err := tsx.recordOneFact(context.Background(), factItem{
 		Summary: "new evidence reopens the target", FactType: db.FactTypeObservation,
 		ProgressEvent: "target_reopened", TargetHost: "10.1.2.3",
 		SourceActivityIDs: []json.RawMessage{json.RawMessage(itoa64(actID))},
@@ -131,7 +131,7 @@ func TestNormalizeFactTargetHostRequiredAndAssetFallback(t *testing.T) {
 		t.Fatalf("missing target_host error = %v", err)
 	}
 
-	id, err := tsx.recordOneFact(context.Background(), factItem{
+	id, _, err := tsx.recordOneFact(context.Background(), factItem{
 		Summary: "asset fallback close", FactType: db.FactTypeObservation,
 		ProgressEvent: "target_closed", AssetIDs: []json.RawMessage{json.RawMessage(itoa64(assetID))},
 		SourceActivityIDs: source,

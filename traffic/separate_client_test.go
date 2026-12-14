@@ -15,11 +15,20 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	mproxy "github.com/lqqyt2423/go-mitmproxy/proxy"
 )
 
 // startRecordingTraffic brings up a real proxy that records into a temporary
 // index and returns it with its listen address.
 func startRecordingTraffic(t *testing.T) (*Traffic, string) {
+	return startRecordingTrafficWithAddons(t)
+}
+
+// startRecordingTrafficWithAddons registers the addons before the listener
+// starts, which is the only point the library safely accepts them: AddAddon
+// appends to the slice the accept loop reads.
+func startRecordingTrafficWithAddons(t *testing.T, addons ...mproxy.Addon) (*Traffic, string) {
 	t.Helper()
 	addr := freeLoopbackAddr(t)
 	tr, err := Open(t.TempDir(), addr)
@@ -28,6 +37,9 @@ func startRecordingTraffic(t *testing.T) (*Traffic, string) {
 	}
 	t.Cleanup(func() { _ = tr.Close() })
 	tr.SetRecording(true)
+	for _, addon := range addons {
+		tr.proxy.AddAddon(addon)
+	}
 	go func() { _ = tr.Start() }()
 	waitListening(t, addr)
 	return tr, addr

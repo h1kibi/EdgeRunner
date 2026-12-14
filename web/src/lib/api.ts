@@ -37,12 +37,15 @@ import type {
   DeleteTaskOptions,
   DeleteTaskResult,
   Edge,
+  EngagementType,
   EvidenceBodyPreview,
   EvidenceResponse,
   ExplorationNodePage,
   ExplorationNodeQuery,
   Finding,
   FindingAssetTree,
+  FindingCase,
+  FindingCaseGroup,
   FindingDeepenResponse,
   FindingGroupsPage,
   FindingQuery,
@@ -76,6 +79,8 @@ import type {
   NotificationDelivery,
   NotificationFilter,
   NotificationMeta,
+  ProgramEnforcement,
+  ProgramProfile,
   PromptVar,
   PromptVersion,
   RoutesResponse,
@@ -93,7 +98,12 @@ import type {
   TaskAssetMutation,
   TaskAssetScopeMutation,
   TaskCategory,
+  TaskChannel,
+  TaskChannelState,
+  TaskChannelsResponse,
+  TaskCleanupResponse,
   TaskConstraint,
+  TaskControlResult,
   TaskCredential,
   TaskCredentialInput,
   TaskCredentialsResponse,
@@ -101,6 +111,7 @@ import type {
   TaskLLMResolutions,
   TaskNode,
   TaskPivotsResponse,
+  TaskPolicyChange,
   TaskScopeRow,
   TaskTemplate,
   TokenTotal,
@@ -179,7 +190,7 @@ export async function http<T>(path: string, init?: RequestInit): Promise<T> {
 // Token is appended as ?token= because SSE can't carry cookies cross-origin.
 // mockReport returns a canned Markdown report for the demo.
 function mockReport(_task?: string): string {
-  return `# ARTEX 渗透测试报告 — Acme Corp
+  return `# EdgeRunner 渗透测试报告 — Acme Corp
 
 ## 概览
 - 范围：acme.com（含 www / admin / api / shop / vpn 子域）
@@ -236,6 +247,7 @@ function findingFilterParams(q: Omit<FindingQuery, "page" | "pageSize">): URLSea
   if (q.query?.trim()) p.set("q", q.query.trim());
   if (q.sort) p.set("sort", q.sort);
   if (q.assetScope) p.set("asset_scope", q.assetScope);
+  if (q.caseId) p.set("case_id", q.caseId);
   return p;
 }
 
@@ -266,6 +278,7 @@ export const api = {
     categoryId?: number;
     description: string;
     goal: string;
+    engagementType: EngagementType;
     llmProfileIds?: number[];
     sourceTaskIds?: string[];
     companyIds?: number[];
@@ -283,6 +296,7 @@ export const api = {
       category_id: input.categoryId ?? null,
       description: input.description,
       goal: input.goal,
+      engagement_type: input.engagementType,
       llm_profile_ids: input.llmProfileIds ?? [],
       source_task_ids: input.sourceTaskIds ?? [],
       company_ids: input.companyIds ?? [],
@@ -306,9 +320,63 @@ export const api = {
     },
   ) => patch<Task>(`/tasks/${encodeURIComponent(id)}`, input),
   taskAuthorizedCIDRs: (id: string) =>
-    get<{ cidrs: string[] }>(`/tasks/${encodeURIComponent(id)}/authorized-cidrs`).then((r) => r.cidrs),
-  setTaskAuthorizedCIDRs: (id: string, cidrs: string[]) =>
-    put<{ cidrs: string[] }>(`/tasks/${encodeURIComponent(id)}/authorized-cidrs`, { cidrs }).then((r) => r.cidrs),
+    get<{ cidrs: string[]; last_change: TaskPolicyChange | null }>(`/tasks/${encodeURIComponent(id)}/authorized-cidrs`),
+  setTaskAuthorizedCIDRs: (id: string, cidrs: string[], reason: string) =>
+    put<{ cidrs: string[]; last_change: TaskPolicyChange | null }>(
+      `/tasks/${encodeURIComponent(id)}/authorized-cidrs`,
+      { cidrs, reason },
+    ),
+  taskProgramProfile: (id: string) =>
+    get<{
+      program_profile: ProgramProfile;
+      enforcement?: Record<string, ProgramEnforcement>;
+      read_only: boolean;
+      read_only_reason?: string;
+      last_change: TaskPolicyChange | null;
+    }>(`/tasks/${encodeURIComponent(id)}/program-profile`),
+  setTaskProgramProfile: (id: string, profile: ProgramProfile, reason: string) =>
+    put<{
+      program_profile: ProgramProfile;
+      enforcement?: Record<string, ProgramEnforcement>;
+      read_only: boolean;
+      read_only_reason?: string;
+      last_change: TaskPolicyChange | null;
+    }>(`/tasks/${encodeURIComponent(id)}/program-profile`, { profile, reason }),
+  taskPolicyChanges: (id: string, limit = 50) =>
+    get<{ changes: TaskPolicyChange[] }>(`/tasks/${encodeURIComponent(id)}/policy-changes?limit=${limit}`).then((r) =>
+      arr(r.changes),
+    ),
+  taskChannels: (id: string, limit = 100, offset = 0) =>
+    get<TaskChannelsResponse>(`/tasks/${encodeURIComponent(id)}/channels?limit=${limit}&offset=${offset}`),
+  createTaskChannel: (
+    id: string,
+    input: {
+      kind: TaskChannel["kind"];
+      name: string;
+      state?: TaskChannelState;
+      location?: string;
+      expires_at?: string;
+      capabilities?: string[];
+      cleanup_required?: boolean;
+      cleanup_note?: string;
+      owner?: string;
+      cleanup_blocked_reason?: string;
+      reason: string;
+    },
+  ) => post<{ channel: TaskChannel; change: TaskPolicyChange }>(`/tasks/${encodeURIComponent(id)}/channels`, input),
+  setTaskChannelState: (
+    id: string,
+    input: {
+      kind: TaskChannel["kind"];
+      name: string;
+      state: TaskChannelState;
+      note?: string;
+      owner?: string;
+      cleanup_blocked_reason?: string;
+      reason: string;
+    },
+  ) =>
+    post<{ channel: TaskChannel; change: TaskPolicyChange }>(`/tasks/${encodeURIComponent(id)}/channels/state`, input),
   renameTask: (id: string, name: string) => patch<Task>(`/tasks/${id}`, { name }),
   pinTask: (id: string, pinned: boolean) => patch<Task>(`/tasks/${id}`, { pinned }),
   createTaskCategory: (name: string) => post<TaskCategory>("/task-categories", { name }),
@@ -348,6 +416,11 @@ export const api = {
   deleteTask: (id: string, options: DeleteTaskOptions) => del<DeleteTaskResult>(`/tasks/${id}`, options),
   controlTask: (id: string, action: "pause" | "resume") =>
     post<{ id: string; paused: boolean; queued: boolean; status: string }>(`/tasks/${id}/control`, { action }),
+  emergencyStopTask: (id: string, reason: string, operator = "console") =>
+    post<TaskControlResult>(`/tasks/${id}/control`, { action: "emergency_stop", reason, operator }),
+  taskCleanup: (id: string) => get<TaskCleanupResponse>(`/tasks/${encodeURIComponent(id)}/cleanup`),
+  clearEmergencyStopTask: (id: string, reason: string, operator = "console") =>
+    post<TaskControlResult>(`/tasks/${id}/control`, { action: "clear_emergency_stop", reason, operator }),
   controlTasksBatch: (taskIds: string[], action: "pause" | "resume") =>
     post<{ items: BatchControlItem[] }>("/tasks/control/batch", { task_ids: taskIds, action }),
   taskArchives: (input?: { page?: number; size?: number; q?: string; state?: string }) => {
@@ -621,6 +694,36 @@ export const api = {
     p.set("limit", String(q.pageSize));
     return get<FindingsPage>(`/exploration/findings?${p.toString()}`);
   },
+  findingsCaseView: (
+    q: Omit<FindingQuery, "page" | "pageSize">,
+    opts: { page: number; pageSize: number; memberLimit?: number },
+  ) => {
+    const p = findingFilterParams(q);
+    p.set("page", String(opts.page));
+    p.set("limit", String(opts.pageSize));
+    p.set("member_limit", String(opts.memberLimit ?? 20));
+    return get<{
+      groups: FindingCaseGroup[];
+      group_total: number;
+      total: number;
+      page: number;
+      page_size: number;
+      member_limit: number;
+    }>(`/exploration/findings/case-view?${p.toString()}`);
+  },
+  // 根因归并的人工操作：列出一个任务的根因、把发现加入另一个根因或移出当前根因。
+  findingCases: (taskId: string) =>
+    get<{ items: FindingCase[] }>(`/exploration/findings/cases?task=${encodeURIComponent(taskId)}`).then((r) =>
+      arr(r.items),
+    ),
+  addFindingCaseMember: (caseId: string, findingId: string) =>
+    post<{ case_id: number; finding_id: number }>(`/exploration/findings/cases/${encodeURIComponent(caseId)}/members`, {
+      finding_id: Number(findingId),
+    }),
+  removeFindingCaseMember: (caseId: string, findingId: string) =>
+    del<{ finding_id: number; detached: boolean }>(
+      `/exploration/findings/cases/${encodeURIComponent(caseId)}/members/${encodeURIComponent(findingId)}`,
+    ),
   findingGroups: (q: FindingQuery) => {
     const p = findingFilterParams(q);
     p.set("page", String(q.page));
@@ -635,7 +738,7 @@ export const api = {
   // exportFindings 触发发现页导出并下载文件。scope=selected 时传 ids(finding_id 列表);
   // scope=filtered 时传当前筛选(沿用 FindingQuery 的筛选字段);scope=all 忽略筛选。
   exportFindings: async (opts: {
-    format: "md-single" | "md-zip" | "csv" | "json";
+    format: "md-single" | "docx" | "md-zip" | "csv" | "json";
     scope: "filtered" | "all" | "selected";
     filters?: Omit<FindingQuery, "page" | "pageSize">;
     ids?: string[];

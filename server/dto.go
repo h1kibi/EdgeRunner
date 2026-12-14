@@ -67,6 +67,13 @@ type TaskDTO struct {
 	FinishReason       string             `json:"finish_reason"`    // 实际结束原因;空=未结束或历史未知
 	AutoPivotScope     bool               `json:"auto_pivot_scope"`
 	PivotCloudMetadata bool               `json:"pivot_cloud_metadata"`
+	EngagementType     db.EngagementType  `json:"engagement_type"`
+	ProgramProfile     db.ProgramProfile  `json:"program_profile"`
+	ReadOnly           bool               `json:"read_only"`
+	ReadOnlyReason     string             `json:"read_only_reason"`
+	EmergencyStopped   bool               `json:"emergency_stopped"`
+	EmergencyReason    string             `json:"emergency_reason,omitempty"`
+	EmergencyOperator  string             `json:"emergency_operator,omitempty"`
 }
 
 // FindingSeverityDTO 是任务列表里按严重度分档的漏洞计数（严重/高/中/低）。
@@ -197,6 +204,13 @@ func taskDTOWithGoals(t *Task, status string, goalsTotal, goalsMet, verifiedDeli
 		FinishReason:       lifecycle.FinishReason,
 		AutoPivotScope:     lifecycle.AutoPivotScope,
 		PivotCloudMetadata: lifecycle.PivotCloudMetadata,
+		EngagementType:     t.EngagementType,
+		ProgramProfile:     lifecycle.ProgramProfile,
+		ReadOnly:           lifecycle.ReadOnly,
+		ReadOnlyReason:     lifecycle.ReadOnlyReason,
+		EmergencyStopped:   lifecycle.EmergencyStopped,
+		EmergencyReason:    lifecycle.EmergencyReason,
+		EmergencyOperator:  lifecycle.EmergencyOperator,
 	}
 }
 
@@ -383,6 +397,7 @@ type FindingDTO struct {
 
 	ID        string `json:"id"`
 	FindingID string `json:"finding_id,omitempty"` // standalone findings-table id — the handle for status updates
+	CaseID    string `json:"case_id,omitempty"`    // 同根因归组 id
 	VulnClass string `json:"vulnclass"`
 	Name      string `json:"name,omitempty"` // 漏洞名称;为空时前端回退展示 vulnclass
 	Severity  string `json:"severity"`       // critical | high | medium | low
@@ -548,9 +563,14 @@ func findingFromDB(f *db.DBFinding, assets map[int64]*db.Asset) FindingDTO {
 	if dimension == "" {
 		dimension = "other"
 	}
+	caseID := ""
+	if f.CaseID != nil && *f.CaseID > 0 {
+		caseID = i64s(*f.CaseID)
+	}
 	d := FindingDTO{
 		ID:           i64s(f.ID),
 		FindingID:    i64s(f.ID),
+		CaseID:       caseID,
 		TrafficCount: f.TrafficCount, EvidenceVersion: f.EvidenceVersion, ReportEvidenceVersion: f.ReportEvidenceVersion,
 		ReportStale: f.Report != "" && f.EvidenceVersion != f.ReportEvidenceVersion, TrafficBindings: f.TrafficBindings,
 		VulnClass:   f.VulnClass,

@@ -5,7 +5,17 @@ import * as React from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 
-import { ArchiveIcon, ArrowLeftIcon, BrainIcon, CheckIcon, CircleAlertIcon, PauseIcon, PlayIcon } from "lucide-react";
+import {
+  ArchiveIcon,
+  ArrowLeftIcon,
+  BrainIcon,
+  CheckIcon,
+  CircleAlertIcon,
+  PauseIcon,
+  PlayIcon,
+  ShieldAlertIcon,
+  ShieldCheckIcon,
+} from "lucide-react";
 import { toast } from "sonner";
 
 import { StatusBadge } from "@/components/status-badge";
@@ -22,6 +32,7 @@ import {
   AlertDialogTitle,
   AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Popover,
@@ -35,11 +46,15 @@ import { Separator } from "@/components/ui/separator";
 import { SidebarTrigger } from "@/components/ui/sidebar";
 import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api } from "@/lib/api";
-import type { LLMProfile, Task } from "@/lib/types";
+import { ENGAGEMENT_LABEL } from "@/lib/engagement";
+import { CHANNEL_KIND_LABEL, CHANNEL_STATE_LABEL } from "@/lib/task-channel";
+import type { LLMProfile, Task, TaskCleanupItem } from "@/lib/types";
 
 import { AssetsTab } from "./_tabs/assets-tab";
+import { BoundaryTab } from "./_tabs/boundary-tab";
 import { BroadcastTab } from "./_tabs/broadcast-tab";
 import { CoverageGraphTab } from "./_tabs/coverage-graph-tab";
 import { CyberspaceTab } from "./_tabs/cyberspace-tab";
@@ -55,6 +70,7 @@ import { SessionsTab } from "./_tabs/sessions-tab";
 const TABS = [
   { value: "sessions", label: "会话" },
   { value: "overview", label: "总览" },
+  { value: "boundary", label: "授权与清理" },
   { value: "graph", label: "探索链路" },
   { value: "intelligence", label: "情报" },
   { value: "broadcast", label: "播报板" },
@@ -217,6 +233,14 @@ function TaskDetailInner() {
   const [interceptPendingCount, setInterceptPendingCount] = React.useState(0);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [archiving, setArchiving] = React.useState(false);
+  const [stopOpen, setStopOpen] = React.useState(false);
+  const [clearOpen, setClearOpen] = React.useState(false);
+  const [stopReason, setStopReason] = React.useState("");
+  const [clearReason, setClearReason] = React.useState("");
+  const [emergencyBusy, setEmergencyBusy] = React.useState(false);
+  const [cleanup, setCleanup] = React.useState<TaskCleanupItem[]>([]);
+  const [cleanupIncomplete, setCleanupIncomplete] = React.useState(false);
+  const [cleanupError, setCleanupError] = React.useState("");
 
   React.useEffect(() => {
     api
@@ -285,6 +309,35 @@ function TaskDetailInner() {
     return () => clearInterval(timer);
   }, [load]);
 
+  // The stop response is not durable UI state. Re-read the cleanup inventory
+  // whenever a stopped task is opened so a reload keeps the checklist and its
+  // incomplete warning instead of silently dropping them.
+  React.useEffect(() => {
+    if (!task?.emergency_stopped) {
+      setCleanup([]);
+      setCleanupIncomplete(false);
+      setCleanupError("");
+      return;
+    }
+    let alive = true;
+    api
+      .taskCleanup(id)
+      .then((result) => {
+        if (!alive) return;
+        setCleanup(result.cleanup ?? []);
+        setCleanupIncomplete(Boolean(result.cleanup_incomplete));
+        setCleanupError(result.cleanup_error ?? "");
+      })
+      .catch((error) => {
+        if (!alive) return;
+        setCleanupIncomplete(true);
+        setCleanupError(error instanceof Error ? error.message : String(error));
+      });
+    return () => {
+      alive = false;
+    };
+  }, [id, task?.emergency_stopped]);
+
   async function togglePause() {
     if (task && ["done", "failed", "timeout"].includes(task.status)) return;
     const next = !paused;
@@ -294,6 +347,55 @@ function TaskDetailInner() {
       toast.success(next ? "已暂停探索" : "已恢复探索");
     } catch (e) {
       toast.error(`操作失败：${(e as Error).message}`);
+    }
+  }
+
+  async function emergencyStop() {
+    const reason = stopReason.trim();
+    if (!reason || emergencyBusy) return;
+    setEmergencyBusy(true);
+    try {
+      const result = await api.emergencyStopTask(id, reason);
+      setCleanup(result.cleanup ?? []);
+      setCleanupIncomplete(Boolean(result.cleanup_incomplete));
+      setCleanupError(result.cleanup_error ?? "");
+      setStopReason("");
+      setStopOpen(false);
+      if (result.stop_error) {
+        // The latch is active, but a persistence/audit step failed. Keep the
+        // structured cleanup state visible and refresh instead of treating the
+        // partial result as a failed stop.
+        toast.warning(`任务已紧急停止，但部分收尾未完成：${result.stop_error}`);
+      } else if (result.restart_protected) {
+        toast.success("任务已紧急停止；停止状态已持久化，重启后仍然生效");
+      } else {
+        toast.warning("任务已紧急停止；持久化失败，重启前请人工确认停止状态");
+      }
+      load();
+    } catch (error) {
+      toast.error(`紧急停止失败：${(error as Error).message}`);
+    } finally {
+      setEmergencyBusy(false);
+    }
+  }
+
+  async function clearEmergencyStop() {
+    const reason = clearReason.trim();
+    if (!reason || emergencyBusy) return;
+    setEmergencyBusy(true);
+    try {
+      await api.clearEmergencyStopTask(id, reason);
+      setCleanup([]);
+      setCleanupIncomplete(false);
+      setCleanupError("");
+      setClearReason("");
+      setClearOpen(false);
+      toast.success("已解除紧急停止；任务保持终态，继续执行请手动重新运行");
+      load();
+    } catch (error) {
+      toast.error(`解除紧急停止失败：${(error as Error).message}`);
+    } finally {
+      setEmergencyBusy(false);
     }
   }
 
@@ -371,11 +473,98 @@ function TaskDetailInner() {
           <h1 className="min-w-0 flex-1 truncate font-semibold text-sm" title={task.name || task.description}>
             {task.name || task.description}
           </h1>
+          <Badge variant="outline" title="任务授权模式">
+            {task.engagement_type ? ENGAGEMENT_LABEL[task.engagement_type] : "未标注"}
+          </Badge>
           <code className="hidden rounded bg-muted px-1.5 py-0.5 font-mono text-muted-foreground text-xs sm:inline">
             {task.id}
           </code>
           <Separator orientation="vertical" className="mx-1 hidden h-4 sm:block" />
           <TaskLLMControl task={task} profiles={profiles} onUpdated={load} />
+          {task.emergency_stopped ? (
+            <AlertDialog open={clearOpen} onOpenChange={(next) => !emergencyBusy && setClearOpen(next)}>
+              <AlertDialogTrigger asChild>
+                <Button size="sm" variant="outline" disabled={emergencyBusy} aria-label="解除紧急停止">
+                  <ShieldCheckIcon data-icon="inline-start" />
+                  <span className="hidden sm:inline">解除停止</span>
+                </Button>
+              </AlertDialogTrigger>
+              <AlertDialogContent>
+                <AlertDialogHeader>
+                  <AlertDialogTitle>解除任务 #{task.id} 的紧急停止？</AlertDialogTitle>
+                  <AlertDialogDescription>
+                    解除后只恢复工具调用开关，任务保持当前终态。若需继续执行，请另行重跑或恢复任务；恢复前系统会重新检查授权边界。
+                  </AlertDialogDescription>
+                </AlertDialogHeader>
+                <div className="flex flex-col gap-1.5">
+                  <label htmlFor="clear-stop-reason" className="text-muted-foreground text-xs">
+                    解除原因（必填，进入审计记录）
+                  </label>
+                  <Textarea
+                    id="clear-stop-reason"
+                    value={clearReason}
+                    onChange={(event) => setClearReason(event.target.value)}
+                    placeholder="例如：目标侧残留已核对并清理，授权方确认恢复"
+                  />
+                </div>
+                <AlertDialogFooter>
+                  <AlertDialogCancel disabled={emergencyBusy}>取消</AlertDialogCancel>
+                  <AlertDialogAction
+                    disabled={emergencyBusy || !clearReason.trim()}
+                    onClick={(event) => {
+                      event.preventDefault();
+                      void clearEmergencyStop();
+                    }}
+                  >
+                    {emergencyBusy && <Spinner data-icon="inline-start" />}
+                    确认解除
+                  </AlertDialogAction>
+                </AlertDialogFooter>
+              </AlertDialogContent>
+            </AlertDialog>
+          ) : (
+            <AlertDialog open={stopOpen} onOpenChange={(next) => !emergencyBusy && setStopOpen(next)}>
+              <AlertDialogTrigger asChild>
+                <Button size="sm" variant="destructive" disabled={emergencyBusy} aria-label="紧急停止任务">
+                  <ShieldAlertIcon data-icon="inline-start" />
+                  <span className="hidden sm:inline">紧急停止</span>
+                </Button>
+              </AlertDialogTrigger>
+              <AlertDialogContent>
+                <AlertDialogHeader>
+                  <AlertDialogTitle>紧急停止任务 #{task.id}？</AlertDialogTitle>
+                  <AlertDialogDescription>
+                    立即拒绝后续工具调用，取消 Planner、Worker 与主 Agent
+                    运行，关闭受控跳板和监听器，并保留目标侧清理清单。停止不会自动删除目标侧资源。
+                  </AlertDialogDescription>
+                </AlertDialogHeader>
+                <div className="flex flex-col gap-1.5">
+                  <label htmlFor="emergency-stop-reason" className="text-muted-foreground text-xs">
+                    停止原因（必填，进入审计记录）
+                  </label>
+                  <Textarea
+                    id="emergency-stop-reason"
+                    value={stopReason}
+                    onChange={(event) => setStopReason(event.target.value)}
+                    placeholder="例如：发现测试动作触及生产订单写接口"
+                  />
+                </div>
+                <AlertDialogFooter>
+                  <AlertDialogCancel disabled={emergencyBusy}>取消</AlertDialogCancel>
+                  <AlertDialogAction
+                    disabled={emergencyBusy || !stopReason.trim()}
+                    onClick={(event) => {
+                      event.preventDefault();
+                      void emergencyStop();
+                    }}
+                  >
+                    {emergencyBusy && <Spinner data-icon="inline-start" />}
+                    确认停止
+                  </AlertDialogAction>
+                </AlertDialogFooter>
+              </AlertDialogContent>
+            </AlertDialog>
+          )}
           <StatusBadge domain={terminal ? "task" : "engine"} value={terminal ? task.status : engineMode} dot />
           {task.goal_status ? (
             <StatusBadge domain="goalStatus" value={task.goal_status} className="hidden sm:inline-flex" />
@@ -432,6 +621,37 @@ function TaskDetailInner() {
           </TabsList>
         </div>
       </header>
+      {task.emergency_stopped && (
+        <Alert variant="destructive" className="max-h-48 overflow-y-auto py-2">
+          <ShieldAlertIcon />
+          <AlertTitle>任务已紧急停止</AlertTitle>
+          <AlertDescription>
+            <span>
+              操作者 {task.emergency_operator || "console"} · 原因：{task.emergency_reason || "未填写"}
+            </span>
+            {cleanup.length > 0 && (
+              <ul className="mt-1 list-disc space-y-0.5 pl-4">
+                {cleanup.map((item) => (
+                  <li key={`${item.kind}:${item.name}`}>
+                    {CHANNEL_KIND_LABEL[item.kind as keyof typeof CHANNEL_KIND_LABEL] ?? item.kind}/{item.name} ·{" "}
+                    {CHANNEL_STATE_LABEL[item.state as keyof typeof CHANNEL_STATE_LABEL] ?? item.state}
+                    {item.location ? ` · ${item.location}` : ""}
+                    {item.owner ? ` · 责任人：${item.owner}` : ""}
+                    {item.cleanup_blocked_reason ? ` · 无法清理：${item.cleanup_blocked_reason}` : ""}
+                    {item.cleanup_note ? ` · ${item.cleanup_note}` : ""}
+                  </li>
+                ))}
+              </ul>
+            )}
+            {cleanupIncomplete && (
+              <span className="mt-1 block">
+                清理清单读取不完整，请人工核对目标侧资源。
+                {cleanupError ? `（${cleanupError}）` : ""}
+              </span>
+            )}
+          </AlertDescription>
+        </Alert>
+      )}
 
       {/* Tab content */}
       <div className="flex-1 p-4 lg:p-6">
@@ -440,6 +660,9 @@ function TaskDetailInner() {
         </TabsContent>
         <TabsContent value="overview" className="mt-0">
           <OverviewTab taskId={id} />
+        </TabsContent>
+        <TabsContent value="boundary" className="mt-0">
+          <BoundaryTab taskId={id} />
         </TabsContent>
         <TabsContent value="graph" className="mt-0">
           <GraphTab taskId={id} />

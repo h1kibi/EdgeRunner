@@ -193,6 +193,36 @@ FROM target GROUP BY target.type ORDER BY target.type`, taskID)
 	return cov, nil
 }
 
+// ListScopeAssetsWithSources returns every asset matched by the current task's
+// or a direct source's scope. It is the same denominator as
+// TaskCoverageWithSources; read-only applicability matrices need the full row
+// (type, URL, address fields) to classify an asset, which the count query does
+// not return.
+func (s *AssetStore) ListScopeAssetsWithSources(taskID int64) ([]*Asset, error) {
+	if taskID <= 0 {
+		return nil, nil
+	}
+	rows, err := s.db.Query(`WITH `+contextCoverageCTE+`
+SELECT a.id, a.type, a.company_id, array_to_json(a.task_ids)::text,
+       COALESCE(a.network_zone,'global'), a.via_asset_id, a.via_foothold_id,
+       COALESCE(a.domain,''), COALESCE(a.root_domain,''), COALESCE(a.ip,''),
+       COALESCE(a.c_segment::text,''), a.port,
+       COALESCE(a.icp,''), array_to_json(a.bound_domains)::text, array_to_json(a.open_ports)::text, COALESCE(a.record_type,''),
+       array_to_json(a.record_value)::text, COALESCE(a.bundle_id,''), COALESCE(a.app_name,''),
+       COALESCE(a.category,''), COALESCE(a.app_description,''), COALESCE(a.app_icp,''),
+       COALESCE(a.url,''), COALESCE(a.service_type,''), COALESCE(a.service_name,''),
+       COALESCE(a.favicon_mmh3,''), a.status_code, a.content_length,
+       COALESCE(a.page_title,''), array_to_json(a.technologies)::text, array_to_json(a.auth)::text,
+       COALESCE(a.method,''), array_to_json(a.params)::text, a.extra, a.last_seen::text
+FROM assets a JOIN target t ON t.id = a.id
+ORDER BY a.id`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanAssets(rows)
+}
+
 // ListUntestedAssetsWithSources is the direct-source-aware backlog query used
 // by inherited tasks. Source fact anchors remove assets from the backlog.
 func (s *AssetStore) ListUntestedAssetsWithSources(taskID int64, typ string, limit, offset int) ([]CoverageAsset, int, error) {

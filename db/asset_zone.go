@@ -4,11 +4,33 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"regexp"
 	"strings"
 )
 
 // 内网域后缀：小型办公网常用单标签或这些保留后缀，公网无法解析。
 var internalDomainSuffixes = []string{".local", ".internal", ".lan", ".corp", ".home", ".intra"}
+
+var taskZoneSuffix = regexp.MustCompile(`^(direct|via:\d+|via:fh:\d+)$`)
+
+// NormalizeTaskNetworkZone validates a caller-supplied trust zone. Empty means
+// "resolve from the task asset"; global and task:<id>: suffixes produced by the
+// asset resolver are accepted so one task cannot pin a cell into another
+// task's namespace or invent a namespace suffix.
+func NormalizeTaskNetworkZone(taskID int64, zone string) (string, error) {
+	zone = strings.ToLower(strings.TrimSpace(zone))
+	if zone == "" {
+		return "", nil
+	}
+	if zone == "global" {
+		return zone, nil
+	}
+	prefix := fmt.Sprintf("task:%d:", taskID)
+	if taskID > 0 && strings.HasPrefix(zone, prefix) && taskZoneSuffix.MatchString(strings.TrimPrefix(zone, prefix)) {
+		return zone, nil
+	}
+	return "", fmt.Errorf("network_zone 必须是 global 或 task:%d: 的 direct/via 子域", taskID)
+}
 
 // ResolveAssetNetworkZone 决定一条资产记录所属的网络域。
 // 显式 network_zone 优先；私网/内部目标在任务上下文中按任务隔离，

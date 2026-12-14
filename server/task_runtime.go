@@ -536,14 +536,21 @@ func (m *Manager) buildPivotConfig(t *Task, taskID int64) pivot.Config {
 			if m.pg == nil || taskID <= 0 {
 				return nil
 			}
-			state := "lost"
+			footholdState := "lost"
+			channelState := "closed"
 			if reason == pivot.CloseReasonIdleTimeout {
-				state = "expired"
+				footholdState = "expired"
+				channelState = "expired"
 			}
-			if _, err := m.pg.UpdateTaskFootholdState(taskID, name, epoch, state, "会话已关闭："+reason); err != nil {
-				return errors.New("转发会话已关闭，但立足点状态写入失败")
+			note := "会话已关闭：" + reason
+			var errs []error
+			if _, err := m.pg.UpdateTaskFootholdState(taskID, name, epoch, footholdState, note); err != nil {
+				errs = append(errs, errors.New("转发会话已关闭，但立足点状态写入失败"))
 			}
-			return nil
+			if _, err := m.pg.SetTaskChannelState(taskID, "pivot", name, channelState, note); err != nil {
+				errs = append(errs, errors.New("转发会话已关闭，但通道状态写入失败"))
+			}
+			return errors.Join(errs...)
 		},
 	}
 }
@@ -586,6 +593,7 @@ func (m *Manager) attachTaskRuntime(t *Task) {
 		return
 	}
 	t.dataDir = m.dir
+	m.applyPersistedEmergencyStop(t)
 	m.wireTaskAssetRules(t)
 	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
 	t.pivotCfgFn = func() pivot.Config {
@@ -605,6 +613,11 @@ func (m *Manager) taskRuntimeFor(_ context.Context, taskID int64) agent.TaskRunt
 	svc := agent.TaskRuntimeServices{
 		Credentials:            m.credService(),
 		Footholds:              m.footholdStore(),
+		Ledgers:                m.pg,
+		Channels:               m.pg,
+		Progress:               m.pg,
+		Models:                 m.pg,
+		BusinessHealth:         m.pg,
 		Egress:                 m.egressGuard,
 		AuthLimiter:            m.authLimiter,
 		RawTraffic:             m.rawTrafficRecorder(),
@@ -614,6 +627,7 @@ func (m *Manager) taskRuntimeFor(_ context.Context, taskID int64) agent.TaskRunt
 		CredentialAttemptLimit: m.credentialPolicy.MaxAttemptsPerTarget,
 		OpenIntentCap:          2 * m.Workers(),
 		ServiceDefenses:        m.serviceDefenses,
+		EvidenceHealth:         m.pg.FindingEvidenceHealth,
 	}
 	if t, ok := m.Task(strconv.FormatInt(taskID, 10)); ok && t != nil && t.Guard != nil {
 		svc.GuardAttributions = t.Guard.Attributions
@@ -625,6 +639,14 @@ func (m *Manager) taskRuntimeFor(_ context.Context, taskID int64) agent.TaskRunt
 		snap := t.lifecycleSnapshot()
 		svc.AutoPivotScope = snap.AutoPivotScope
 		svc.PivotCloudMetadata = snap.PivotCloudMetadata
+		svc.Engagement = agent.TaskEngagement{
+			Type: t.EngagementType, ReadOnly: snap.ReadOnly,
+			ReadOnlyReason: snap.ReadOnlyReason, Program: snap.ProgramProfile,
+			// Every engagement, including benchmarks, must supply structured
+			// reproduction for high/critical findings. A 2xx page or a flag alone
+			// does not describe how the impact was reached.
+			RequireReproduction: true,
+		}
 		svc.Pivots = t.PivotManager()
 		if t.TimeoutSeconds > 0 {
 			total := float64(t.TimeoutSeconds)

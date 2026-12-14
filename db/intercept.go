@@ -3,7 +3,9 @@ package db
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -41,6 +43,8 @@ type InterceptPending struct {
 	DecisionSource string          `json:"decision_source"`
 	Reason         string          `json:"reason"` // 规则 message 或模型判定理由(前缀 [模型])
 	DecidedAt      *time.Time      `json:"decided_at"`
+	DecidedBy      string          `json:"decided_by"` // 作出允许/拒绝的人工操作者；历史行为空
+	ExpiresAt      *time.Time      `json:"expires_at,omitempty"`
 	CreatedAt      time.Time       `json:"created_at"`
 }
 
@@ -145,6 +149,12 @@ func (d *DB) ToggleInterceptRule(id int64, enabled bool) error {
 // convID == 0 → conversation_id stored as NULL (background task).
 // taskID == "" → task_id stored as NULL.
 func (d *DB) CreateInterceptPending(ruleID, convID int64, taskID, agentName, toolName string, input []byte, reason string, audits ...*InterceptAudit) (int64, error) {
+	return d.CreateInterceptPendingWithExpiry(nil, ruleID, convID, taskID, agentName, toolName, input, reason, audits...)
+}
+
+// CreateInterceptPendingWithExpiry records the approval deadline so a pending
+// row cannot stay actionable after the interactive wait has expired.
+func (d *DB) CreateInterceptPendingWithExpiry(expiresAt *time.Time, ruleID, convID int64, taskID, agentName, toolName string, input []byte, reason string, audits ...*InterceptAudit) (int64, error) {
 	raw := json.RawMessage(input)
 	if len(raw) == 0 {
 		raw = json.RawMessage("{}")
@@ -164,9 +174,10 @@ func (d *DB) CreateInterceptPending(ruleID, convID int64, taskID, agentName, too
 	}
 	var id int64
 	err := d.QueryRow(`
-INSERT INTO intercept_pending(rule_id, conversation_id, task_id, agent_name, tool_name, tool_input, reason, decision_source, audit)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
-		ruleIDPtr, convIDPtr, taskIDPtr, agentName, toolName, raw, reason, interceptSource(ruleID, reason), firstAudit(audits)).Scan(&id)
+INSERT INTO intercept_pending(rule_id, conversation_id, task_id, agent_name, tool_name, tool_input, reason, decision_source, audit, expires_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id`,
+		ruleIDPtr, convIDPtr, taskIDPtr, agentName, toolName, raw, reason,
+		interceptSource(ruleID, reason), firstAudit(audits), expiresAt).Scan(&id)
 	return id, err
 }
 
@@ -206,11 +217,12 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW(), $9, $10) RETURNING id`,
 	return id, err
 }
 
-const interceptPendingCols = `id, rule_id, conversation_id, task_id, agent_name, tool_name, tool_input, status, reason, decided_at, created_at, decision_source`
+const interceptPendingCols = `id, rule_id, conversation_id, task_id, agent_name, tool_name, tool_input, status, reason, decided_at, decided_by, expires_at, created_at, decision_source`
 
 func scanInterceptPending(s interface{ Scan(...any) error }, p *InterceptPending) error {
 	return s.Scan(&p.ID, &p.RuleID, &p.ConversationID, &p.TaskID, &p.AgentName,
-		&p.ToolName, &p.ToolInput, &p.Status, &p.Reason, &p.DecidedAt, &p.CreatedAt, &p.DecisionSource)
+		&p.ToolName, &p.ToolInput, &p.Status, &p.Reason, &p.DecidedAt, &p.DecidedBy,
+		&p.ExpiresAt, &p.CreatedAt, &p.DecisionSource)
 }
 
 // ListPendingIntercepts returns all unresolved approval requests, newest first.
@@ -255,8 +267,8 @@ type InterceptApprovalRow struct {
 func scanInterceptApprovalRow(rows interface{ Scan(...any) error }, r *InterceptApprovalRow) error {
 	return rows.Scan(
 		&r.ID, &r.RuleID, &r.ConversationID, &r.TaskID, &r.AgentName,
-		&r.ToolName, &r.ToolInput, &r.Status, &r.Reason, &r.DecidedAt, &r.CreatedAt,
-		&r.DecisionSource, &r.ConvTitle, &r.ConvAgentKey, &r.RuleName,
+		&r.ToolName, &r.ToolInput, &r.Status, &r.Reason, &r.DecidedAt, &r.DecidedBy, &r.ExpiresAt,
+		&r.CreatedAt, &r.DecisionSource, &r.ConvTitle, &r.ConvAgentKey, &r.RuleName,
 	)
 }
 
@@ -266,7 +278,7 @@ const approvalDecisionSource = `COALESCE(NULLIF(ip.decision_source,''), CASE
  WHEN ip.reason LIKE '[模型]%' THEN 'model' ELSE 'unknown' END)`
 
 const approvalRowColumns = `ip.id, ip.rule_id, ip.conversation_id, ip.task_id, ip.agent_name,
-       ip.tool_name, ip.tool_input, ip.status, ip.reason, ip.decided_at, ip.created_at, ` + approvalDecisionSource + `,
+       ip.tool_name, ip.tool_input, ip.status, ip.reason, ip.decided_at, ip.decided_by, ip.expires_at, ip.created_at, ` + approvalDecisionSource + `,
        COALESCE(c.title,'') AS conv_title,
        COALESCE(c.agent_key,'') AS conv_agent_key,
        COALESCE(ir.name,'') AS rule_name`
@@ -406,4 +418,47 @@ func (d *DB) listInterceptsPage(taskID string, page, size int, filter InterceptA
 		out = append(out, r)
 	}
 	return out, total, rows.Err()
+}
+
+// LatestAllowedApprovalActor returns the operator recorded on the newest allowed
+// approval for this exploration's task, tool, intent and dependency group. The
+// intent/group filters bind the decision to the call being executed: an approval
+// granted for another intent or group cannot authorize this confirmation. An
+// empty actor means the matching decision was recorded without a human operator
+// (a timeout or a model judgement), so it cannot bind the dependency.
+func (s *ExplorationStore) LatestAllowedApprovalActor(tool string, intentID int64, groupID string) (string, error) {
+	if s == nil || s.db == nil || strings.TrimSpace(tool) == "" || intentID <= 0 {
+		return "", nil
+	}
+	groupID = strings.TrimSpace(groupID)
+	if groupID == "" {
+		return "", nil
+	}
+	var actor string
+	err := s.db.QueryRow(`SELECT COALESCE(ip.decided_by,'')
+FROM intercept_pending ip
+JOIN tasks t ON t.id::text = ip.task_id
+WHERE t.exploration_id=$1 AND ip.tool_name=$2 AND ip.status='allowed'
+  AND ip.tool_input->>'intent_id'=$3 AND ip.tool_input->>'group_id'=$4
+ORDER BY ip.id DESC
+LIMIT 1`, s.expID, strings.TrimSpace(tool), strconv.FormatInt(intentID, 10), groupID).Scan(&actor)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	return strings.TrimSpace(actor), err
+}
+
+// AppendTaskPolicyChange records one authorization-boundary change for this
+// exploration's task. Intent dependency confirmations are written by both the
+// operator API and the confirmation tool, so the store owns the audit append
+// next to the approval lookup above.
+func (s *ExplorationStore) AppendTaskPolicyChange(taskID int64, kind, operator, reason string, before, after []string) error {
+	if s == nil || s.db == nil {
+		return errors.New("database unavailable")
+	}
+	if taskID <= 0 {
+		return errors.New("policy change requires a task id")
+	}
+	_, err := s.db.RecordTaskPolicyChange(taskID, kind, operator, reason, before, after)
+	return err
 }

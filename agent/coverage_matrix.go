@@ -27,8 +27,10 @@ func (t *ToolSet) dimensionCoverage() map[string]any {
 	}
 	var assets []*db.Asset
 	if t.as != nil {
-		// A read failure yields the empty matrix: never invent a gap.
-		assets, _ = t.as.QueryByTask(t.taskID, "", 0, 0)
+		// Same denominator as graph_overview.coverage: the task scope plus direct
+		// sources, not task_ids membership. A read failure yields the empty
+		// matrix: never invent a gap.
+		assets, _ = t.as.ListScopeAssetsWithSources(t.taskID)
 	}
 	out["assets"] = len(assets)
 
@@ -58,6 +60,7 @@ func (t *ToolSet) dimensionCoverage() map[string]any {
 	open := map[string]bool{}
 	doneProductive := map[string]bool{}
 	doneDry := map[string]bool{}
+	blocked := map[string]bool{}
 	unknown := 0
 	productive, _ := t.ts.ProductiveIntents()
 	for _, n := range allNodesOfKind(t.ts, db.KindIntent) {
@@ -72,6 +75,12 @@ func (t *ToolSet) dimensionCoverage() map[string]any {
 			running[dim] = true
 		case "open", "paused":
 			open[dim] = true
+		case "blocked":
+			// 尝试过但被外部故障/模型失败阻断：既不是 untested，也不是跑干。
+			blocked[dim] = true
+		case "exhausted", "stopped":
+			// 中途结束、只写回部分信息：按零产出计，避免被当成已覆盖。
+			doneDry[dim] = true
 		case "done":
 			if productive[n.ID] {
 				doneProductive[dim] = true
@@ -104,6 +113,8 @@ func (t *ToolSet) dimensionCoverage() map[string]any {
 			status = "open"
 		case doneProductive[d]:
 			status = "done"
+		case blocked[d]:
+			status = "blocked"
 		case doneDry[d]:
 			status = "zero_yield"
 		}
@@ -116,9 +127,14 @@ func (t *ToolSet) dimensionCoverage() map[string]any {
 		})
 	}
 	out["dimensions"] = rows
+	out["dimensions_total"] = len(rows)
+	out["dimensions_returned"] = len(rows)
+	out["dimensions_truncated"] = false
+	out["query"] = map[string]any{"task_id": t.taskID, "source": "task_assets"}
 
 	untested := []string{}
 	zeroYield := []string{}
+	blockedDims := []string{}
 	for _, row := range rows {
 		d, _ := row["dimension"].(string)
 		switch row["status"] {
@@ -126,6 +142,8 @@ func (t *ToolSet) dimensionCoverage() map[string]any {
 			untested = append(untested, d)
 		case "zero_yield":
 			zeroYield = append(zeroYield, d)
+		case "blocked":
+			blockedDims = append(blockedDims, d)
 		}
 	}
 	sort.SliceStable(untested, func(i, j int) bool {
@@ -136,6 +154,7 @@ func (t *ToolSet) dimensionCoverage() map[string]any {
 	})
 	out["untested"] = untested
 	out["zero_yield"] = zeroYield
+	out["blocked"] = blockedDims
 	return capDimensionCoverage(out)
 }
 
@@ -204,7 +223,7 @@ func capDimensionCoverage(out map[string]any) map[string]any {
 	if fits() {
 		return out
 	}
-	for _, key := range []string{"untested", "zero_yield"} {
+	for _, key := range []string{"untested", "zero_yield", "blocked"} {
 		if list, ok := out[key].([]string); ok && len(list) > 8 {
 			out[key] = list[:8]
 		}
@@ -213,10 +232,14 @@ func capDimensionCoverage(out map[string]any) map[string]any {
 		}
 	}
 	if rows, ok := out["dimensions"].([]map[string]any); ok {
+		total := len(rows)
 		for len(rows) > 0 && !fits() {
 			rows = rows[:len(rows)-1]
 			out["dimensions"] = rows
 		}
+		out["dimensions_total"] = total
+		out["dimensions_returned"] = len(rows)
+		out["dimensions_truncated"] = len(rows) < total
 	}
 	return out
 }

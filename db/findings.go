@@ -23,6 +23,7 @@ type DBFinding struct {
 	ID        int64
 	TaskID    *int64
 	NodeID    *int64
+	CaseID    *int64 `json:"case_id,omitempty"`
 	VulnClass string
 	Name      string // 漏洞名称(可读标题);为空时前端回退展示 VulnClass
 	Severity  string
@@ -114,7 +115,7 @@ func (d *DB) AddFinding(taskID, nodeID int64, vulnclass, name, severity, summary
 
 // findingSelectCols is the column list (with task_description join) every finding
 // list query selects, so scanFinding stays in sync across callers.
-const findingSelectCols = `f.id, f.task_id, f.node_id, f.vulnclass, COALESCE(f.name, ''), f.severity, f.summary,
+const findingSelectCols = `f.id, f.task_id, f.node_id, f.case_id, f.vulnclass, COALESCE(f.name, ''), f.severity, f.summary,
 	       f.evidence, f.worker, f.asset_ids, COALESCE(f.status, 'pending'), f.created_at,
 	       COALESCE(t.description, '') AS task_description, f.evidence_version, f.report_evidence_version,
  (SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=f.id), COALESCE(f.triage_state, ''),
@@ -132,7 +133,7 @@ func scanFindings(rows interface {
 	for rows.Next() {
 		f := &DBFinding{}
 		var aidsJSON, refsJSON, reproductionJSON string
-		if err := rows.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
+		if err := rows.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.CaseID, &f.VulnClass, &f.Name, &f.Severity,
 			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt, &f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &f.TriageState, &refsJSON, &f.TriageReason, &reproductionJSON, &f.Dimension); err != nil {
 			return nil, err
 		}
@@ -174,6 +175,9 @@ type FindingFilter struct {
 	TaskID    string // 任务 id(字符串形式;空/非法 = 不按任务筛选)
 	Query     string // 名称/类型/摘要/证据/报告正文的模糊检索关键词
 	Sort      string // "severity" | "time"
+	// CaseID restricts the list to one root-cause bucket. nil = no filter,
+	// 0 = findings without a case id (the legacy bucket), >0 = that case.
+	CaseID *int64
 	// AssetScope 是资产树的节点 key(a:<id> / c:<id> / r:<domain> / __none__),
 	// 选中一个节点等于选中它的整棵子树。空 = 不按资产筛选。
 	AssetScope string
@@ -212,6 +216,14 @@ func (f FindingFilter) where() (string, []any) {
 		args = append(args, tid)
 		conds = append(conds, fmt.Sprintf("f.task_id = $%d", len(args)))
 	}
+	if f.CaseID != nil {
+		if *f.CaseID == 0 {
+			conds = append(conds, "f.case_id IS NULL")
+		} else {
+			args = append(args, *f.CaseID)
+			conds = append(conds, fmt.Sprintf("f.case_id = $%d", len(args)))
+		}
+	}
 	// 资产筛选:asset_ids 是 jsonb 数组,@> ANY(...) 能走 idx_findings_asset_ids。
 	switch {
 	case f.assetMiss:
@@ -249,6 +261,15 @@ func (f FindingFilter) where() (string, []any) {
 	return " WHERE " + strings.Join(conds, " AND "), args
 }
 
+// findingOrderClause is the single ordering rule shared by the flat list and
+// root-cause member pages. f must be the findings alias in the caller's query.
+func findingOrderClause(sort string) string {
+	if sort == "severity" {
+		return `CASE f.severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END DESC, f.created_at DESC, f.id DESC`
+	}
+	return "f.created_at DESC, f.id DESC"
+}
+
 // ListFindingsPage returns one page of findings matching the filter, plus the
 // total count of matching rows (for the frontend pager). page is 1-based.
 func (d *DB) ListFindingsPage(f FindingFilter, page, pageSize int) ([]*DBFinding, int, error) {
@@ -274,11 +295,7 @@ func (d *DB) ListFindingsPage(f FindingFilter, page, pageSize int) ([]*DBFinding
 		return []*DBFinding{}, total, nil
 	}
 
-	order := "f.created_at DESC, f.id DESC"
-	if f.Sort == "severity" {
-		// critical > high > medium > low > 其它, then newest first.
-		order = `CASE f.severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END DESC, f.created_at DESC, f.id DESC`
-	}
+	order := findingOrderClause(f.Sort)
 	pageArgs := append(append([]any{}, args...), pageSize, (page-1)*pageSize)
 	q := fmt.Sprintf(`
 		SELECT %s
@@ -543,7 +560,7 @@ func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) ([]*DBFinding, 
 	for rows.Next() {
 		f := &DBFinding{}
 		var aidsJSON, refsJSON, reproductionJSON string
-		if err := rows.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
+		if err := rows.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.CaseID, &f.VulnClass, &f.Name, &f.Severity,
 			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt,
 			&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &f.TriageState, &refsJSON, &f.TriageReason, &reproductionJSON, &f.Dimension, &f.Report); err != nil {
 			return nil, err
@@ -674,7 +691,7 @@ func (d *DB) GetFinding(id int64) (*DBFinding, error) {
 		FROM findings f
 		LEFT JOIN tasks t ON f.task_id = t.id
 		WHERE f.id = $1`, id).Scan(
-		&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
+		&f.ID, &f.TaskID, &f.NodeID, &f.CaseID, &f.VulnClass, &f.Name, &f.Severity,
 		&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt,
 		&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &f.TriageState, &refsJSON, &f.TriageReason, &reproductionJSON, &f.Dimension, &f.Report)
 	if err == sql.ErrNoRows {

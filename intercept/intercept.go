@@ -646,7 +646,12 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 	auditDec := dec
 	auditDec.Message = safeReason
 	audit := auditFor(ctx, auditDec, input, "pending")
-	pendingID, err := i.db.CreateInterceptPending(ruleID, convID, taskID, agentName, toolName, safeInput, safeReason, audit)
+	var expiresAt *time.Time
+	if dec.TimeoutEnabled && dec.TimeoutSeconds > 0 {
+		deadline := time.Now().Add(time.Duration(dec.TimeoutSeconds) * time.Second)
+		expiresAt = &deadline
+	}
+	pendingID, err := i.db.CreateInterceptPendingWithExpiry(expiresAt, ruleID, convID, taskID, agentName, toolName, safeInput, safeReason, audit)
 	if err != nil {
 		return false
 	}
@@ -708,7 +713,7 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 		if allowed {
 			action = "allow"
 		}
-		resolved, err := i.db.ResolveIntercept(pendingID, "timeout", action, "审批超时，按超时策略处理")
+		resolved, err := i.db.ResolveIntercept(pendingID, "timeout", action, "审批超时，按超时策略处理", "system:timeout")
 		if err != nil {
 			return false
 		}
@@ -726,8 +731,15 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 
 var ErrAlreadyDecided = errors.New("审批已处理或不存在，请刷新记录")
 
-// Decide resolves a pending request. Called by the HTTP decide endpoint.
+// Decide resolves a pending request as the implicit console operator.
 func (i *Interceptor) Decide(pendingID int64, allowed bool) error {
+	return i.DecideBy(pendingID, allowed, "")
+}
+
+// DecideBy resolves a pending request and records who approved or denied it. The
+// operator and the bounded timeout are part of the approval audit, alongside the
+// tool input snapshot and the task id.
+func (i *Interceptor) DecideBy(pendingID int64, allowed bool, operator string) error {
 	status := "denied"
 	if allowed {
 		status = "allowed"
@@ -736,7 +748,7 @@ func (i *Interceptor) Decide(pendingID int64, allowed bool) error {
 	if allowed {
 		action, reason = "allow", "人工允许执行"
 	}
-	resolved, err := i.db.ResolveIntercept(pendingID, status, action, reason)
+	resolved, err := i.db.ResolveIntercept(pendingID, status, action, reason, operator)
 	if err != nil {
 		return err
 	}

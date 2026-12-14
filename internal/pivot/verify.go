@@ -5,11 +5,35 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 )
 
 // DefaultVerifyTimeout bounds the end-to-end tunnel verification.
 const DefaultVerifyTimeout = 10 * time.Second
+
+// VerifyConnect proves the session can carry one TCP connection to target. It
+// does not assume the target speaks HTTP, so SSH/port_forward pivots can verify
+// a service without sending request bytes.
+func VerifyConnect(ctx context.Context, sess *Session, target string, timeout time.Duration) error {
+	if sess == nil || sess.Driver() == nil {
+		return errors.New("验证通道失败：会话没有可用通道")
+	}
+	if strings.TrimSpace(target) == "" {
+		return errors.New("验证通道失败：缺少验证目标")
+	}
+	if timeout <= 0 {
+		timeout = DefaultVerifyTimeout
+	}
+	verifyCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	conn, err := sess.Driver().DialContext(verifyCtx, "tcp", strings.TrimSpace(target))
+	if err != nil {
+		return fmt.Errorf("验证通道失败：%w", err)
+	}
+	_ = conn.Close()
+	return nil
+}
 
 // VerifyTunnel sends one HTTP HEAD through sess and requires at least one reply
 // byte. Full bridges fail behind buffering proxies; oneshot bridges answer on

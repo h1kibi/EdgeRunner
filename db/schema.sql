@@ -20,6 +20,22 @@ EXCEPTION WHEN others THEN
 END;
 $$ LANGUAGE plpgsql IMMUTABLE STRICT;
 
+-- 认证身份单元格的规范化。运行时 normalizeCredentialIdentity 使用
+-- x/text cases.Lower(language.Und)：它去掉 Go unicode.IsSpace 认定的全部空白，
+-- 包括制表符、换行、不换行空格、全角空格等，再按 root Unicode 规则转小写、
+-- 按 Unicode 码点截断到 200。PostgreSQL 内置 lower() 跟着输入排序规则走，
+-- C locale 下只折叠 ASCII，非 ASCII 大小写会与运行时拆成两个预算单元格。
+-- 这里显式使用 ICU 的 root 排序规则 und-x-icu，让数据库与 Go 都按同一套
+-- Unicode 小写规则处理，不受数据库或连接 locale 影响。运行时查询用户名、
+-- 迁移回填以及旧脏行的合并都调用本函数。db.Open 在应用 schema 前检查该 ICU
+-- 排序规则；缺失时拒绝启动，不会回退到数据库默认排序规则。
+CREATE OR REPLACE FUNCTION credential_cell_identity(value text) RETURNS text AS $$
+    SELECT left(lower(regexp_replace(value,
+        '^[\u0009-\u000d\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+'
+      || '|[\u0009-\u000d\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$',
+        '', 'g') COLLATE "und-x-icu"), 200);
+$$ LANGUAGE sql IMMUTABLE;
+
 -- =====================================================================
 -- A. 资产层：companies / assets / company_scope
 -- =====================================================================
@@ -576,6 +592,11 @@ CREATE TABLE IF NOT EXISTS tasks (
     timeout_seconds INTEGER NOT NULL DEFAULT 0,
     plan_heartbeat_seconds INTEGER NOT NULL DEFAULT 300,
     coverage_enabled BOOLEAN NOT NULL DEFAULT true,
+    engagement_type TEXT NOT NULL DEFAULT 'benchmark'
+                    CHECK (engagement_type IN ('benchmark','src','internal','ad','cloud','mobile','binary','whitebox')),
+    program_profile JSONB NOT NULL DEFAULT '{}'::jsonb,
+    read_only BOOLEAN NOT NULL DEFAULT false,
+    read_only_reason TEXT NOT NULL DEFAULT '',
     pinned_at      TIMESTAMPTZ,
     first_run_at   TIMESTAMPTZ,
     deadline_at    TIMESTAMPTZ,
@@ -598,6 +619,11 @@ ALTER TABLE tasks ADD COLUMN IF NOT EXISTS queued BOOLEAN NOT NULL DEFAULT false
 -- 给 agent 开放 add_task_scope/list_untested_assets;false=全部关闭(见 task_scope.go)。
 -- 存量任务默认 true 保持原行为;company 关联(task_scope kind=company)不受此开关影响。
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS coverage_enabled BOOLEAN NOT NULL DEFAULT true;
+-- 任务类型与真实任务的授权边界；旧库只补列并给默认值，不强行新增 CHECK 约束。
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS engagement_type TEXT NOT NULL DEFAULT 'benchmark';
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS program_profile JSONB NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS read_only BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS read_only_reason TEXT NOT NULL DEFAULT '';
 -- queued_at makes admission FIFO reflect the actual enqueue order rather than the
 -- task creation order. queue_mode distinguishes first bootstrap from resuming an
 -- exploration that already owns goals/history.
@@ -1148,12 +1174,16 @@ CREATE TABLE IF NOT EXISTS intercept_pending (
     -- 判定理由:规则命中时为规则 message;LLM 兜底判定时为模型给的简短理由(前缀 [模型])。
     reason          TEXT NOT NULL DEFAULT '',
     decided_at      TIMESTAMPTZ,
+    decided_by      TEXT NOT NULL DEFAULT '',
+    expires_at      TIMESTAMPTZ,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_intercept_pending_status ON intercept_pending(status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_intercept_pending_task   ON intercept_pending(task_id, created_at DESC);
 -- 补旧库:reason 列(已发版,加列要带 IF NOT EXISTS)。
 ALTER TABLE intercept_pending ADD COLUMN IF NOT EXISTS reason TEXT NOT NULL DEFAULT '';
+ALTER TABLE intercept_pending ADD COLUMN IF NOT EXISTS decided_by TEXT NOT NULL DEFAULT '';
+ALTER TABLE intercept_pending ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
 -- Detail payloads are lazy-loaded; NULL preserves the meaning of legacy history.
 ALTER TABLE intercept_pending ADD COLUMN IF NOT EXISTS audit JSONB;
 ALTER TABLE intercept_pending ADD COLUMN IF NOT EXISTS decision_source TEXT NOT NULL DEFAULT '';
@@ -1194,6 +1224,23 @@ CREATE INDEX IF NOT EXISTS idx_findings_time ON findings(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_findings_status ON findings(status, created_at DESC);
 -- 「按资产」视图靠 asset_ids @> '[<id>]' 反查发现,没有这个 GIN 索引就是全表扫。
 CREATE INDEX IF NOT EXISTS idx_findings_asset_ids ON findings USING GIN(asset_ids jsonb_path_ops);
+
+-- Root-cause groups for findings. Members keep their own evidence/traffic rows;
+-- deleting/removing a member never deletes evidence. `case_id` is attached after
+-- the findings table exists, so old databases migrate in place.
+CREATE TABLE IF NOT EXISTS finding_cases (
+    id              BIGSERIAL PRIMARY KEY,
+    task_id         BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    root_cause_key  TEXT NOT NULL,
+    vulnclass       TEXT NOT NULL DEFAULT '',
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE(task_id, root_cause_key)
+);
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS case_id BIGINT REFERENCES finding_cases(id) ON DELETE SET NULL;
+CREATE INDEX IF NOT EXISTS idx_findings_case ON findings(case_id);
+CREATE INDEX IF NOT EXISTS idx_finding_cases_task ON finding_cases(task_id, updated_at DESC);
+
 
 -- 手动复测属于独立会话；结论与原漏洞处置状态分开保存。
 CREATE TABLE IF NOT EXISTS finding_retests (
@@ -1751,17 +1798,207 @@ CREATE TABLE IF NOT EXISTS credential_attempts (
     target_host   TEXT NOT NULL,
     target_port   INTEGER NOT NULL DEFAULT 0,
     protocol      TEXT NOT NULL,
+    -- 同一 IP 在不同信任区是不同验证单元，不能共用一条认证结果。
+    network_zone  TEXT NOT NULL DEFAULT '',
+    -- 同一凭据以不同登录身份（含身份域）使用时是不同验证单元，预算与结果不能合并。
+    identity      TEXT NOT NULL DEFAULT '',
     status        TEXT NOT NULL
-                  CHECK (status IN ('untested','auth_ok','auth_fail','net_err','auth_method_unsupported','locked')),
+                  CHECK (status IN ('untested','needs_review','auth_ok','auth_fail','auth_unknown','net_err','auth_method_unsupported','locked')),
+    -- error_kind 区分目标拒绝、权限不足、暂时不可达、参数错误与工具缺陷，
+    -- 不复用 last_error 的自由文本做统计。
+    error_kind    TEXT NOT NULL DEFAULT '',
     last_error    TEXT NOT NULL DEFAULT '',
     attempt_count INTEGER NOT NULL DEFAULT 0,
-    updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
-    UNIQUE (task_id, credential_id, target_host, target_port, protocol)
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_cred_attempts_task ON credential_attempts(task_id, status);
 ALTER TABLE credential_attempts DROP CONSTRAINT IF EXISTS credential_attempts_status_check;
 ALTER TABLE credential_attempts ADD CONSTRAINT credential_attempts_status_check
-    CHECK (status IN ('untested','auth_ok','auth_fail','net_err','auth_method_unsupported','locked'));
+    CHECK (status IN ('untested','needs_review','auth_ok','auth_fail','auth_unknown','net_err','auth_method_unsupported','locked'));
+-- 旧库补列并把 5 列唯一约束换成含 network_zone 与 identity 的单元唯一索引。
+ALTER TABLE credential_attempts ADD COLUMN IF NOT EXISTS network_zone TEXT NOT NULL DEFAULT '';
+ALTER TABLE credential_attempts ADD COLUMN IF NOT EXISTS identity TEXT NOT NULL DEFAULT '';
+ALTER TABLE credential_attempts ADD COLUMN IF NOT EXISTS error_kind TEXT NOT NULL DEFAULT '';
+-- 每次原子预留的独立持久身份。一行只描述这一次预留：pending 表示认证可能正在
+-- 进行；超过 lease_expires_at 仍未结算说明进程异常退出或结算未送达，由启动与
+-- 周期巡检转为 unsettled 并保守阻断新认证。settled/refunded 是正常终态；
+-- resolved 只由人工复核写入操作者与原因。旧库的布尔 settlement_failed 无法区分
+-- 同一单元的多个在途预留，迁入本表后删除。
+CREATE TABLE IF NOT EXISTS credential_attempt_reservations (
+    id               BIGSERIAL PRIMARY KEY,
+    attempt_id       BIGINT NOT NULL REFERENCES credential_attempts(id) ON DELETE CASCADE,
+    task_id          BIGINT NOT NULL,
+    credential_id    BIGINT NOT NULL,
+    -- 预留进程标识。同一进程内仍在进行且尚未开始结算的预留互不阻断；其他进程、
+    -- 重启前的预留以及本进程结算失败的预留都按保守策略阻断，直到结算、复核或
+    -- 租期结束。
+    owner_id         TEXT NOT NULL DEFAULT '',
+    state            TEXT NOT NULL DEFAULT 'pending'
+                     CHECK (state IN ('pending','settled','refunded','unsettled','resolved')),
+    consume          BOOLEAN,
+    status           TEXT NOT NULL DEFAULT '',
+    error_kind       TEXT NOT NULL DEFAULT '',
+    detail           TEXT NOT NULL DEFAULT '',
+    lease_expires_at TIMESTAMPTZ NOT NULL,
+    resolved_by      TEXT NOT NULL DEFAULT '',
+    resolved_reason  TEXT NOT NULL DEFAULT '',
+    resolved_at      TIMESTAMPTZ,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+ALTER TABLE credential_attempt_reservations ADD COLUMN IF NOT EXISTS owner_id TEXT NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS idx_cred_reservations_open
+    ON credential_attempt_reservations(task_id, credential_id, state);
+CREATE INDEX IF NOT EXISTS idx_cred_reservations_attempt
+    ON credential_attempt_reservations(attempt_id, id);
+CREATE INDEX IF NOT EXISTS idx_cred_reservations_lease
+    ON credential_attempt_reservations(lease_expires_at) WHERE state='pending';
+-- 旧行无法再找回是哪一个在途预留失败：每个标记建立一条独立的 unsettled
+-- 预留，保留阻断直到人工复核。同一单元格更早的 settled/refunded 是其他尝试
+-- 的终态，pending 可能是另一次仍在进行的认证，resolved 只说明某个旧预留被
+-- 复核过；它们都不能证明这次 settlement_failed 的预留已有结果，因此不参与
+-- 去重。列在首次迁移后删除，重复执行因列不存在而整段跳过；插入 unsettled
+-- 与删列在同一个 DO 语句内，任一失败都会回滚该语句，不会留下半套预留。
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM information_schema.columns
+               WHERE table_schema=current_schema() AND table_name='credential_attempts'
+                 AND column_name='settlement_failed') THEN
+        INSERT INTO credential_attempt_reservations(
+            attempt_id, task_id, credential_id, state, detail, lease_expires_at, created_at, updated_at)
+        SELECT a.id, a.task_id, a.credential_id, 'unsettled',
+               '升级前记录为结算失败：认证已发出但结果未写入，需人工复核',
+               now(), now(), now()
+        FROM credential_attempts a
+        WHERE a.settlement_failed;
+        ALTER TABLE credential_attempts DROP COLUMN settlement_failed;
+    END IF;
+END $$;
+-- 回填必须与运行时一样用 credential_cell_identity：去掉统一的空白字符集，
+-- 转小写，并按 200 个 Unicode 字符截断。空 identity 先解析为凭据用户名；
+-- 早先整串回填留下的超长身份、含制表符/不换行空格等旧行也在同一轮校正。
+-- 目标单元格已存在时逐行合并：尝试次数相加，预留改挂到保留行后才删除旧行。
+-- 合并结果与 updated_at 取同一条记录：有尝试次数的行优先于 0 次的待验证行；
+-- 都有次数（或都为 0）时 updated_at 较新者胜出，时间相同则 id 较大者胜出。
+-- 次数相加溢出或唯一约束仍然冲突时抛错中止整次迁移，不删除任何行来掩盖冲突。
+DO $$
+DECLARE
+    legacy RECORD;
+    keep_id BIGINT;
+    keep_count BIGINT;
+    merged_count BIGINT;
+    keep_status TEXT;
+    keep_error_kind TEXT;
+    keep_last_error TEXT;
+    keep_updated_at TIMESTAMPTZ;
+    win_status TEXT;
+    win_error_kind TEXT;
+    win_last_error TEXT;
+    win_updated_at TIMESTAMPTZ;
+BEGIN
+    FOR legacy IN
+        SELECT * FROM (
+            SELECT a.id, a.task_id, a.credential_id, a.target_host, a.target_port,
+                   a.protocol, a.network_zone, a.status, a.error_kind, a.last_error,
+                   a.attempt_count, a.updated_at, a.identity AS stored_identity,
+                   COALESCE(NULLIF(credential_cell_identity(a.identity), ''),
+                            credential_cell_identity(c.username), '') AS identity
+            FROM credential_attempts a
+            LEFT JOIN task_credentials c ON c.id=a.credential_id AND c.task_id=a.task_id
+        ) normalized
+        WHERE normalized.stored_identity IS DISTINCT FROM normalized.identity
+        ORDER BY normalized.id
+    LOOP
+        SELECT a.id INTO keep_id
+        FROM credential_attempts a
+        WHERE a.task_id=legacy.task_id AND a.credential_id=legacy.credential_id
+          AND a.target_host=legacy.target_host AND a.target_port=legacy.target_port
+          AND a.protocol=legacy.protocol AND a.network_zone=legacy.network_zone
+          AND a.identity=legacy.identity AND a.id<>legacy.id
+        ORDER BY a.id
+        LIMIT 1;
+        IF keep_id IS NULL THEN
+            UPDATE credential_attempts SET identity=legacy.identity WHERE id=legacy.id;
+            CONTINUE;
+        END IF;
+
+        SELECT attempt_count, status, error_kind, last_error, updated_at
+          INTO keep_count, keep_status, keep_error_kind, keep_last_error, keep_updated_at
+          FROM credential_attempts WHERE id=keep_id;
+        merged_count := keep_count + legacy.attempt_count;
+        IF merged_count > 2147483647 THEN
+            RAISE EXCEPTION 'credential identity merge for cell (task %, credential %, host %, port %, protocol %, zone %) would overflow attempt_count (% + %)',
+                legacy.task_id, legacy.credential_id, legacy.target_host,
+                legacy.target_port, legacy.protocol, legacy.network_zone,
+                keep_count, legacy.attempt_count;
+        END IF;
+
+        IF legacy.attempt_count > 0 AND keep_count = 0 THEN
+            win_status := legacy.status;
+            win_error_kind := legacy.error_kind;
+            win_last_error := legacy.last_error;
+            win_updated_at := legacy.updated_at;
+        ELSIF keep_count > 0 AND legacy.attempt_count = 0 THEN
+            win_status := keep_status;
+            win_error_kind := keep_error_kind;
+            win_last_error := keep_last_error;
+            win_updated_at := keep_updated_at;
+        ELSIF legacy.updated_at > keep_updated_at
+           OR (legacy.updated_at = keep_updated_at AND legacy.id > keep_id) THEN
+            win_status := legacy.status;
+            win_error_kind := legacy.error_kind;
+            win_last_error := legacy.last_error;
+            win_updated_at := legacy.updated_at;
+        ELSE
+            win_status := keep_status;
+            win_error_kind := keep_error_kind;
+            win_last_error := keep_last_error;
+            win_updated_at := keep_updated_at;
+        END IF;
+
+        UPDATE credential_attempt_reservations SET attempt_id=keep_id
+        WHERE attempt_id=legacy.id;
+        DELETE FROM credential_attempts WHERE id=legacy.id;
+        UPDATE credential_attempts SET
+            identity=legacy.identity,
+            attempt_count=merged_count::integer,
+            status=win_status,
+            error_kind=win_error_kind,
+            last_error=win_last_error,
+            updated_at=win_updated_at
+        WHERE id=keep_id;
+    END LOOP;
+END $$;
+-- 旧库的 5 列唯一约束与中间版本的 7 列内联约束都由单元唯一索引取代。
+DO $$
+DECLARE cname text;
+BEGIN
+    LOOP
+        SELECT c.conname INTO cname
+        FROM pg_constraint c
+        WHERE c.conrelid = 'credential_attempts'::regclass AND c.contype = 'u'
+          AND (SELECT array_agg(a.attname::text ORDER BY a.attnum)
+               FROM pg_attribute a
+               WHERE a.attrelid = c.conrelid AND a.attnum = ANY(c.conkey))
+              IN (
+                ARRAY['task_id','credential_id','target_host','target_port','protocol']::text[],
+                ARRAY['task_id','credential_id','target_host','target_port','protocol','network_zone','identity']::text[]
+              )
+        LIMIT 1;
+        EXIT WHEN cname IS NULL;
+        EXECUTE format('ALTER TABLE credential_attempts DROP CONSTRAINT %I', cname);
+    END LOOP;
+END $$;
+DO $$
+DECLARE def text;
+BEGIN
+    SELECT pg_get_indexdef(to_regclass('idx_cred_attempts_cell')) INTO def;
+    IF def IS NOT NULL AND position('identity' in def) = 0 THEN
+        DROP INDEX idx_cred_attempts_cell;
+    END IF;
+END $$;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_cred_attempts_cell
+    ON credential_attempts(task_id, credential_id, target_host, target_port, protocol, network_zone, identity);
 
 CREATE TABLE IF NOT EXISTS task_authorized_cidrs (
     id BIGSERIAL PRIMARY KEY,
@@ -1771,6 +2008,30 @@ CREATE TABLE IF NOT EXISTS task_authorized_cidrs (
     UNIQUE (task_id, cidr)
 );
 CREATE INDEX IF NOT EXISTS idx_task_authorized_cidrs_task ON task_authorized_cidrs(task_id);
+
+-- Scope changes are auditable: who changed the task's authorization envelope,
+-- when, and why. before/after keep both string lists; secrets never belong here.
+CREATE TABLE IF NOT EXISTS task_policy_changes (
+    id         BIGSERIAL PRIMARY KEY,
+    task_id    BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    kind       TEXT NOT NULL,
+    operator   TEXT NOT NULL DEFAULT '',
+    reason     TEXT NOT NULL,
+    before     JSONB NOT NULL DEFAULT '[]'::jsonb,
+    after      JSONB NOT NULL DEFAULT '[]'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_task_policy_changes_task ON task_policy_changes(task_id, created_at DESC);
+
+-- 紧急停止的持久执行锁。task_policy_changes 保存操作者、原因和清理清单的审计
+-- 记录；本表单独保存“当前是否处于停止状态”，因此审计写入失败不会在重启后丢锁。
+-- 清除停止时删除对应行；重启时以本表为准，缺少本表的旧记录由审计记录兜底。
+CREATE TABLE IF NOT EXISTS task_emergency_stops (
+    task_id    BIGINT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    operator   TEXT NOT NULL DEFAULT '',
+    reason     TEXT NOT NULL,
+    stopped_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 
 -- 被动空间搜索候选：只保存供应商返回的候选与归属证据。候选状态不参与任何
 -- 授权判断；资产写入与执行权限仍由既有资产接口和出站门禁决定。
@@ -1839,3 +2100,192 @@ CREATE INDEX IF NOT EXISTS idx_task_service_defenses_task ON task_service_defens
 DROP TRIGGER IF EXISTS trg_task_service_defenses_upd ON task_service_defenses;
 CREATE TRIGGER trg_task_service_defenses_upd BEFORE UPDATE ON task_service_defenses
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+-- 覆盖账本：按"面 + 假设"记录测试状态、证据和规划价值。空 hypothesis 表示
+-- 只记录覆盖面本身，不表示某个假设成立。evidence_refs 只保存可回查引用，
+-- discovery_artifact 只证明枚举/扫描的覆盖范围，不能当作 finding 证据。
+CREATE TABLE IF NOT EXISTS coverage_ledger (
+    id                 BIGSERIAL PRIMARY KEY,
+    task_id            BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    surface            TEXT NOT NULL,
+    hypothesis         TEXT NOT NULL DEFAULT '',
+    status             TEXT NOT NULL CHECK (status IN ('untested','testing','tested_negative','verified','ruled_out','needs_human')),
+    expected_value     SMALLINT NOT NULL DEFAULT 3 CHECK (expected_value BETWEEN 1 AND 5),
+    cost               SMALLINT NOT NULL DEFAULT 3 CHECK (cost BETWEEN 1 AND 5),
+    risk               SMALLINT NOT NULL DEFAULT 3 CHECK (risk BETWEEN 1 AND 5),
+    evidence_refs      JSONB NOT NULL DEFAULT '[]'::jsonb,
+    discovery_artifact JSONB NOT NULL DEFAULT '{}'::jsonb,
+    reason             TEXT NOT NULL DEFAULT '',
+    last_attempt_at    TIMESTAMPTZ,
+    updated_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (task_id, surface, hypothesis)
+);
+CREATE INDEX IF NOT EXISTS idx_coverage_ledger_task_status ON coverage_ledger(task_id, status);
+CREATE INDEX IF NOT EXISTS idx_coverage_ledger_task_updated ON coverage_ledger(task_id, updated_at DESC);
+DROP TRIGGER IF EXISTS trg_coverage_ledger_upd ON coverage_ledger;
+CREATE TRIGGER trg_coverage_ledger_upd BEFORE UPDATE ON coverage_ledger
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+-- 能力账本：记录已持有、仍需要和已关闭的能力。held 必须带证据；closed 必须
+-- 说明关闭原因或给出关闭证据；trust_zone 与 assets.network_zone 使用同一命名。
+CREATE TABLE IF NOT EXISTS capability_ledger (
+    id               BIGSERIAL PRIMARY KEY,
+    task_id          BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    capability       TEXT NOT NULL,
+    subject          TEXT NOT NULL,
+    privilege        TEXT NOT NULL DEFAULT 'user' CHECK (privilege IN ('user','root','system','container','admin','unknown')),
+    trust_zone       TEXT NOT NULL DEFAULT '',
+    status           TEXT NOT NULL CHECK (status IN ('held','required','closed')),
+    evidence_refs    JSONB NOT NULL DEFAULT '[]'::jsonb,
+    reason           TEXT NOT NULL DEFAULT '',
+    -- 受控失效原因：readiness 由枚举决定，reason 只作说明。列可为 NULL 仅为兼容
+    -- 旧归档：json_populate_recordset 会为缺失字段写 NULL，读取时统一归为 none。
+    invalidation_reason TEXT DEFAULT 'none'
+        CHECK (invalidation_reason IN ('none','credential_revoked','entry_removed','idle_reclaim','instance_changed','verified_absent')),
+    -- 能力取得或最近一次使用所经过的实际执行通道与实例；未记录归因为 unknown。
+    -- preconditions 是达成该能力仍需满足的条件引用（capability:/credential:/channel:/foothold:）。
+    channel          TEXT NOT NULL DEFAULT 'unknown',
+    instance         TEXT NOT NULL DEFAULT '',
+    preconditions    JSONB NOT NULL DEFAULT '[]'::jsonb,
+    last_verified_at TIMESTAMPTZ,
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+-- 能力来源通道与前置条件（12-12）：旧库升级时先补齐列，下面的唯一索引依赖它们。
+ALTER TABLE capability_ledger ADD COLUMN IF NOT EXISTS invalidation_reason TEXT DEFAULT 'none';
+ALTER TABLE capability_ledger ADD COLUMN IF NOT EXISTS channel TEXT NOT NULL DEFAULT 'unknown';
+ALTER TABLE capability_ledger ADD COLUMN IF NOT EXISTS instance TEXT NOT NULL DEFAULT '';
+ALTER TABLE capability_ledger ADD COLUMN IF NOT EXISTS preconditions JSONB NOT NULL DEFAULT '[]'::jsonb;
+-- 同一能力、主体和信任域可以经不同通道或不同入口实例取得，各自保留一行；
+-- 唯一键包含 channel 与 instance，旧库的 4 列唯一约束先删除再建同名效果的新索引。
+ALTER TABLE capability_ledger DROP CONSTRAINT IF EXISTS capability_ledger_task_id_capability_subject_trust_zone_key;
+CREATE UNIQUE INDEX IF NOT EXISTS capability_ledger_scope_channel_uidx
+    ON capability_ledger(task_id, capability, subject, trust_zone, channel, instance);
+CREATE INDEX IF NOT EXISTS idx_capability_ledger_task_status ON capability_ledger(task_id, status);
+CREATE INDEX IF NOT EXISTS idx_capability_ledger_task_updated ON capability_ledger(task_id, updated_at DESC);
+DROP TRIGGER IF EXISTS trg_capability_ledger_upd ON capability_ledger;
+CREATE TRIGGER trg_capability_ledger_upd BEFORE UPDATE ON capability_ledger
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+-- 通道/清理台账：桥文件、pivot、listener、临时进程与账号的统一生命周期。
+-- location/capabilities/cleanup_note 只保存路径与说明，token 只存在于生成文件。
+CREATE TABLE IF NOT EXISTS task_channels (
+    id               BIGSERIAL PRIMARY KEY,
+    task_id          BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    kind             TEXT NOT NULL CHECK (kind IN ('bridge_file','pivot','listener','process','account')),
+    name             TEXT NOT NULL,
+    state            TEXT NOT NULL DEFAULT 'pending'
+                     CHECK (state IN ('pending','active','verified','capability_unverified','degraded','expired','closed','cleanup_required','cleaned')),
+    location         TEXT NOT NULL DEFAULT '',
+    expires_at       TIMESTAMPTZ,
+    last_verified_at TIMESTAMPTZ,
+    capabilities     JSONB NOT NULL DEFAULT '[]'::jsonb,
+    cleanup_required BOOLEAN NOT NULL DEFAULT true,
+    cleanup_note     TEXT NOT NULL DEFAULT '',
+    credential_id    BIGINT REFERENCES task_credentials(id) ON DELETE SET NULL,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+ALTER TABLE task_channels ADD COLUMN IF NOT EXISTS credential_id BIGINT REFERENCES task_credentials(id) ON DELETE SET NULL;
+-- 清理责任人与无法清理原因：任务结束时清理状态必须能回答“谁负责”和“为什么
+-- 还没完成”。两列都只保存人工填写的边界说明，不保存目标侧秘密。
+ALTER TABLE task_channels ADD COLUMN IF NOT EXISTS owner TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_channels ADD COLUMN IF NOT EXISTS cleanup_blocked_reason TEXT NOT NULL DEFAULT '';
+-- 名称身份按 lower(name) 比较，与应用层的 upsert/查询一致。旧库的内联 UNIQUE
+-- 区分大小写、且应用层先查后写存在并发窗口，因此改为数据库唯一索引。
+-- 已发版库可能已有仅大小写不同的同名行，它们的名称可能已被其他记录引用。
+-- 迁移不改名、不删除、也不挑选“胜者”：检测到冲突即中止并列出冲突行，要求
+-- 人工合并或改名后重启。这样既有名称、状态与清理说明全部保留，恢复或升级
+-- 都不会在未确认时改变台账身份。
+DO $$
+DECLARE
+    conflicts TEXT;
+BEGIN
+    -- A valid unique index already proves there are no case-insensitive
+    -- duplicates; only scan while the index is missing or invalid.
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_index idx
+         WHERE idx.indexrelid = to_regclass('task_channels_task_kind_lower_name_uidx')
+           AND idx.indisvalid
+    ) THEN
+        SELECT string_agg(format('task=%s kind=%s id=%s name=%L',
+                                 conflict_rows.task_id, conflict_rows.kind, conflict_rows.id, conflict_rows.name),
+                          E'\n' ORDER BY conflict_rows.id)
+          INTO conflicts
+          FROM (
+              SELECT id, task_id, kind, name,
+                     count(*) OVER (PARTITION BY task_id, kind, lower(name)) AS group_size
+                FROM task_channels
+          ) conflict_rows
+         WHERE conflict_rows.group_size > 1;
+        IF conflicts IS NOT NULL THEN
+            RAISE EXCEPTION 'task_channels 存在仅大小写不同的重名行，需要人工合并或改名后重启（原有名称不会被自动修改）：%', conflicts
+                USING ERRCODE = 'unique_violation';
+        END IF;
+    END IF;
+END $$;
+DROP TRIGGER IF EXISTS trg_task_channels_upd ON task_channels;
+ALTER TABLE task_channels DROP CONSTRAINT IF EXISTS task_channels_task_id_kind_name_key;
+CREATE UNIQUE INDEX IF NOT EXISTS task_channels_task_kind_lower_name_uidx
+    ON task_channels(task_id, kind, lower(name));
+ALTER TABLE task_channels DROP CONSTRAINT IF EXISTS task_channels_state_check;
+ALTER TABLE task_channels ADD CONSTRAINT task_channels_state_check
+    CHECK (state IN ('pending','active','verified','capability_unverified','degraded','expired','closed','cleanup_required','cleaned'));
+CREATE INDEX IF NOT EXISTS idx_task_channels_state ON task_channels(task_id, state);
+CREATE INDEX IF NOT EXISTS idx_task_channels_expires ON task_channels(task_id, expires_at);
+CREATE TRIGGER trg_task_channels_upd BEFORE UPDATE ON task_channels
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+-- 业务健康信号：任务方指定的低影响检查基线，以及每次复查的原始观测。
+-- anomaly 只表示需要复核，probe_failed 表示检查本身失败，两者都不证明目标
+-- 退化或测试动作造成影响；不在这里写因果结论。
+CREATE TABLE IF NOT EXISTS task_business_health (
+    id          BIGSERIAL PRIMARY KEY,
+    task_id     BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    target      TEXT NOT NULL,
+    check_name  TEXT NOT NULL DEFAULT 'default',
+    kind        TEXT NOT NULL CHECK (kind IN ('baseline','check')),
+    baseline    JSONB NOT NULL DEFAULT '{}'::jsonb,
+    observed    JSONB NOT NULL DEFAULT '{}'::jsonb,
+    status      TEXT NOT NULL DEFAULT 'not_assessed'
+                CHECK (status IN ('baseline','normal','anomaly','probe_failed','not_assessed')),
+    reason      TEXT NOT NULL DEFAULT '',
+    evidence_refs JSONB NOT NULL DEFAULT '[]'::jsonb,
+    latency_ms  BIGINT NOT NULL DEFAULT 0,
+    checked_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_task_business_health_lookup
+    ON task_business_health(task_id, target, check_name, checked_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_task_business_health_status
+    ON task_business_health(task_id, status, checked_at DESC);
+
+-- 应用模型：角色、租户、对象、状态机、不变量与接口。roles 只引用 credential_id，
+-- 不保存任何明文秘密。
+CREATE TABLE IF NOT EXISTS application_models (
+    id          BIGSERIAL PRIMARY KEY,
+    task_id     BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    name        TEXT NOT NULL,
+    platform    TEXT NOT NULL DEFAULT '',
+    roles       JSONB NOT NULL DEFAULT '[]'::jsonb,
+    tenants     JSONB NOT NULL DEFAULT '[]'::jsonb,
+    objects     JSONB NOT NULL DEFAULT '[]'::jsonb,
+    states      JSONB NOT NULL DEFAULT '[]'::jsonb,
+    invariants  JSONB NOT NULL DEFAULT '[]'::jsonb,
+    endpoints   JSONB NOT NULL DEFAULT '[]'::jsonb,
+    provenance  JSONB NOT NULL DEFAULT '{}'::jsonb,
+    source      TEXT NOT NULL DEFAULT 'agent',
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (task_id, name)
+);
+ALTER TABLE application_models ADD COLUMN IF NOT EXISTS provenance JSONB NOT NULL DEFAULT '{}'::jsonb;
+CREATE INDEX IF NOT EXISTS idx_application_models_task ON application_models(task_id, updated_at DESC);
+DROP TRIGGER IF EXISTS trg_application_models_upd ON application_models;
+CREATE TRIGGER trg_application_models_upd BEFORE UPDATE ON application_models
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+-- Historical intents predate the dimension field. Mark them explicitly as
+-- unclassified so coverage reports them under unknown_intents instead of
+-- silently folding them into the explicit "other" choice.
+UPDATE exploration_nodes
+SET payload = jsonb_set(payload, '{dimension}', '"unknown"'::jsonb, true)
+WHERE kind = 'intent' AND NOT (payload ? 'dimension');

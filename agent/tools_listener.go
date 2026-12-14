@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -33,14 +34,19 @@ type ListenerSession struct {
 
 // ListenerInfo describes a running task listener.
 type ListenerInfo struct {
-	Name          string            `json:"name"`
-	Bind          string            `json:"bind"`
-	Port          int               `json:"port"`
-	AdvertiseHost string            `json:"advertise_host"`
-	TargetHint    string            `json:"target_hint"`
-	StartedAt     string            `json:"started_at"`
-	SessionCount  int               `json:"session_count"`
-	Sessions      []ListenerSession `json:"sessions,omitempty"`
+	Name              string            `json:"name"`
+	Bind              string            `json:"bind"`
+	Port              int               `json:"port"`
+	AdvertiseHost     string            `json:"advertise_host"`
+	TargetHint        string            `json:"target_hint"`
+	StartedAt         string            `json:"started_at"`
+	SessionCount      int               `json:"session_count"`
+	Sessions          []ListenerSession `json:"sessions,omitempty"`
+	ChannelID         int64             `json:"channel_id,omitempty"`
+	ChannelRegistered bool              `json:"channel_registered,omitempty"`
+	ChannelClosed     bool              `json:"channel_closed,omitempty"`
+	CleanupRequired   bool              `json:"cleanup_required,omitempty"`
+	ChannelError      string            `json:"channel_error,omitempty"`
 }
 
 type taskListener struct {
@@ -190,8 +196,9 @@ func (m *ListenerManager) Sessions(taskID int64, name string, limit int) (Listen
 
 // Stop closes a listener and returns its final snapshot.
 func (m *ListenerManager) Stop(taskID int64, name string) (ListenerInfo, error) {
+	name = strings.TrimSpace(name)
 	m.mu.Lock()
-	l, ok := m.listeners[taskID][strings.TrimSpace(name)]
+	l, ok := m.listeners[taskID][name]
 	if ok {
 		delete(m.listeners[taskID], name)
 	}
@@ -269,11 +276,29 @@ func (t *ToolSet) listenerStart() actool.CoreTool {
 			if host == "" {
 				host = info.Bind
 			}
+			channel, chErr := t.recordChannel(db.TaskChannel{
+				Kind: "listener", Name: info.Name, State: "active",
+				Location:     channelLocationHostPort(info.Bind, info.Port),
+				Capabilities: []string{"tcp_callback"}, CleanupRequired: true,
+				CleanupNote: "调用 listener_stop 停止监听器并确认无残留连接",
+			})
+			if chErr != nil {
+				info.ChannelRegistered = false
+				info.ChannelError = chErr.Error()
+			} else {
+				info.ChannelRegistered = true
+				info.ChannelID = channel.ID
+				info.CleanupRequired = channel.CleanupRequired
+			}
 			return jsonResult(map[string]any{
 				"name": info.Name, "bind": info.Bind, "port": info.Port,
-				"callback":   net.JoinHostPort(host, fmt.Sprint(info.Port)),
-				"started_at": info.StartedAt,
-				"note":       "回连前确认目标到该地址的路由与防火墙；经跳板回连时在 hint 中说明出口。",
+				"callback":           net.JoinHostPort(host, fmt.Sprint(info.Port)),
+				"started_at":         info.StartedAt,
+				"channel_id":         info.ChannelID,
+				"channel_registered": info.ChannelRegistered,
+				"cleanup_required":   info.CleanupRequired,
+				"channel_error":      info.ChannelError,
+				"note":               "回连前确认目标到该地址的路由与防火墙；经跳板回连时在 hint 中说明出口。",
 			})
 		})
 }
@@ -325,6 +350,17 @@ func (t *ToolSet) listenerStop() actool.CoreTool {
 			info, err := t.listenerManager().Stop(t.taskID, a.Name)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
+			}
+			channel := t.findChannel("listener", info.Name)
+			if channel != nil {
+				info.ChannelID = channel.ID
+				info.CleanupRequired = channel.CleanupRequired
+			}
+			if closed, chErr := t.closeChannel("listener", info.Name, "监听器已停止"); chErr != nil {
+				info.ChannelClosed = false
+				info.ChannelError = chErr.Error()
+			} else {
+				info.ChannelClosed = closed
 			}
 			return jsonResult(info)
 		})

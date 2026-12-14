@@ -1,7 +1,7 @@
-# ARTEX 施工记录（11-24）
+# 边缘行者（EdgeRunner）施工记录（11-24）
 
 - 状态：已实施
-- 依据：`docs/ARTEX-施工方案-11-24.md`
+- 依据：`docs/EdgeRunner-施工方案-11-24.md`
 - 范围：Go 后端、PostgreSQL schema、任务详情前端
 
 ## 1. 已实现

@@ -304,6 +304,10 @@ func (e *Engine) settleTask(ctx context.Context, t *Task) {
 		log.Printf("[deadline] task %s 写入终态失败: %v", t.ID, err)
 	case won:
 		log.Printf("[deadline] task %s 收尾完成,终态=%s", t.ID, status)
+		e.emitActivity(t, db.Activity{Worker: "scheduler", Kind: "scheduler_decision",
+			Summary: "调度决策：收尾（" + finishReason + "）",
+			Detail:  "wall-clock/预算收尾终态=" + status + "；目标已达成=" + strconv.FormatBool(met),
+		})
 	default:
 		log.Printf("[deadline] task %s 收尾时已是终态,保留原状态", t.ID)
 	}

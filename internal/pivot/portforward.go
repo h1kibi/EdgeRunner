@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -12,6 +13,7 @@ import (
 // portForwardDriver 封装已登记的单端口转发映射。
 type portForwardDriver struct {
 	target    string
+	dialAddr  string
 	parent    *Session
 	mu        sync.Mutex
 	active    map[net.Conn]struct{}
@@ -22,15 +24,26 @@ func newPortForwardDriver(spec Spec, parent *Session) (*portForwardDriver, error
 	if spec.Host == "" || spec.Port <= 0 {
 		return nil, fmt.Errorf("端口转发缺少 host 或 port")
 	}
+	target := net.JoinHostPort(spec.Host, strconv.Itoa(spec.Port))
+	dialAddr := strings.TrimSpace(spec.DialAddr)
+	if dialAddr == "" {
+		dialAddr = target
+	} else {
+		// The checked address is the mapped endpoint. Keeping the original
+		// hostname in target would let the health check and the data path
+		// validate different strings for the same socket.
+		target = dialAddr
+	}
 	return &portForwardDriver{
-		target: net.JoinHostPort(spec.Host, strconv.Itoa(spec.Port)),
-		parent: parent,
-		active: make(map[net.Conn]struct{}),
+		target:   target,
+		dialAddr: dialAddr,
+		parent:   parent,
+		active:   make(map[net.Conn]struct{}),
 	}, nil
 }
 
 func (d *portForwardDriver) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
-	if addr != d.target {
+	if addr != d.target && addr != d.dialAddr {
 		return nil, fmt.Errorf("端口转发只映射 %s，拒绝拨向 %s", d.target, addr)
 	}
 	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -38,10 +51,10 @@ func (d *portForwardDriver) DialContext(ctx context.Context, network, addr strin
 	var conn net.Conn
 	var err error
 	if d.parent != nil && d.parent.Driver() != nil {
-		conn, err = d.parent.Driver().DialContext(dialCtx, "tcp", d.target)
+		conn, err = d.parent.Driver().DialContext(dialCtx, "tcp", d.dialAddr)
 	} else {
 		var dialer net.Dialer
-		conn, err = dialer.DialContext(dialCtx, "tcp", d.target)
+		conn, err = dialer.DialContext(dialCtx, "tcp", d.dialAddr)
 	}
 	if err != nil {
 		return nil, &connectionRefusedError{err: err}

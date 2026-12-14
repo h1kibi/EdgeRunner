@@ -2,6 +2,8 @@ package agent
 
 import (
 	"errors"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -23,6 +25,30 @@ func (s *attemptRecordingService) RecordCredentialOutcome(_ int64, _ int64, _ st
 
 func (s *attemptRecordingService) ListCredentialAttempts(int64, int) ([]db.CredentialAttempt, error) {
 	return s.attempts, nil
+}
+
+type zoneRecordingService struct {
+	*fakeCredentialService
+	zone   string
+	status string
+}
+
+func (s *zoneRecordingService) RecordCredentialOutcomeInZone(_ int64, _ int64, _ string, _ int, _, zone, status, _ string, _ time.Time) error {
+	s.zone, s.status = zone, status
+	return nil
+}
+
+func TestRecordCredentialOutcomeUsesExplicitZone(t *testing.T) {
+	svc := &zoneRecordingService{fakeCredentialService: newFakeCredentialService()}
+	ts := &ToolSet{taskID: 7, creds: svc}
+	ts.recordCredentialOutcomeInZone(3, "10.0.0.5", 22, "ssh", "task:7:via:fh:2", db.AttemptOK, "")
+	if svc.zone != "task:7:via:fh:2" || svc.status != db.AttemptOK {
+		t.Fatalf("zone writeback = %q/%q", svc.zone, svc.status)
+	}
+	ts.recordCredentialOutcome(3, "10.0.0.5", 22, "ssh", db.AttemptNetErr, "timeout")
+	if svc.zone != "" || svc.status != db.AttemptNetErr {
+		t.Fatalf("legacy writeback zone = %q/%q", svc.zone, svc.status)
+	}
 }
 
 func TestClassifySSHFailure(t *testing.T) {
@@ -123,6 +149,108 @@ func TestRecordCredentialOutcomeWritesAuthOKFact(t *testing.T) {
 	}
 	if !containsAssetID(anchors[authFact.ID], assetID) {
 		t.Fatalf("auth fact anchors = %v, want %d", anchors[authFact.ID], assetID)
+	}
+}
+
+func findAuthOKFact(t *testing.T, store *db.ExplorationStore) *db.Node {
+	t.Helper()
+	facts, err := store.ListByKind(db.KindFact, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fact := range facts {
+		if db.ParseFactPayload(fact.Payload).ProgressEvent == "auth_ok" {
+			return fact
+		}
+	}
+	t.Fatalf("auth_ok fact missing: %+v", facts)
+	return nil
+}
+
+func authProgressToolSet(t *testing.T, task *db.Task, d *db.DB) (*ToolSet, *db.ExplorationStore) {
+	t.Helper()
+	store := d.Exploration(task.ExplorationID)
+	intent, err := store.AddIntent(map[string]any{"summary": "auth"}, 0, nil, "worker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := NewToolSet(store, "worker")
+	ts.SetTaskID(task.ID)
+	ts.SetCredentialService(newFakeCredentialService())
+	ts.SetOwnerNode(intent)
+	return ts, store
+}
+
+func TestAuthOKFactCarriesCredentialObservationContext(t *testing.T) {
+	d := testDB(t)
+	defer d.Close()
+	task, err := d.CreateTask("auth progress credential", "fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(task.ID)
+	cred, err := d.UpsertTaskCredential(db.TaskCredential{
+		TaskID: task.ID, Role: "ssh", Kind: "password", Username: "ops",
+		SecretCipher: []byte{1}, SecretHash: "auth-progress-hash",
+		Endpoint: "10.44.0.7", Protocol: "ssh",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts, store := authProgressToolSet(t, task, d)
+	ts.recordCredentialOutcome(cred.ID, "10.44.0.7", 5432, "postgres", db.AttemptOK, "")
+
+	ctx := db.ObservationContextOf(findAuthOKFact(t, store))
+	if ctx.Target != "10.44.0.7" || ctx.Identity != "credential:"+strconv.FormatInt(cred.ID, 10) ||
+		ctx.Channel != "postgres" || ctx.Action != "authenticate" ||
+		ctx.ResultKind != db.ObservationResultSuccess {
+		t.Fatalf("auth_ok observation context = %+v", ctx)
+	}
+
+	if _, err := d.UpsertTaskCredential(db.TaskCredential{
+		TaskID: task.ID, Role: "ssh", Kind: "password", Username: "ops",
+		SecretCipher: []byte{2}, SecretHash: "rotated-hash",
+		Endpoint: "10.44.0.7", Protocol: "ssh",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	state, reason, _ := db.ReviewState(findAuthOKFact(t, store))
+	if state != db.ObservationReviewNeedsReview || !strings.Contains(reason, "轮换") {
+		t.Fatalf("rotated auth_ok state=%q reason=%q", state, reason)
+	}
+}
+
+func TestTargetClosureMarksAuthOKFact(t *testing.T) {
+	d := testDB(t)
+	defer d.Close()
+	task, err := d.CreateTask("auth progress closure", "fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(task.ID)
+	cred, err := d.UpsertTaskCredential(db.TaskCredential{
+		TaskID: task.ID, Role: "ssh", Kind: "password", Username: "ops",
+		SecretCipher: []byte{1}, SecretHash: "closure-hash",
+		Endpoint: "10.44.0.8", Protocol: "ssh",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts, store := authProgressToolSet(t, task, d)
+	ts.recordCredentialOutcome(cred.ID, "10.44.0.8", 22, "ssh", db.AttemptOK, "")
+	if ctx := db.ObservationContextOf(findAuthOKFact(t, store)); ctx.Target != "10.44.0.8" {
+		t.Fatalf("auth_ok target = %q, want normalized host", ctx.Target)
+	}
+
+	if err := ts.applyTargetClosure(map[string]any{
+		"progress_event": "target_closed", "target_host": "10.44.0.8",
+		"summary": "目标已完成",
+	}, 0); err != nil {
+		t.Fatal(err)
+	}
+	state, reason, _ := db.ReviewState(findAuthOKFact(t, store))
+	if state != db.ObservationReviewNeedsReview || !strings.Contains(reason, "收口") {
+		t.Fatalf("closed-target auth_ok state=%q reason=%q", state, reason)
 	}
 }
 

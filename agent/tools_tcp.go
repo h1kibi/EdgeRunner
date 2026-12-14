@@ -84,13 +84,13 @@ func (t *ToolSet) tcpSend() actool.CoreTool {
 				timeout = 10 * time.Second
 			}
 			pivotName := strings.TrimSpace(a.Pivot)
-			if err := t.checkEgress(pivotName, host, port, ""); err != nil {
+			if err := t.checkEgress(ctx, pivotName, host, port, ""); err != nil {
 				return actool.Errorf("tcp_send 被出站检查拒绝：" + err.Error()), nil
 			}
 			runCtx, cancel := context.WithTimeout(ctx, timeout)
 			defer cancel()
 			addr := net.JoinHostPort(host, fmt.Sprint(port))
-			conn, err := t.dialTarget(runCtx, pivotName, "tcp", addr)
+			conn, err := t.dialTarget(runCtx, pivotName, "tcp", addr, "")
 			if err != nil {
 				return actool.Errorf("连接 " + addr + " 失败：" + err.Error()), nil
 			}

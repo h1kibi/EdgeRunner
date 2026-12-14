@@ -119,6 +119,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api } from "@/lib/api";
+import { ENGAGEMENT_OPTIONS } from "@/lib/engagement";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { type SortDirection, useStoredSortPreference } from "@/lib/sort-preference";
 import type {
@@ -127,6 +128,7 @@ import type {
   Company,
   DeleteTaskOptions,
   DeleteTaskResult,
+  EngagementType,
   LLMProfile,
   Task,
   TaskArchive,
@@ -163,7 +165,6 @@ function appendUploads(desc: string, atts: ChatAttachment[]): string {
 // worker), so the list has to be pulled; 10s is plenty for status / 进度 / token 变化.
 const POLL_MS = 10_000;
 const MAX_SOURCE_TASKS = 8;
-
 // fmtTokens renders a compact token count (1234 → 1.2k, 2_000_000 → 2M).
 function fmtTokens(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n >= 10_000_000 ? 0 : 1)}M`;
@@ -3074,6 +3075,7 @@ function CreateTaskSheet({
   const [categoryID, setCategoryID] = React.useState<number | undefined>(undefined);
   const [description, setDescription] = React.useState("");
   const [goal, setGoal] = React.useState("");
+  const [engagementType, setEngagementType] = React.useState<EngagementType | "">("");
   const [selectedTemplateID, setSelectedTemplateID] = React.useState<number | null>(null);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [companies, setCompanies] = React.useState<Company[]>([]);
@@ -3129,6 +3131,10 @@ function CreateTaskSheet({
   }
 
   async function createTask() {
+    if (!engagementType) {
+      toast.error("请选择任务类型：这决定任务的授权边界与执行模式");
+      return;
+    }
     if (!description.trim() || !goal.trim()) {
       toast.error("请填写描述与目标");
       return;
@@ -3146,6 +3152,7 @@ function CreateTaskSheet({
         categoryId: categoryID,
         description: description.trim(),
         goal: goal.trim(),
+        engagementType,
         llmProfileIds: llmProfileIDs.map(Number),
         sourceTaskIds: sourceTaskIDs,
         companyIds: companyIDs,
@@ -3166,6 +3173,7 @@ function CreateTaskSheet({
       setCategoryID(undefined);
       setDescription("");
       setGoal("");
+      setEngagementType("");
       setSelectedTemplateID(null);
       setSourceTaskIDs([]);
       setCompanyIDs([]);
@@ -3226,6 +3234,26 @@ function CreateTaskSheet({
               }}
               portalContainer={sheetContentRef}
             />
+            <Field>
+              <FieldLabel htmlFor="engagement-type">授权模式</FieldLabel>
+              <Select
+                value={engagementType || undefined}
+                onValueChange={(value) => setEngagementType(value as EngagementType)}
+              >
+                <SelectTrigger id="engagement-type">
+                  <SelectValue placeholder="选择授权模式" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectGroup>
+                    {ENGAGEMENT_OPTIONS.map((option) => (
+                      <SelectItem key={option.value} value={option.value}>
+                        {option.label}
+                      </SelectItem>
+                    ))}
+                  </SelectGroup>
+                </SelectContent>
+              </Select>
+            </Field>
             <div className="grid gap-2">
               <Label htmlFor="name">名称（可选）</Label>
               <Input

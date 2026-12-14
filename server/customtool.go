@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
@@ -349,7 +350,15 @@ func (s *Server) runCommandTool(ctx context.Context, execRaw json.RawMessage, pa
 		ctx, cancel = context.WithTimeout(ctx, timeoutOr(spec.TimeoutMs, 120000))
 		defer cancel()
 	}
-	return actool.NewBash().Call(ctx, bashIn, tc)
+	res, err := actool.NewBash().Call(ctx, bashIn, tc)
+	if err != nil || res.IsError || tc == nil {
+		return res, err
+	}
+	// A custom command runs against the target and returns its output. That text
+	// is external content at the tool boundary, like a custom script or HTTP tool.
+	framed := actool.Text(agent.WrapUntrustedOutput("custom_command", res.Flatten()))
+	framed.Extra = res.Extra
+	return framed, nil
 }
 
 // ---------- script(仅 Python):临时文件 + stdin JSON + env ----------
@@ -376,7 +385,11 @@ func (s *Server) runScriptTool(ctx context.Context, key string, execRaw json.Raw
 	if err != nil {
 		return actool.Errorf(err.Error()), nil
 	}
-	return actool.Text(actool.Capture(tc, body)), nil
+	text := actool.Capture(tc, body)
+	if tc != nil {
+		text = agent.WrapUntrustedOutput("custom_script", text)
+	}
+	return actool.Text(text), nil
 }
 
 // execPython writes the code to a temp .py under workDir/.tools, runs it via interp
@@ -423,6 +436,19 @@ func execPython(ctx context.Context, interp, key, code string, params map[string
 
 // ---------- http:原生请求 + 代理 ----------
 
+func (s *Server) customToolEgressAllowed(taskID int64, host string, req *http.Request) (bool, string) {
+	if s == nil {
+		return false, "自定义工具出站检查未配置"
+	}
+	if s.m != nil {
+		return s.m.checkEgressAllowed(taskID, host, req)
+	}
+	if s.customToolEgress != nil {
+		return s.customToolEgress(taskID, host, req)
+	}
+	return false, "自定义工具出站检查未配置"
+}
+
 func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, params map[string]any, tc *actool.ToolContext) (actool.Result, error) {
 	var spec httpExec
 	_ = json.Unmarshal(execRaw, &spec)
@@ -447,12 +473,26 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 	for k, v := range spec.Headers {
 		req.Header.Set(k, renderTemplate(v, params, identity))
 	}
+	ri := agent.RunInfoFrom(ctx)
+	if allowed, reason := s.customToolEgressAllowed(ri.TaskID, req.URL.Hostname(), req); !allowed {
+		return actool.Errorf("自定义工具请求被出站检查拒绝：" + reason), nil
+	}
 	client := &http.Client{Timeout: timeoutOr(spec.TimeoutMs, 30000)}
 	if tr := s.httpProxyTransport(ctx, spec); tr != nil {
 		client.Transport = tr
 	}
 	if !spec.FollowRedirects {
 		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	} else {
+		client.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("too many redirects")
+			}
+			if allowed, reason := s.customToolEgressAllowed(ri.TaskID, next.URL.Hostname(), next); !allowed {
+				return fmt.Errorf("重定向被出站检查拒绝：%s", reason)
+			}
+			return nil
+		}
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -475,7 +515,11 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 		"body":        string(respBody),
 	}
 	b, _ := json.Marshal(out)
-	return actool.Text(actool.Capture(tc, string(b))), nil
+	text := actool.Capture(tc, string(b))
+	if tc != nil {
+		text = agent.WrapUntrustedOutput("custom_http", text)
+	}
+	return actool.Text(text), nil
 }
 
 // httpProxyTransport builds a Transport for the http tool's proxy config, or nil

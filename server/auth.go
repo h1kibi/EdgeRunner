@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/rand"
 	"fmt"
 	"log"
@@ -83,10 +84,10 @@ func loadOrCreateJWTKey(keyDir, dataDir string) ([]byte, error) {
 	return buf, nil
 }
 
-// signJWT issues a 7-day HS256 token for user ARTEX.
+// signJWT issues a 7-day HS256 token for the shared admin account.
 func signJWT(key []byte) (string, error) {
 	return jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.RegisteredClaims{
-		Subject:   "ARTEX",
+		Subject:   sharedAdminSubject,
 		ExpiresAt: jwt.NewNumericDate(time.Now().Add(jwtTTL)),
 		IssuedAt:  jwt.NewNumericDate(time.Now()),
 	}).SignedString(key)
@@ -94,13 +95,68 @@ func signJWT(key []byte) (string, error) {
 
 // verifyJWT returns true when tokenStr is a valid, non-expired HS256 token.
 func verifyJWT(tokenStr string, key []byte) bool {
-	t, err := jwt.Parse(tokenStr, func(t *jwt.Token) (any, error) {
+	_, ok := verifyJWTSubject(tokenStr, key)
+	return ok
+}
+
+// verifyJWTSubject validates the token and returns its subject. The subject is
+// the authenticated identity written into audit records; a request body field
+// cannot replace it.
+func verifyJWTSubject(tokenStr string, key []byte) (string, bool) {
+	claims := &jwt.RegisteredClaims{}
+	t, err := jwt.ParseWithClaims(tokenStr, claims, func(t *jwt.Token) (any, error) {
 		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
 			return nil, fmt.Errorf("unexpected signing method")
 		}
 		return key, nil
 	})
-	return err == nil && t.Valid
+	if err != nil || !t.Valid {
+		return "", false
+	}
+	return strings.TrimSpace(claims.Subject), true
+}
+
+type authSubjectContextKey struct{}
+
+// authenticatedSubject returns the JWT subject attached by requireAuth. Empty
+// means the request did not pass through the authenticated middleware.
+func authenticatedSubject(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	subject, _ := r.Context().Value(authSubjectContextKey{}).(string)
+	return strings.TrimSpace(subject)
+}
+
+// sharedAdminSubject is the only JWT subject this deployment issues. Every
+// signed-in session uses the same admin account, so audit records must not
+// present it as a personal identity.
+const (
+	sharedAdminSubject    = "EdgeRunner"
+	sharedAdminAuditLabel = "EdgeRunner（共享管理员）"
+)
+
+// auditOperatorLabel makes the shared account explicit in audit records while
+// leaving any future per-user subject unchanged.
+func auditOperatorLabel(subject string) string {
+	if subject == sharedAdminSubject {
+		return sharedAdminAuditLabel
+	}
+	return subject
+}
+
+// auditOperator binds an audit record to the authenticated identity. supplied is
+// used only when there is no authenticated subject (direct handler tests and
+// internal callers), and defaults to console when both are empty.
+func auditOperator(r *http.Request, supplied string) string {
+	if subject := authenticatedSubject(r); subject != "" {
+		return auditOperatorLabel(subject)
+	}
+	supplied = strings.TrimSpace(supplied)
+	if supplied == "" {
+		return "console"
+	}
+	return supplied
 }
 
 // extractToken reads the JWT from Authorization: Bearer header,
@@ -129,10 +185,12 @@ func (s *Server) requireAuth(h http.Handler) http.Handler {
 			writeErr(w, 401, "未授权")
 			return
 		}
-		if !verifyJWT(tok, s.jwtKey) {
+		subject, ok := verifyJWTSubject(tok, s.jwtKey)
+		if !ok {
 			writeErr(w, 401, "token 无效或已过期")
 			return
 		}
+		r = r.WithContext(context.WithValue(r.Context(), authSubjectContextKey{}, subject))
 		h.ServeHTTP(w, r)
 	})
 }
@@ -272,7 +330,7 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "请求格式错误")
 		return
 	}
-	if req.Username != "ARTEX" {
+	if req.Username != sharedAdminSubject {
 		writeErr(w, 401, "用户名或密码错误")
 		return
 	}

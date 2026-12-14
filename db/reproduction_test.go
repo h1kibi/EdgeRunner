@@ -4,7 +4,57 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
+
+func TestPromoteOverdueCredentialReviews(t *testing.T) {
+	d := notifyTestDB(t)
+	task, err := d.CreateTask("credential review sweep", "fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(task.ID)
+	old, err := d.UpsertTaskCredential(TaskCredential{
+		TaskID: task.ID, Role: "ssh", Kind: "password", Username: "old",
+		SecretCipher: []byte{1}, SecretHash: "old-review-hash",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`UPDATE task_credentials SET created_at=now()-interval '2 hours' WHERE id=$1`, old.ID); err != nil {
+		t.Fatal(err)
+	}
+	recent, err := d.UpsertTaskCredential(TaskCredential{
+		TaskID: task.ID, Role: "ssh", Kind: "password", Username: "recent",
+		SecretCipher: []byte{1}, SecretHash: "recent-review-hash",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SeedCredentialUntested(task.ID, old.ID, "10.10.0.1", 22, "ssh"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SeedCredentialUntested(task.ID, recent.ID, "10.10.0.2", 22, "ssh"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.PromoteOverdueCredentialReviews(time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := d.ListCredentialAttempts(task.ID, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byCredential := map[int64]string{}
+	for _, row := range rows {
+		byCredential[row.CredentialID] = row.Status
+	}
+	if byCredential[old.ID] != AttemptNeedsReview {
+		t.Fatalf("old credential status = %q", byCredential[old.ID])
+	}
+	if byCredential[recent.ID] != AttemptUntested {
+		t.Fatalf("recent credential status = %q", byCredential[recent.ID])
+	}
+}
 
 func TestNormalizeReproductionDropsEmptyStepsAndValidatesRefs(t *testing.T) {
 	rep, err := NormalizeReproduction(&Reproduction{
@@ -12,7 +62,7 @@ func TestNormalizeReproductionDropsEmptyStepsAndValidatesRefs(t *testing.T) {
 		Prerequisites: []string{" 已登录 ", ""},
 		Steps: []ReproductionStep{
 			{},
-			{Request: "GET /api/orders?user_id=2 HTTP/1.1", Response: "HTTP/1.1 200 OK", EvidenceRefs: []string{"traffic:abc", "traffic:abc"}, TrafficID: "abc"},
+			{Request: "GET /api/orders?user_id=2 HTTP/1.1", Response: "HTTP/1.1 200 OK", Expected: "返回他人订单", Proves: "越权读取", EvidenceRefs: []string{"traffic:abc", "traffic:abc"}, TrafficID: "abc"},
 		},
 	})
 	if err != nil {
@@ -29,6 +79,10 @@ func TestNormalizeReproductionDropsEmptyStepsAndValidatesRefs(t *testing.T) {
 	}
 	if rep.Status() != ReproductionComplete {
 		t.Fatalf("status = %q", rep.Status())
+	}
+	rep.Provenance = "auto_from_activity；历史活动摘要"
+	if rep.Status() != ReproductionIncomplete {
+		t.Fatalf("historical activity summary marked complete: %+v", rep)
 	}
 
 	missingEntry := &Reproduction{Steps: []ReproductionStep{{Request: "GET /"}}}

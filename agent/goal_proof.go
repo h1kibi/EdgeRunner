@@ -17,6 +17,12 @@ func RevalidateProofEvidence(kind, state string, payload []byte) error {
 }
 
 func validateProofNode(n *db.Node) error {
+	if state, reason, _ := db.ReviewState(n); state == db.ObservationReviewNeedsReview {
+		if strings.TrimSpace(reason) == "" {
+			reason = "存在未处理的复核标记"
+		}
+		return fmt.Errorf("节点处于待复核状态（%s），不能作为已确认证据", reason)
+	}
 	if n.State == db.StateOrigin {
 		return fmt.Errorf("任务根事实不能作为已确认证据")
 	}
@@ -131,32 +137,35 @@ func validateGoalProof(root *db.Node, sources db.ProofSources) error {
 // A platform 409 or "already finished" state is lifecycle bookkeeping, not a
 // verified goal result.
 func ReportsEnvironmentTermination(lowered string) bool {
-	if strings.Contains(lowered, "already finished") {
+	switch PlatformSignal(lowered) {
+	case PlatformSignalAlreadyFinished, PlatformSignalPlatformStopped:
 		return true
+	default:
+		return false
 	}
-	// invalid_state is a common application response. Only the platform's
-	// lifecycle message is environment termination; the target's own 409 must
-	// remain available as evidence.
-	if strings.Contains(lowered, "invalid_state") &&
-		(strings.Contains(lowered, "平台") || strings.Contains(lowered, "platform") ||
-			strings.Contains(lowered, "环境")) {
-		return true
-	}
-	if strings.Contains(lowered, "环境") &&
-		(strings.Contains(lowered, "已整体停止") || strings.Contains(lowered, "已停止") ||
-			strings.Contains(lowered, "已关停") || strings.Contains(lowered, "已关闭")) {
-		return true
-	}
-	if strings.Contains(lowered, "409") &&
-		(strings.Contains(lowered, "平台") || strings.Contains(lowered, "platform")) {
-		return true
-	}
-	return false
+}
+
+// localLedgerProofTools are task-bookkeeping writes and reads that never touch a
+// target. Their successful tool_result is not evidence that a goal was reached,
+// even when record_fact attached it as automatic provenance.
+var localLedgerProofTools = map[string]bool{
+	"record_capability": true, "record_coverage": true, "record_fact": true,
+	"channel_register": true, "channel_state": true, "channel_list": true,
+	"application_model_set": true, "application_model_list": true, "business_hypotheses": true,
+	"ingest_scan": true, "list_coverage": true, "list_capabilities": true,
+	"capability_path": true, "duplicate_audit": true,
 }
 
 func activitySupportsProof(a db.ProofActivity) bool {
 	tool := strings.TrimSpace(a.Tool)
 	if guard.IsLocalOnlyTool(tool) {
+		return false
+	}
+	// Local ledgers and scan-ingest tools write bookkeeping, not a target-observed
+	// result. record_fact's automatic provenance can point at one of these, so the
+	// tool name alone must disqualify it. business_health stays allowed: it issues
+	// a real, low-impact GET/HEAD reachability check against the asset.
+	if localLedgerProofTools[tool] {
 		return false
 	}
 	switch strings.ToLower(tool) {
