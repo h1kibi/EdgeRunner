@@ -57,6 +57,7 @@ export const sidebarItems: NavGroup[] = [
       link("findings", "发现", "/function/findings", sidebarGlyphs.findings),
       link("traffic", "流量", "/function/traffic", sidebarGlyphs.traffic),
       link("commands", "工具执行", "/function/commands", sidebarGlyphs.commands),
+      link("cyberspace", "空间搜索", "/function/cyberspace", sidebarGlyphs.cyberspace),
       link("llm-records", "LLM 录制", "/function/llm-records", sidebarGlyphs.llmRecords),
       link("assets", "资产", "/function/assets", sidebarGlyphs.assets),
       link("sync", "资产同步", "/function/sync", sidebarGlyphs.sync),

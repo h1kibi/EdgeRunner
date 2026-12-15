@@ -171,7 +171,7 @@ func TestWatchdogFastPressureOnceAndSlowPathQueue(t *testing.T) {
 	s.watchdog = newWatchdogRuntime(s, func() time.Time { return now })
 	monitor := s.watchdog.monitor
 	s.engine.SetRunMonitor(monitor)
-	keys := []string{settingWatchdogEnabled, settingWatchdogPressureSec, settingWatchdogSlowPathSec}
+	keys := []string{settingWatchdogEnabled, settingWatchdogPressureSec, settingWatchdogPressurePrompt, settingWatchdogSlowPathSec}
 	previous := map[string]string{}
 	present := map[string]bool{}
 	for _, key := range keys {
@@ -202,6 +202,9 @@ func TestWatchdogFastPressureOnceAndSlowPathQueue(t *testing.T) {
 	if err := m.pg.SetAgentRunSeconds("worker", 10); err != nil {
 		t.Fatal(err)
 	}
+	if err := m.pg.SetSetting(settingWatchdogPressurePrompt, " 自定义压力提示\n请写回进展 "); err != nil {
+		t.Fatal(err)
+	}
 	runID := "run-fast-pressure"
 	monitor.Register(task.ID, intent.ID, runID, "work#1")
 	_, cancel := context.WithCancelCause(context.Background())
@@ -220,7 +223,7 @@ func TestWatchdogFastPressureOnceAndSlowPathQueue(t *testing.T) {
 	}
 	s.watchdog.fast.Tick(context.Background())
 	msg, ok := s.engine.drainSteer(intent.ID)
-	if !ok || msg.Source != "watchdog" || msg.Text != watchdogPressureText {
+	if !ok || msg.Source != "watchdog" || msg.Text != "自定义压力提示\n请写回进展" {
 		t.Fatalf("pressure steer=%+v ok=%v snap=%+v", msg, ok, monitor.Lookup(intent.ID))
 	}
 	if snap := monitor.Lookup(intent.ID); snap == nil || !snap.PressureSent || snap.SlowPathState != db.SlowPathQueued {

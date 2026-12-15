@@ -86,7 +86,7 @@ function evidenceSummary(candidate: CyberspaceCandidate): string {
   return parts.length > 0 ? parts.join(" · ") : "—";
 }
 
-export function CyberspaceTab({ taskId }: { taskId: string }) {
+export function CyberspacePanel({ taskId }: { taskId: string }) {
   const [status, setStatus] = React.useState<CyberspaceProvidersStatus | null>(null);
   const [usage, setUsage] = React.useState<CyberspaceQueryUsage | null>(null);
   const [provider, setProvider] = React.useState<CyberspaceSource>("fofa");

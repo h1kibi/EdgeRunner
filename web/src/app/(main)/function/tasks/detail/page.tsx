@@ -57,7 +57,6 @@ import { AssetsTab } from "./_tabs/assets-tab";
 import { BoundaryTab } from "./_tabs/boundary-tab";
 import { BroadcastTab } from "./_tabs/broadcast-tab";
 import { CoverageGraphTab } from "./_tabs/coverage-graph-tab";
-import { CyberspaceTab } from "./_tabs/cyberspace-tab";
 import { FindingsTab } from "./_tabs/findings-tab";
 import { GraphTab } from "./_tabs/graph-tab";
 import { IntelligenceTab } from "./_tabs/intelligence-tab";
@@ -78,7 +77,6 @@ const TABS = [
   { value: "retests", label: "复测" },
   { value: "assets", label: "测试资产" },
   { value: "coverage", label: "资产覆盖图" },
-  { value: "cyberspace", label: "空间搜索" },
   { value: "intercept", label: "拦截审批" },
   { value: "report", label: "报告" },
 ];
@@ -684,9 +682,6 @@ function TaskDetailInner() {
         </TabsContent>
         <TabsContent value="coverage" className="mt-0">
           <CoverageGraphTab taskId={id} coverageEnabled={task?.coverage_enabled !== false} />
-        </TabsContent>
-        <TabsContent value="cyberspace" className="mt-0">
-          <CyberspaceTab key={id} taskId={id} />
         </TabsContent>
         <TabsContent value="intercept" className="mt-0">
           <InterceptTab taskId={id} />

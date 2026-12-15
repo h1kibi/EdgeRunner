@@ -40,7 +40,7 @@ func steerFixture(t *testing.T) (*Server, *RunMonitor, *Task, *db.Node, func()) 
 func TestDrainSteerForToolExemptsWriteBack(t *testing.T) {
 	s, monitor, task, intent, cleanup := steerFixture(t)
 	defer cleanup()
-	if err := s.engine.SteerWorkFrom(intent.ID, "watchdog", watchdogPressureText); err != nil {
+	if err := s.engine.SteerWorkFrom(intent.ID, "watchdog", defaultWatchdogPressurePrompt); err != nil {
 		t.Fatal(err)
 	}
 	monitor.SetPressureSent("run-steer")
@@ -52,7 +52,7 @@ func TestDrainSteerForToolExemptsWriteBack(t *testing.T) {
 	}
 	// Still queued: the next probe call must receive it.
 	msg, ok := s.engine.drainSteerForTool(intent.ID, "Bash")
-	if !ok || msg.Source != "watchdog" || msg.Text != watchdogPressureText {
+	if !ok || msg.Source != "watchdog" || msg.Text != defaultWatchdogPressurePrompt {
 		t.Fatalf("probe call did not receive the pressure prompt: %+v ok=%v", msg, ok)
 	}
 	// Drained once only.
@@ -144,7 +144,7 @@ var _ harness.TurnMessageDrainer = steerHooks{}
 func TestDrainSteerForToolDropsSatisfiedPressure(t *testing.T) {
 	s, monitor, _, intent, cleanup := steerFixture(t)
 	defer cleanup()
-	if err := s.engine.SteerWorkFrom(intent.ID, "watchdog", watchdogPressureText); err != nil {
+	if err := s.engine.SteerWorkFrom(intent.ID, "watchdog", defaultWatchdogPressurePrompt); err != nil {
 		t.Fatal(err)
 	}
 	runID := monitor.LookupRun("run-steer").RunID
@@ -520,7 +520,7 @@ func steerE2ETool(name string, ran *atomic.Bool, output string) tool.CoreTool {
 func steerE2EHooks() (*Engine, steerHooks) {
 	const intentID = int64(1)
 	e := &Engine{steerBox: map[int64][]steerMessage{
-		intentID: {{Text: watchdogPressureText, Source: "watchdog"}},
+		intentID: {{Text: defaultWatchdogPressurePrompt, Source: "watchdog"}},
 	}}
 	return e, steerHooks{
 		drain:     func(toolName string) (steerMessage, bool) { return e.drainSteerForTool(intentID, toolName) },

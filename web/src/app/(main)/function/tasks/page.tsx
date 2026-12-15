@@ -936,6 +936,7 @@ export default function TasksPage() {
                         aria-label="选择本页全部任务"
                       />
                     </TableHead>
+                    <TableHead className="w-[1%] whitespace-nowrap">操作</TableHead>
                     <SortableTaskHead
                       field="id"
                       label="ID"
@@ -976,9 +977,6 @@ export default function TasksPage() {
                       onSort={sortTasksBy}
                     />
                     <TableHead className="text-right">Token</TableHead>
-                    <TableHead className="sticky right-0 z-10 bg-card text-right shadow-[-1px_0_0_0_hsl(var(--border))]">
-                      操作
-                    </TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -1191,6 +1189,19 @@ const TaskRow = React.memo(function TaskRow({
           aria-label={`选择任务 ${task.id}`}
         />
       </TableCell>
+      <TableCell className="w-[1%] whitespace-nowrap">
+        <div className="flex items-center gap-0.5">
+          <Button size="icon" variant="ghost" asChild aria-label="查看任务详情" title="查看任务详情">
+            <Link href={`/function/tasks/detail?id=${encodeURIComponent(task.id)}`}>
+              <EyeIcon />
+            </Link>
+          </Button>
+          <TaskControlButton task={task} onControl={onControl} />
+          <TaskPinAction task={task} onTogglePinned={onTogglePinned} />
+          <TaskArchiveAction task={task} onArchive={onArchive} />
+          <DeleteTaskDialog task={task} onDelete={onDelete} />
+        </div>
+      </TableCell>
       <TableCell>
         <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs">{task.id}</code>
       </TableCell>
@@ -1282,19 +1293,6 @@ const TaskRow = React.memo(function TaskRow({
         ) : (
           "—"
         )}
-      </TableCell>
-      <TableCell className="sticky right-0 z-10 bg-card text-right shadow-[-1px_0_0_0_hsl(var(--border))] group-hover:bg-muted/50">
-        <div className="flex items-center justify-end gap-0.5">
-          <Button size="icon" variant="ghost" asChild aria-label="查看任务详情" title="查看任务详情">
-            <Link href={`/function/tasks/detail?id=${encodeURIComponent(task.id)}`}>
-              <EyeIcon />
-            </Link>
-          </Button>
-          <TaskControlButton task={task} onControl={onControl} />
-          <TaskPinAction task={task} onTogglePinned={onTogglePinned} />
-          <TaskArchiveAction task={task} onArchive={onArchive} />
-          <DeleteTaskDialog task={task} onDelete={onDelete} />
-        </div>
       </TableCell>
     </TableRow>
   );

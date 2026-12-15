@@ -1569,6 +1569,7 @@ export interface Settings {
   // ---- 运行看护（Watchdog）----
   watchdog_enabled?: boolean; // 生产默认关；打开后启用 8/10/20 分钟规则与 Slow Path
   watchdog_pressure_after_sec?: number; // 当前周期内的压力提示
+  watchdog_pressure_prompt?: string; // 压力提示注入 Worker 的提示词
   watchdog_slow_path_after_sec?: number; // 当前周期内的慢速判断
   watchdog_max_auto_cycles?: number; // 自主放行周期数 1..4，默认 2
   watchdog_agent_key?: string; // 慢速判断使用的 Agent key，默认 watchdog

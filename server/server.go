@@ -3875,27 +3875,29 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		NotifyBaseURL    *string `json:"notify_public_base_url"`
 		NotifyDigestMins *int    `json:"notify_digest_interval_min"`
 		// Watchdog 配置。阈值只在这里校验一次，运行期直接使用已归一的值。
-		WatchdogEnabled      *bool   `json:"watchdog_enabled"`
-		WatchdogPressureSec  *int    `json:"watchdog_pressure_after_sec"`
-		WatchdogSlowPathSec  *int    `json:"watchdog_slow_path_after_sec"`
-		WatchdogAgentKey     *string `json:"watchdog_agent_key"`
-		WatchdogAgentRetry   *int    `json:"watchdog_agent_retry_sec"`
-		WatchdogMaxAutoCycle *int    `json:"watchdog_max_auto_cycles"`
+		WatchdogEnabled        *bool   `json:"watchdog_enabled"`
+		WatchdogPressureSec    *int    `json:"watchdog_pressure_after_sec"`
+		WatchdogPressurePrompt *string `json:"watchdog_pressure_prompt"`
+		WatchdogSlowPathSec    *int    `json:"watchdog_slow_path_after_sec"`
+		WatchdogAgentKey       *string `json:"watchdog_agent_key"`
+		WatchdogAgentRetry     *int    `json:"watchdog_agent_retry_sec"`
+		WatchdogMaxAutoCycle   *int    `json:"watchdog_max_auto_cycles"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	watchdogChanged := req.WatchdogEnabled != nil || req.WatchdogPressureSec != nil || req.WatchdogSlowPathSec != nil ||
-		req.WatchdogAgentKey != nil || req.WatchdogAgentRetry != nil || req.WatchdogMaxAutoCycle != nil
+	watchdogChanged := req.WatchdogEnabled != nil || req.WatchdogPressureSec != nil || req.WatchdogPressurePrompt != nil ||
+		req.WatchdogSlowPathSec != nil || req.WatchdogAgentKey != nil || req.WatchdogAgentRetry != nil || req.WatchdogMaxAutoCycle != nil
 	if watchdogChanged {
 		if err := s.applyWatchdogSettings(watchdogSettingsPatch{
-			Enabled:       req.WatchdogEnabled,
-			PressureSec:   req.WatchdogPressureSec,
-			SlowPathSec:   req.WatchdogSlowPathSec,
-			AgentKey:      req.WatchdogAgentKey,
-			AgentRetry:    req.WatchdogAgentRetry,
-			MaxAutoCycles: req.WatchdogMaxAutoCycle,
+			Enabled:        req.WatchdogEnabled,
+			PressureSec:    req.WatchdogPressureSec,
+			PressurePrompt: req.WatchdogPressurePrompt,
+			SlowPathSec:    req.WatchdogSlowPathSec,
+			AgentKey:       req.WatchdogAgentKey,
+			AgentRetry:     req.WatchdogAgentRetry,
+			MaxAutoCycles:  req.WatchdogMaxAutoCycle,
 		}); err != nil {
 			writeErr(w, 400, err.Error())
 			return

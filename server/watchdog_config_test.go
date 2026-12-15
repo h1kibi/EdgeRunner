@@ -61,6 +61,7 @@ func TestWatchdogC3ApprovalCanContinueC4(t *testing.T) {
 
 func TestWatchdogConfigDefaultsAndValidation(t *testing.T) {
 	if cfg := (&Server{}).watchdogConfig(); cfg.Enabled || cfg.PressureAfter != 480*time.Second ||
+		cfg.PressurePrompt != defaultWatchdogPressurePrompt ||
 		cfg.SlowPathAfter != 600*time.Second || cfg.CycleAfter != 1200*time.Second ||
 		cfg.AgentKey != "watchdog" || cfg.AgentRetry != 300*time.Second ||
 		cfg.MaxAutoCycles != defaultWatchdogMaxAuto {
@@ -72,7 +73,7 @@ func TestWatchdogConfigDefaultsAndValidation(t *testing.T) {
 	}
 	t.Cleanup(func() { m.Close() })
 	s := &Server{m: m}
-	keys := []string{settingWatchdogEnabled, settingWatchdogPressureSec, settingWatchdogSlowPathSec,
+	keys := []string{settingWatchdogEnabled, settingWatchdogPressureSec, settingWatchdogPressurePrompt, settingWatchdogSlowPathSec,
 		settingWatchdogAgentKey, settingWatchdogAgentRetry, settingWatchdogMaxAuto}
 	restoreSettings(t, m, keys)
 	for _, key := range keys {
@@ -88,14 +89,22 @@ func TestWatchdogConfigDefaultsAndValidation(t *testing.T) {
 	if err := s.applyWatchdogSettings(watchdogSettingsPatch{
 		Enabled: new(true), PressureSec: new(1), SlowPathSec: new(2),
 		AgentKey: new("watchdog"), AgentRetry: new(5), MaxAutoCycles: new(3),
+		PressurePrompt: new(" 自定义提示\n写回进展 "),
 	}); err != nil {
 		t.Fatal(err)
 	}
 	cfg := s.watchdogConfig()
 	if !cfg.Enabled || cfg.PressureAfter != time.Second || cfg.SlowPathAfter != 2*time.Second ||
 		cfg.CycleAfter != 1200*time.Second || cfg.AgentRetry != 5*time.Second ||
-		cfg.MaxAutoCycles != 3 {
+		cfg.MaxAutoCycles != 3 || cfg.PressurePrompt != "自定义提示\n写回进展" {
 		t.Fatalf("saved config=%+v", cfg)
+	}
+	blankPrompt := "   "
+	if err := s.applyWatchdogSettings(watchdogSettingsPatch{PressurePrompt: &blankPrompt}); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.watchdogConfig().PressurePrompt; got != defaultWatchdogPressurePrompt {
+		t.Fatalf("blank prompt=%q, want default", got)
 	}
 	if err := s.applyWatchdogSettings(watchdogSettingsPatch{MaxAutoCycles: new(5)}); err == nil {
 		t.Fatal("max auto cycles 5 was accepted")
@@ -145,6 +154,9 @@ func TestWatchdogSettingsPayload(t *testing.T) {
 	}
 	if _, ok := p["watchdog_max_auto_cycles"]; !ok {
 		t.Fatal("payload missing watchdog_max_auto_cycles")
+	}
+	if got, ok := p["watchdog_pressure_prompt"].(string); !ok || got == "" {
+		t.Fatalf("payload pressure prompt=%q ok=%v", got, ok)
 	}
 	if _, ok := p["worker_run_seconds"]; !ok {
 		t.Fatal("payload missing read-only worker_run_seconds")

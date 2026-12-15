@@ -5,6 +5,7 @@ export const sidebarTitles = {
   findings: "数据分片",
   traffic: "神经链路",
   commands: "任务日志",
+  cyberspace: "空间测绘",
   "llm-records": "超梦回放",
   assets: "资产档案",
   sync: "同步中心",

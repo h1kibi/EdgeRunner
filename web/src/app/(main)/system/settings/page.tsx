@@ -21,6 +21,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
+import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
 import { CHAT_SEND_MODE_OPTIONS, type ChatSendMode, setChatSendMode, useChatSendMode } from "@/lib/chat-send-mode";
 import type { Settings } from "@/lib/types";
@@ -61,6 +62,7 @@ export default function SystemSettingsPage() {
   // 运行看护（Watchdog）。生产默认关，阈值以秒为单位，480/600/1200 对应 8/10/20 分钟。
   const [watchdogEnabled, setWatchdogEnabled] = React.useState(false);
   const [watchdogPressure, setWatchdogPressure] = React.useState("480");
+  const [watchdogPressurePrompt, setWatchdogPressurePrompt] = React.useState("");
   const [watchdogSlow, setWatchdogSlow] = React.useState("600");
   const [watchdogMaxAuto, setWatchdogMaxAuto] = React.useState("2");
   const [watchdogAgentKey, setWatchdogAgentKey] = React.useState("watchdog");
@@ -89,6 +91,7 @@ export default function SystemSettingsPage() {
     setNoaCompaction(!!s.noa_compaction);
     setWatchdogEnabled(!!s.watchdog_enabled);
     setWatchdogPressure(String(s.watchdog_pressure_after_sec ?? 480));
+    setWatchdogPressurePrompt(s.watchdog_pressure_prompt ?? "");
     setWatchdogSlow(String(s.watchdog_slow_path_after_sec ?? 600));
     setWatchdogMaxAuto(String(s.watchdog_max_auto_cycles ?? 2));
     setWatchdogAgentKey(s.watchdog_agent_key ?? "watchdog");
@@ -258,6 +261,7 @@ export default function SystemSettingsPage() {
     api
       .setSettings({
         watchdog_pressure_after_sec: pressure,
+        watchdog_pressure_prompt: watchdogPressurePrompt.trim(),
         watchdog_slow_path_after_sec: slow,
         watchdog_max_auto_cycles: maxAuto,
         watchdog_agent_key: watchdogAgentKey.trim(),
@@ -835,7 +839,7 @@ export default function SystemSettingsPage() {
             </CardTitle>
             <CardDescription>
               默认关闭。开启后默认在 8 分钟没有有效写入时收到压力提示、10 分钟进入慢速判断、20
-              分钟按周期规则推进或终止；阈值可在下方修改。有效写入会重置周期；任务暂停、删除、收尾和供应商错误期间不执行看护动作。
+              分钟按周期规则推进或终止；阈值与压力提示词可在下方修改。有效写入会重置周期；任务暂停、删除、收尾和供应商错误期间不执行看护动作。
               <br />
               慢速判断使用只读 Agent，不执行命令、不改任务图；判断结果先写入系统审计，终止动作由引擎完成。
             </CardDescription>
@@ -902,6 +906,23 @@ export default function SystemSettingsPage() {
                   </span>
                 </div>
               </div>
+            </div>
+            <div className="grid gap-1.5">
+              <Label htmlFor="watchdog-pressure-prompt" className="text-muted-foreground text-xs">
+                压力提示词
+              </Label>
+              <Textarea
+                id="watchdog-pressure-prompt"
+                value={watchdogPressurePrompt}
+                rows={3}
+                className="min-h-24"
+                placeholder="留空保存将恢复内置默认提示词"
+                disabled={!loaded || savingWatchdog}
+                onChange={(e) => setWatchdogPressurePrompt(e.target.value)}
+              />
+              <p className="text-[11px] text-muted-foreground leading-relaxed">
+                到达压力提示阈值时注入 Worker 会话，保留换行；保存后下一次压力检查生效。
+              </p>
             </div>
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
               <div className="grid gap-1">

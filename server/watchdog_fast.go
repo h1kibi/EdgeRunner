@@ -16,7 +16,6 @@ import (
 // Fast Path 只做固定规则与计时：8 分钟压力提示、10 分钟创建 Slow Path 任务、
 // 20 分钟按周期表推进或终止。语义判断全部交给 Slow Path；Fast Path 执行结果，
 // 不调用模型。
-const watchdogPressureText = "你到现在就做了这些工作？再没有有效进展将终止本次运行。请立即将已确认的有效进展、事实、资产或发现写回；不要编造未验证的内容。"
 
 type cycleSignal string
 
@@ -195,13 +194,13 @@ func (f *watchdogFast) Tick(ctx context.Context) {
 		decisionPending := watchdogDecisionPending(snap.DecisionState)
 
 		if !decisionPending && !snap.PressureSent && elapsed >= cfg.PressureAfter {
-			if err := f.s.engine.SteerWorkFrom(snap.IntentID, "watchdog", watchdogPressureText); err != nil {
+			if err := f.s.engine.SteerWorkFrom(snap.IntentID, "watchdog", cfg.PressurePrompt); err != nil {
 				log.Printf("[watchdog] task %s 意图 #%d 压力提示未投递: %v", snap.TaskID, snap.IntentID, err)
 			} else {
 				f.monitor.SetPressureSent(snap.RunID)
 				f.s.emitWatchdogActivity(t, "watchdog_pressure",
 					fmt.Sprintf("已向意图 #%d 注入压力提示", snap.IntentID),
-					watchdogPressureText, watchdogAudit{CycleNo: snap.CycleNo, Phase: snap.Phase})
+					cfg.PressurePrompt, watchdogAudit{CycleNo: snap.CycleNo, Phase: snap.Phase})
 				snap.PressureSent = true
 			}
 		}

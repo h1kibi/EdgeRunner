@@ -1,5 +1,6 @@
-import type { LucideIcon, LucideProps } from "lucide-react";
 import { forwardRef } from "react";
+
+import type { LucideIcon, LucideProps } from "lucide-react";
 
 function glyph(name: string, outline: string, accent: string): LucideIcon {
   const Icon = forwardRef<SVGSVGElement, LucideProps>(
@@ -36,11 +37,20 @@ export const sidebarGlyphs = {
   findings: glyph("findings", "M8 3.5h5l4.5 4.5v5L13 17.5H8L3.5 13V8zM15.5 15.5l5.5 5.5", "M7.5 9h6m-6 3h3.5"),
   traffic: glyph("traffic", "M2.5 14h4l3-6 3.9 9 3-5h5.1M3 6h4m10 13h4", "M16.5 8h4l-1.5-1.5m-15.5 11h4l-1.5 1.5"),
   commands: glyph("commands", "M3 7l3-3h15v13l-3 3H3zM3 8h18", "M7 11l3 3-3 3m6 0h4"),
+  cyberspace: glyph(
+    "cyberspace",
+    "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM3.5 12h17M12 3c3 2.7 4.5 5.7 4.5 9s-1.5 6.3-4.5 9c-3-2.7-4.5-5.7-4.5-9s1.5-6.3 4.5-9z",
+    "M8 8l2.5 1.5m3 5L16 16M7 16l2-2m6-4 2-2",
+  ),
   llmRecords: glyph("llm-records", "M5 5h14l3 3v8l-3 3H5l-3-3V8zM5.5 10v4m13-4v4", "M12 8.5l3.5 3.5-3.5 3.5L8.5 12z"),
   assets: glyph("assets", "M9 3.5h6v5H9zM3 15.5h6v5H3zM15 15.5h6v5h-6zM12 8.5v4m-6 3v-3h12v3", "M11 6h2M5 18h2m10 0h2"),
   sync: glyph("sync", "M4 10V7l3-3h11l3 3m-5.5 0H21V2.5M20 14v3l-3 3H6l-3-3m5.5 0H3v4.5", "M8.5 12h7"),
   workspace: glyph("workspace", "M3 7l2-2h6l2 3h8v10l-2 2H3zM3 11h18", "M8 15h4m2 0h3"),
-  llm: glyph("llm", "M7 5h10l2 2v10l-2 2H7l-2-2V7zM9 2.5v2.5m6-2.5V5m-6 14v2.5m6-2.5v2.5M2.5 9H5m-2.5 6H5m14-6h2.5m-2.5 6h2.5", "M8.5 15l2.5-6h2l2.5 6M10 13h4"),
+  llm: glyph(
+    "llm",
+    "M7 5h10l2 2v10l-2 2H7l-2-2V7zM9 2.5v2.5m6-2.5V5m-6 14v2.5m6-2.5v2.5M2.5 9H5m-2.5 6H5m14-6h2.5m-2.5 6h2.5",
+    "M8.5 15l2.5-6h2l2.5 6M10 13h4",
+  ),
   agents: glyph("agents", "M4 9l3-3h10l3 3v8l-3 3H7l-3-3zM12 6V3m-9 8h1m16 0h1M8.5 16h7", "M8 11h2m4 0h2"),
   mcp: glyph("mcp", "M3 8h6l3 3v2l-3 3H3m18-8h-6l-3 3v2l3 3h6M3 6v12m18-12v12", "M7 10v4m10-4v4"),
   skills: glyph("skills", "M12 3l2.3 6.7L21 12l-6.7 2.3L12 21l-2.3-6.7L3 12l6.7-2.3z", "M18 3v4m-2-2h4M5 17v4m-2-2h4"),
