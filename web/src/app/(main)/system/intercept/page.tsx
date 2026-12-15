@@ -5,6 +5,7 @@ import * as React from "react";
 import { BotIcon, ListFilterIcon, PencilIcon, PlusIcon, ShieldAlertIcon, Trash2Icon, XIcon } from "lucide-react";
 import { toast } from "sonner";
 
+import { PanelTitle } from "@/components/panel-title";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -666,7 +667,7 @@ export default function InterceptPage() {
       <div className="flex items-center gap-2.5">
         <ShieldAlertIcon className="h-5 w-5 shrink-0" />
         <div>
-          <h1 className="font-semibold text-lg leading-tight">命令拦截</h1>
+          <PanelTitle module="intercept" compact />
           <p className="mt-0.5 text-muted-foreground text-sm">
             工具执行前先按拦截规则匹配；未命中的命令可交由模型兜底判定
           </p>

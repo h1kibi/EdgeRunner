@@ -17,13 +17,13 @@ import {
   CommandList,
   CommandSeparator,
 } from "@/components/ui/command";
-import type { NavMainItem } from "@/navigation/sidebar/sidebar-items";
-import { sidebarItems } from "@/navigation/sidebar/sidebar-items";
+import { type NavMainItem, sidebarItems } from "@/navigation/sidebar/sidebar-items";
 
 type SearchItem = {
   id: string;
   group: string;
   label: string;
+  keywords?: string[];
   url: string;
   icon?: NavMainItem["icon"];
   disabled?: boolean;
@@ -33,7 +33,7 @@ type SearchItem = {
 const sidebarGroupLabels = new Set(sidebarItems.flatMap((group) => (group.label ? [group.label] : [])));
 
 function getSubItemGroup(groupLabel: string | undefined, itemTitle: string) {
-  return sidebarGroupLabels.has(itemTitle) ? (groupLabel ?? "Other") : itemTitle;
+  return sidebarGroupLabels.has(itemTitle) ? (groupLabel ?? "其他") : itemTitle;
 }
 
 const searchItems: SearchItem[] = sidebarItems.flatMap((group) =>
@@ -52,8 +52,9 @@ const searchItems: SearchItem[] = sidebarItems.flatMap((group) =>
     return [
       {
         id: item.id,
-        group: group.label ?? "Other",
+        group: group.label ?? "其他",
         label: item.title,
+        keywords: item.keywords,
         url: item.url,
         icon: item.icon,
         disabled: item.disabled,
@@ -118,6 +119,7 @@ export function SearchDialog() {
               disabled={item.disabled}
               key={`${group}-${item.id}`}
               value={`${item.group} ${item.label}`}
+              keywords={item.keywords}
               onSelect={() => handleSelect(item)}
             >
               <span className="flex min-w-0 items-center gap-2">
@@ -136,18 +138,25 @@ export function SearchDialog() {
         onClick={() => handleOpenChange(true)}
         variant="link"
         className="px-0! font-normal text-muted-foreground hover:no-underline"
+        aria-label="搜索页面"
+        aria-keyshortcuts="Control+J Meta+J"
       >
         <Search data-icon="inline-start" />
-        Search
-        <kbd className="inline-flex h-5 select-none items-center gap-1 rounded border bg-muted px-1.5 font-medium text-[10px]">
-          <span className="text-xs">⌘</span>J
+        搜索
+        <kbd className="hidden h-5 select-none items-center rounded border bg-muted px-1.5 font-medium text-[10px] sm:inline-flex">
+          Ctrl / ⌘ + J
         </kbd>
       </Button>
-      <CommandDialog open={open} onOpenChange={handleOpenChange}>
-        <Command>
-          <CommandInput placeholder="Search dashboards, users, and more…" value={query} onValueChange={setQuery} />
-          <CommandList>
-            <CommandEmpty>No results found.</CommandEmpty>
+      <CommandDialog
+        title="搜索页面"
+        description="输入页面名称，选择结果后打开页面。"
+        open={open}
+        onOpenChange={handleOpenChange}
+      >
+        <Command label="搜索页面">
+          <CommandInput placeholder="输入页面名称" value={query} onValueChange={setQuery} />
+          <CommandList label="搜索结果">
+            <CommandEmpty>没有找到匹配的页面</CommandEmpty>
             {query ? renderGroups(searchItems) : renderGroups(recommendations)}
           </CommandList>
         </Command>

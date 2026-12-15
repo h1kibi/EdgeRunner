@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { PanelTitle } from "@/components/panel-title";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -364,7 +365,7 @@ export default function SystemSettingsPage() {
   return (
     <div className="flex flex-1 flex-col gap-4 md:gap-6">
       <div>
-        <h1 className="font-semibold text-xl tracking-tight">系统配置</h1>
+        <PanelTitle module="settings" />
         <p className="text-muted-foreground text-sm">全局运行时开关</p>
       </div>
 

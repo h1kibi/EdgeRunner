@@ -1,0 +1,290 @@
+.entry-screen:has(.setup-panel) {
+  --setup-width: clamp(26rem, 33vw, 32rem);
+  --signal: #f4fa43;
+  --ice: #66f4ff;
+  align-items: flex-start;
+  gap: clamp(2.2rem, 5.5vh, 4.5rem);
+  padding: max(4.25rem, 7vh) 0 max(4.25rem, 7vh) max(10vw, (100vw - 100rem) / 2);
+}
+
+.entry-screen:has(.setup-panel) .entry-mark {
+  width: var(--setup-width);
+}
+
+.setup-panel {
+  --cut: 1.35rem;
+  --panel-shape: polygon(0 0, 92% 0, 100% var(--cut), 100% calc(100% - var(--cut)), calc(100% - var(--cut)) 100%,
+    17% 100%, calc(17% - 0.5rem) calc(100% - 0.5rem), 0 calc(100% - 0.5rem));
+  position: relative;
+  isolation: isolate;
+  width: var(--setup-width);
+  padding: clamp(1.75rem, 3vw, 2.75rem);
+  padding-bottom: clamp(2.35rem, 3.4vw, 3.1rem);
+  color: #f5fbff;
+  animation: form-arrive 540ms ease-out both;
+}
+
+.setup-panel::before,
+.setup-panel::after {
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  clip-path: var(--panel-shape);
+  content: "";
+  pointer-events: none;
+}
+
+.setup-panel::before {
+  background: linear-gradient(122deg, var(--ice), #59edff55 23%, #59edff14 56%, #ff486291 91%, #ff4862);
+}
+
+.setup-panel::after {
+  inset: 1px;
+  background:
+    linear-gradient(var(--ice), var(--ice)) top left / 34% 2px no-repeat,
+    linear-gradient(var(--ice), var(--ice)) top left / 2px 20% no-repeat,
+    linear-gradient(#ff4169, #ff4169) bottom right / 24% 2px no-repeat,
+    repeating-linear-gradient(0deg, transparent 0 3px, #6ed8ff05 3px 4px),
+    linear-gradient(130deg, #081729f5, #040c19ed 60%, #0b1025e8);
+}
+
+.setup-panel header {
+  display: flex;
+  align-items: center;
+  gap: 0.9rem;
+  margin-bottom: clamp(1.55rem, 3.3vh, 2.35rem);
+}
+
+.setup-panel header > svg {
+  flex: none;
+  width: 2.3rem;
+  height: 2.3rem;
+  stroke-width: 1.65;
+  color: var(--ice);
+  filter: drop-shadow(0 0 0.45rem #16ddff55);
+}
+
+.setup-panel h2 {
+  margin: 0;
+  font-size: clamp(1.45rem, 1.8vw, 1.85rem);
+  font-weight: 900;
+  letter-spacing: 0.07em;
+  line-height: 1.3;
+  transform: skewX(-7deg);
+}
+
+.setup-panel header::after {
+  flex: 1;
+  min-width: 2.2rem;
+  height: 0.82rem;
+  background:
+    repeating-linear-gradient(115deg, transparent 0 0.22rem, var(--ice) 0.22rem 0.48rem) right / 2.1rem 100% no-repeat,
+    linear-gradient(90deg, transparent, #69dcee88) left / calc(100% - 2.6rem) 1px no-repeat;
+  content: "";
+}
+
+.setup-panel fieldset {
+  display: grid;
+  gap: 1.35rem;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.setup-field label {
+  display: block;
+  margin-bottom: 0.65rem;
+  font-size: 0.93rem;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+}
+
+.setup-input {
+  display: grid;
+  grid-template-columns: 3.1rem minmax(0, 1fr) 3.1rem;
+  align-items: center;
+  justify-items: center;
+  min-height: 3.35rem;
+  border-left: 2px solid #68ceda;
+  border-bottom: 1px solid #537587;
+  color: #8fdfe8;
+  background: #111f32;
+  clip-path: polygon(0 0, calc(100% - 0.7rem) 0, 100% 0.7rem, 100% 100%, 0 100%);
+  transition: background 160ms, border-color 160ms;
+}
+
+.setup-input:focus-within {
+  color: var(--ice);
+  border-color: var(--ice);
+  background: #113047;
+  box-shadow: inset 0 -1px var(--ice);
+}
+
+.setup-input input {
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  color: #fff;
+  background: transparent;
+  outline: none;
+  box-shadow: none;
+  caret-color: var(--ice);
+  font-size: 1rem;
+}
+
+.setup-input input::placeholder {
+  color: #9caebe;
+  font-size: 0.9rem;
+}
+
+.setup-input input::-ms-reveal {
+  display: none;
+}
+
+.setup-input svg {
+  width: 1.22rem;
+  height: 1.22rem;
+  stroke-width: 1.75;
+}
+
+.setup-input button {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 100%;
+  color: #a5c4d7;
+  cursor: pointer;
+}
+
+.setup-input button:is(:focus-visible, :hover) {
+  color: var(--ice);
+  background: #3ee3ff12;
+  outline-offset: -5px;
+}
+
+.setup-action {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-height: 3.65rem;
+  margin-top: 2rem;
+  padding: 0.85rem 3rem;
+  color: #060e19;
+  background: var(--signal);
+  clip-path: polygon(0 0.9rem, 0.9rem 0, 100% 0, 100% calc(100% - 0.9rem), calc(100% - 0.9rem) 100%, 0 100%);
+  font-size: 1.1rem;
+  font-weight: 900;
+  letter-spacing: 0.08em;
+  cursor: pointer;
+  transition: transform 150ms, background 150ms;
+}
+
+.setup-action::before {
+  position: absolute;
+  left: 1rem;
+  width: 1.5rem;
+  height: 0.75rem;
+  background: repeating-linear-gradient(115deg, transparent 0 3px, currentColor 3px 6px);
+  content: "";
+}
+
+.setup-action > svg {
+  position: absolute;
+  right: 1rem;
+  width: 1.65rem;
+  height: 1.65rem;
+  stroke-width: 2.5;
+}
+
+.setup-action:disabled {
+  color: #131b22;
+  background: #c2c861;
+  cursor: not-allowed;
+}
+
+.setup-action:enabled:is(:hover, :focus-visible) {
+  background: var(--ice);
+  transform: translateY(-2px);
+}
+
+.setup-action:enabled:active {
+  transform: translateY(1px);
+}
+
+.setup-panel [role="alert"] {
+  margin-top: 1rem;
+  border-left: 2px solid var(--danger);
+  padding-left: 0.75rem;
+  color: #ff9aaf;
+  overflow-wrap: anywhere;
+}
+
+.setup-panel [role="alert"] + .setup-action {
+  margin-top: 1rem;
+}
+
+.setup-panel [role="status"] {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  color: var(--ice);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .setup-panel [role="status"] svg {
+    animation: spin 1s linear infinite;
+  }
+}
+
+@media (max-width: 800px) {
+  .entry-screen:has(.setup-panel) {
+    --setup-width: min(100%, 27rem);
+    align-items: center;
+    gap: 2rem;
+    padding: 3.4rem 1.25rem;
+  }
+
+  .setup-panel {
+    padding: 1.65rem 1.35rem 2.1rem;
+  }
+
+  .setup-action {
+    font-size: 1rem;
+  }
+}
+
+@media (max-height: 660px) {
+  .entry-screen:has(.setup-panel) {
+    gap: 1.5rem;
+    padding-block: 2rem;
+  }
+
+  .entry-screen:has(.setup-panel) .entry-mark {
+    width: min(100%, 22rem);
+  }
+
+  .setup-panel {
+    padding-block: 1.35rem 1.9rem;
+  }
+
+  .setup-panel header {
+    margin-bottom: 1.1rem;
+  }
+
+  .setup-action {
+    margin-top: 1.4rem;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .entry-mark,
+  .entry-backdrop img,
+  .setup-panel {
+    animation: none;
+  }
+}

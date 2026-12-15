@@ -1,0 +1,334 @@
+.artex-ambient {
+  --art-wall-dim: 0.36;
+  --art-wall-gradient: 0.48;
+  position: fixed;
+  z-index: 0;
+  inset: 0;
+  overflow: clip;
+  background: #080c18;
+  pointer-events: none;
+}
+
+.artex-ambient > :is(div, img, video) {
+  position: absolute;
+  inset: 0;
+}
+
+.artex-ambient__city {
+  background: #0c0e20 url("/wallpapers/neon-city.svg") center 56% / cover;
+}
+
+.artex-ambient__orbit {
+  background: #080b1f url("/wallpapers/midnight-orbit.svg") center 56% / cover;
+}
+
+.artex-ambient :is(.artex-ambient__city, .artex-ambient__orbit) {
+  opacity: 0;
+}
+
+.artex-ambient[data-animating="true"] :is(.artex-ambient__city, .artex-ambient__orbit) {
+  transition: opacity 1.8s ease;
+}
+
+.artex-ambient[data-preset="city"][data-media="none"] .artex-ambient__city,
+.artex-ambient[data-preset="orbit"][data-media="none"] .artex-ambient__orbit {
+  opacity: 1;
+}
+
+.artex-ambient > :is(img, video) {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.artex-ambient > img {
+  object-position: center 56%;
+}
+
+.artex-ambient > .artex-ambient__glow {
+  inset: -12%;
+  opacity: calc(0.16 + 0.52 * var(--art-wall-gradient));
+  background:
+    radial-gradient(ellipse at 30% 84%, #4e3a9670, transparent 44%),
+    radial-gradient(ellipse at 72% 48%, #e933a74d, transparent 37%),
+    radial-gradient(ellipse at 85% 97%, #42edff61, transparent 42%);
+  mix-blend-mode: screen;
+}
+
+.artex-ambient[data-animating="true"] .artex-ambient__glow {
+  animation: artex-ambient-drift 18s ease-in-out infinite alternate;
+}
+
+.artex-ambient__wash {
+  opacity: var(--art-wall-gradient);
+  background:
+    linear-gradient(110deg, #070b1cde 5%, #11102191 36%, transparent 74%),
+    linear-gradient(0deg, #040511b8 0%, transparent 45%, #0c0f2050 98%);
+}
+
+.artex-ambient__shade {
+  background: #02040b;
+  opacity: var(--art-wall-dim);
+}
+
+@keyframes artex-ambient-drift {
+  from {
+    transform: translate3d(-6%, 0, 0) scale(1);
+  }
+  to {
+    transform: translate3d(7%, -3%, 0) scale(1.14);
+  }
+}
+
+.artex-background-settings {
+  --art-control-text: var(--popover-foreground);
+  --art-control-muted: var(--muted-foreground);
+  --art-control-border: var(--input);
+  --art-control-accent: var(--ring);
+  display: grid;
+  gap: 0.72rem;
+  min-width: 0;
+  color: var(--art-control-text);
+  font-size: 0.76rem;
+}
+
+.artex-background-settings h3 {
+  margin: 0;
+  font-size: 0.78rem;
+  font-weight: 650;
+}
+
+.artex-background-settings :is(button, select, input[type="checkbox"], input[type="range"]),
+.artex-background-settings__local label {
+  cursor: pointer;
+}
+
+.artex-background-settings input:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.artex-background-settings :is(button, select, input):focus-visible,
+.artex-background-settings__local input:focus-visible + label {
+  outline: 2px solid var(--art-control-accent);
+  outline-offset: 3px;
+}
+
+.artex-background-settings__presets {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.55rem;
+  min-inline-size: 0;
+}
+
+.artex-background-settings__presets button {
+  display: grid;
+  gap: 0.35rem;
+  padding: 0.28rem 0.28rem 0.36rem;
+  border: 1px solid var(--art-control-border);
+  border-radius: 0.62rem;
+  background: #0e1429;
+  color: #a9b9d2;
+  font-size: 0.72rem;
+  text-align: center;
+}
+
+.artex-background-settings__presets button:hover,
+.artex-background-settings__presets button[aria-pressed="true"] {
+  border-color: #78eafa9c;
+  color: #eafcff;
+}
+
+.artex-background-settings__presets span {
+  min-height: 2.55rem;
+  border-radius: 0.35rem;
+  background-size: cover;
+  background-position: center 58%;
+}
+
+.artex-background-settings__presets [data-art-preset="city"] span {
+  background-image: url("/wallpapers/neon-city.svg");
+}
+
+.artex-background-settings__presets [data-art-preset="orbit"] span {
+  background-image: url("/wallpapers/midnight-orbit.svg");
+}
+
+.artex-background-settings__row,
+.artex-background-settings__range > span {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+.artex-background-settings input {
+  accent-color: var(--art-control-accent);
+}
+
+.artex-background-settings input[type="checkbox"] {
+  appearance: none;
+  width: 1.85rem;
+  height: 1rem;
+  margin: 0;
+  border: 1px solid var(--art-control-border);
+  border-radius: 1rem;
+  background: #182442;
+}
+
+.artex-background-settings input[type="checkbox"]::after {
+  display: block;
+  width: 0.62rem;
+  height: 0.62rem;
+  margin: 0.125rem 0;
+  border-radius: 50%;
+  background: #afc3e3;
+  content: "";
+  transform: translateX(0.17rem);
+}
+
+.artex-background-settings input[type="checkbox"]:checked {
+  background: #195761;
+  border-color: #66dfefa8;
+}
+
+.artex-background-settings input[type="checkbox"]:checked::after {
+  background: #cbfaff;
+  transform: translateX(0.88rem);
+}
+
+.artex-background-settings select,
+.artex-background-settings__local label {
+  padding: 0.28rem 0.5rem;
+  border: 1px solid var(--art-control-border);
+  border-radius: 0.38rem;
+  background: var(--secondary);
+  color: var(--art-control-text);
+  font: inherit;
+}
+
+.artex-background-settings__range {
+  display: grid;
+  gap: 0.3rem;
+}
+
+.artex-background-settings__range > span > span {
+  color: var(--art-control-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.artex-background-settings input[type="range"] {
+  width: 100%;
+  height: 0.85rem;
+  margin: 0;
+}
+
+.artex-background-settings__local {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  min-width: 0;
+}
+
+.artex-background-settings__local input[type="file"] {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+.artex-background-settings__local label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.36rem;
+}
+
+.artex-background-settings__local input:disabled + label {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.artex-background-settings__library {
+  display: grid;
+  min-width: 0;
+  gap: 0.45rem;
+}
+
+.artex-background-settings__wallpapers {
+  display: grid;
+  max-height: 9rem;
+  margin: 0;
+  padding: 0.24rem;
+  overflow: auto;
+  list-style: none;
+  border: 1px solid var(--art-control-border);
+  border-radius: 0.42rem;
+}
+
+.artex-background-settings__wallpapers > li {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 0.24rem;
+}
+
+.artex-background-settings__wallpapers [data-wallpaper-item] {
+  display: grid;
+  flex: 1;
+  grid-template-columns: auto minmax(0, 1fr) minmax(0, auto);
+  align-items: center;
+  gap: 0.4rem;
+  min-width: 0;
+  padding: 0.3rem 0.35rem;
+  border-radius: 0.28rem;
+  text-align: start;
+}
+
+.artex-background-settings__wallpapers [data-wallpaper-item]:is(:hover, [aria-pressed="true"]) {
+  background: var(--secondary);
+}
+
+.artex-background-settings__wallpapers [data-wallpaper-item][aria-pressed="true"] {
+  box-shadow: inset 2px 0 var(--art-control-accent);
+}
+
+.artex-background-settings__library svg {
+  width: 0.78rem;
+  height: 0.78rem;
+  color: var(--art-control-accent);
+}
+
+.artex-background-settings__wallpaper-name,
+.artex-background-settings__wallpaper-folder {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.artex-background-settings__wallpaper-folder {
+  max-width: 5.5rem;
+  color: var(--art-control-muted);
+  font-size: 0.64rem;
+}
+
+.artex-background-settings__wallpaper-delete {
+  flex: none;
+  padding: 0.2rem 0.38rem;
+  border-radius: 0.25rem;
+  color: var(--art-control-muted);
+}
+
+.artex-background-settings__wallpaper-delete:hover {
+  color: var(--destructive);
+}
+
+.artex-background-settings__library > p {
+  margin: 0;
+  color: var(--art-control-muted);
+}
+
+.artex-background-settings p[role="alert"] {
+  margin: 0;
+  color: #ffc2d5;
+}

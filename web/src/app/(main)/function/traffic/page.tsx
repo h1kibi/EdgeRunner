@@ -19,6 +19,7 @@ import { toast } from "sonner";
 
 import { HttpCodeBlock } from "@/components/http-code-block";
 import { LinkTrafficDialog } from "@/components/link-traffic-dialog";
+import { PanelTitle } from "@/components/panel-title";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -349,7 +350,7 @@ export default function TrafficPage() {
     <div className="flex min-h-0 flex-1 flex-col gap-4">
       <div className="flex items-center justify-between gap-4">
         <div>
-          <h1 className="font-semibold text-xl tracking-tight">流量</h1>
+          <PanelTitle module="traffic" />
           <p className="text-muted-foreground text-sm">全局录制代理 · 所有 HTTP 往来</p>
         </div>
         <div className="flex items-center gap-4 text-sm">

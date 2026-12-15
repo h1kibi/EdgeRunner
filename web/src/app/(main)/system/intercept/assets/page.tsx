@@ -5,6 +5,7 @@ import * as React from "react";
 import { BanIcon, PencilIcon, PlusIcon, Trash2Icon } from "lucide-react";
 import { toast } from "sonner";
 
+import { PanelTitle } from "@/components/panel-title";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -180,7 +181,7 @@ export default function AssetInterceptPage() {
       <div className="flex items-center gap-2.5">
         <BanIcon className="h-5 w-5 shrink-0" />
         <div>
-          <h1 className="font-semibold text-lg leading-tight">资产拦截</h1>
+          <PanelTitle module="asset-intercept" compact />
           <p className="mt-0.5 text-muted-foreground text-sm">
             全局资产黑名单：命中的域名 / IP / URL / 网段将被拦截，不对其执行任何操作
           </p>

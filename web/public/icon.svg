@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <title>Edgerunner</title>
+  <path d="M12 3H51L61 13V49L49 61H12L3 52V12Z" fill="#141023" stroke="#4de6f4" stroke-width="2"/>
+  <path d="M16 15H44L38 22H23L20 28H36L31 35H17L14 42H36L30 49H8Z" fill="#e9f453"/>
+  <path d="M47 16H54L39 45H32Z" fill="#4de6f4"/>
+  <path d="M42 50H53V54H38Z" fill="#ff668f"/>
+</svg>

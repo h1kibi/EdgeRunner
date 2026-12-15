@@ -1,0 +1,133 @@
+html[data-theme-preset="nc-afterlife"] {
+  --background: #fff8e7;
+  --foreground: #261a09;
+  --primary: #875000;
+  --ring: #885e16;
+  --chart-1: #976508;
+  --chart-2: #a33715;
+  --chart-3: #5a3d12;
+  --chart-4: #83435c;
+  --chart-5: #626324;
+}
+
+html.dark[data-theme-preset="nc-afterlife"] {
+  --background: #100d08;
+  --foreground: #fff6da;
+  --primary: #fcee0a;
+  --ring: #ffc157;
+  --chart-1: var(--ring);
+  --chart-2: #ff8b54;
+  --chart-3: var(--primary);
+  --chart-4: #f29da9;
+  --chart-5: #d4db9d;
+}
+
+html[data-theme-preset="nc-edge"] {
+  --background: #edf9fa;
+  --foreground: #061826;
+  --primary: #00616b;
+  --ring: #00597b;
+  --chart-1: #00717a;
+  --chart-2: #b21740;
+  --chart-3: #806300;
+  --chart-4: #6348ab;
+  --chart-5: #07664e;
+}
+
+html.dark[data-theme-preset="nc-edge"] {
+  --background: #030d16;
+  --foreground: #e6fbff;
+  --primary: #fcee0a;
+  --ring: #00e6ed;
+  --chart-1: var(--ring);
+  --chart-2: #ff536b;
+  --chart-3: var(--primary);
+  --chart-4: #ae9fff;
+  --chart-5: #66edb5;
+}
+
+html[data-theme-preset="nc-moon"] {
+  --background: #f2f6ff;
+  --foreground: #141f3c;
+  --primary: #344e89;
+  --ring: #235c78;
+  --chart-1: #23688a;
+  --chart-2: #984680;
+  --chart-3: var(--primary);
+  --chart-4: #64539e;
+  --chart-5: #286464;
+}
+
+html.dark[data-theme-preset="nc-moon"] {
+  --background: #0b1024;
+  --foreground: #f3f7ff;
+  --primary: #e4edf8;
+  --ring: #b5dbe8;
+  --chart-1: #86cdf3;
+  --chart-2: #e3a3d6;
+  --chart-3: var(--primary);
+  --chart-4: #baa8f8;
+  --chart-5: #99e1d2;
+}
+
+html[data-theme-preset="nc-rebecca"] {
+  --background: #fff3fa;
+  --foreground: #290d25;
+  --primary: #3c6709;
+  --ring: #a41c66;
+  --chart-1: #19635b;
+  --chart-2: var(--ring);
+  --chart-3: var(--primary);
+  --chart-4: #793595;
+  --chart-5: #a6372d;
+}
+
+html.dark[data-theme-preset="nc-rebecca"] {
+  --background: #14091b;
+  --foreground: #fff1fa;
+  --primary: #bbff65;
+  --ring: #f46db8;
+  --chart-1: #6de8cf;
+  --chart-2: var(--ring);
+  --chart-3: var(--primary);
+  --chart-4: #c993ff;
+  --chart-5: #ff9181;
+}
+
+html[data-theme-preset^="nc-"] {
+  --primary-foreground: var(--background);
+  --card: color-mix(in srgb, var(--background) 96%, var(--ring));
+  --card-foreground: var(--foreground);
+  --popover: var(--card);
+  --popover-foreground: var(--foreground);
+  --secondary: color-mix(in srgb, var(--background) 87%, var(--primary));
+  --secondary-foreground: var(--foreground);
+  --muted: color-mix(in srgb, var(--background) 92%, var(--foreground));
+  --muted-foreground: color-mix(in srgb, var(--foreground) 72%, var(--background));
+  --accent: color-mix(in srgb, var(--background) 82%, var(--ring));
+  --accent-foreground: var(--foreground);
+  --destructive: #ac1638;
+  --border: color-mix(in srgb, var(--background) 71%, var(--ring));
+  --input: color-mix(in srgb, var(--background) 53%, var(--ring));
+  --sidebar: var(--cockpit-dark);
+  --sidebar-foreground: var(--cockpit-text);
+  --sidebar-primary: var(--cockpit-primary);
+  --sidebar-primary-foreground: var(--cockpit-ink);
+  --sidebar-accent: color-mix(in srgb, var(--cockpit-dark) 82%, var(--cockpit-accent));
+  --sidebar-accent-foreground: var(--cockpit-text);
+  --sidebar-border: var(--cockpit-rule);
+  --sidebar-ring: var(--cockpit-accent);
+}
+
+html.dark[data-theme-preset^="nc-"] {
+  --destructive: #ff7285;
+}
+
+html[data-visual-preview][data-theme-preset^="nc-"] {
+  --wallpaper-surface-color: var(--background);
+  --wallpaper-text: var(--foreground);
+  --wallpaper-muted: color-mix(in srgb, var(--foreground) 86%, var(--background));
+  --wallpaper-text-halo: var(--background);
+  --wallpaper-edge: color-mix(in srgb, var(--ring) 34%, transparent);
+  --wallpaper-focus: var(--ring);
+}

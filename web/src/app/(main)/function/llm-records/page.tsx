@@ -14,6 +14,7 @@ import {
   XIcon,
 } from "lucide-react";
 
+import { PanelTitle } from "@/components/panel-title";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -274,7 +275,7 @@ export default function LLMRecordsPage() {
       <div className="flex items-center justify-between gap-4">
         <div className="flex items-center gap-2">
           <RadioIcon className="h-5 w-5 text-muted-foreground" />
-          <h1 className="font-semibold text-xl tracking-tight">LLM 录制</h1>
+          <PanelTitle module="llm-records" />
           <Badge variant="secondary">{total}</Badge>
         </div>
       </div>

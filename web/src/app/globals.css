@@ -6,6 +6,11 @@
 @import "../styles/presets/brutalist.css";
 @import "../styles/presets/soft-pop.css";
 @import "../styles/presets/tangerine.css";
+@import "../styles/presets/cyberpunk.css";
+@import "../styles/wallpaper-surfaces.css";
+@import "../styles/character-themes.css";
+@import "../styles/panel.css";
+@import "../styles/sidebar-cockpit.css";
 
 @custom-variant dark (&:is(.dark *));
 
@@ -127,6 +132,20 @@ These serve as the fallback; there is no separate default.css file. */
   --sidebar-ring: oklch(0.556 0 0);
 }
 
+@font-face {
+  font-family: "LXGW WenKai Mono Medium";
+  src: local("LXGW WenKai Mono Medium"), local("LXGWWenKaiMono-Medium"), local("霞鹜文楷等宽 Medium");
+  font-weight: 500;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "LXGW Bright GB Light";
+  src: local("LXGW Bright GB Light"), local("LXGW-Bright-GB-Light");
+  font-weight: 300;
+  font-display: swap;
+}
+
 @layer base {
   * {
     @apply border-border outline-ring/50;
@@ -191,6 +210,22 @@ These serve as the fallback; there is no separate default.css file. */
   }
   html[data-font="geist"] body {
     --font-sans: var(--font-geist);
+  }
+  html[data-font="lxgwWenKaiMonoMedium"] body {
+    --font-sans: "LXGW WenKai Mono Medium", var(--font-geist-mono), "Microsoft YaHei", monospace;
+    font-weight: 500;
+  }
+  html[data-font="lxgwBrightGBLight"] body {
+    --font-sans: "LXGW Bright GB Light", "Microsoft YaHei", sans-serif;
+    font-weight: 300;
+  }
+  html[data-font="geistPixelGrid"] body {
+    --font-sans: var(--font-geist-pixel-grid), "LXGW WenKai Mono Medium", "Microsoft YaHei", sans-serif;
+  }
+  html:is([data-font="lxgwWenKaiMonoMedium"], [data-font="lxgwBrightGBLight"], [data-font="geistPixelGrid"]) body {
+    --font-mono: var(--font-sans);
+    --default-mono-font-family: var(--font-mono);
+    font-synthesis-weight: none;
   }
   html[data-font="raleway"] body {
     --font-sans: var(--font-raleway);

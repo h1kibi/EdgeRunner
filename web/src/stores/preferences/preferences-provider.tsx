@@ -12,7 +12,8 @@ import {
   SIDEBAR_VARIANT_VALUES,
 } from "@/lib/preferences/layout";
 import { THEME_MODE_VALUES, THEME_PRESET_VALUES } from "@/lib/preferences/theme";
-import { applyThemeMode, subscribeToSystemTheme } from "@/lib/preferences/theme-utils";
+import { applyThemeMode, applyThemePreset, subscribeToSystemTheme } from "@/lib/preferences/theme-utils";
+import { readProfilePreset, subscribeProfile } from "@/lib/preview-profiles";
 
 import { createPreferencesStore, type PreferencesState } from "./preferences-store";
 
@@ -79,6 +80,12 @@ export const PreferencesStoreProvider = ({
       ...domState,
       isSynced: true,
     }));
+
+    return subscribeProfile(() => {
+      const preset = readProfilePreset();
+      applyThemePreset(preset);
+      store.getState().setThemePreset(preset);
+    });
   }, [store]);
 
   useEffect(() => {

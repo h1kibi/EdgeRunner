@@ -28,13 +28,20 @@ if (!fs.existsSync(presetDir)) {
 
 const outputPath = path.resolve(__dirname, "../lib/preferences/theme.ts");
 
-const files = fs.readdirSync(presetDir).filter((file) => file.endsWith(".css"));
+const files = fs.readdirSync(presetDir).filter((file) => file.endsWith(".css") && file !== "cyberpunk.css");
 
 if (files.length === 0) {
   console.warn("⚠️ No preset CSS files found. Only default preset will be included.");
 }
 
-const presets = files.map((file) => {
+type Preset = {
+  label: string;
+  value: string;
+  primary: { light: string; dark: string };
+  swatches?: string[];
+};
+
+const presets = files.map<Preset>((file) => {
   const filePath = path.join(presetDir, file);
   const content = fs.readFileSync(filePath, "utf8");
 
@@ -88,7 +95,39 @@ const defaultPrimary = {
   dark: defaultDarkPrimaryMatch?.[1]?.trim() ?? "",
 };
 
-presets.unshift({ label: "Default", value: "default", primary: defaultPrimary });
+presets.unshift(
+  {
+    label: "A · 来生",
+    value: "nc-afterlife",
+    primary: { light: "#875000", dark: "#fcee0a" },
+    swatches: ["#fcee0a", "#ffc157", "#ff9339"],
+  },
+  {
+    label: "B · 边缘行者",
+    value: "nc-edge",
+    primary: { light: "#00616b", dark: "#fcee0a" },
+    swatches: ["#fcee0a", "#00e6ed", "#ff435d"],
+  },
+  {
+    label: "C · 月球",
+    value: "nc-moon",
+    primary: { light: "#344e89", dark: "#e4edf8" },
+    swatches: ["#e4edf8", "#b5dbe8", "#d797ca"],
+  },
+  {
+    label: "D · 无悔",
+    value: "nc-rebecca",
+    primary: { light: "#3c6709", dark: "#bbff65" },
+    swatches: ["#bbff65", "#f46db8", "#683298"],
+  },
+  { label: "Default", value: "default", primary: defaultPrimary },
+  {
+    label: "霓虹夜城",
+    value: "cyberpunk",
+    primary: { light: "#314600", dark: "#f1fa4f" },
+    swatches: ["#f1fa4f", "#5ee7f4", "#ff657e"],
+  },
+);
 
 const generatedBlock = `// --- generated:themePresets:start ---
 

@@ -19,6 +19,7 @@ import {
 import { toast } from "sonner";
 
 import { AssetDslSearch } from "@/components/asset-dsl-search";
+import { PanelTitle } from "@/components/panel-title";
 import { ScopeTextEditor } from "@/components/scope-text-editor";
 import {
   AlertDialog,
@@ -316,7 +317,7 @@ export default function AssetsPage() {
     <div className="flex h-[calc(100vh-6rem)] min-h-0 flex-col gap-4">
       <div className="flex items-center justify-between gap-4">
         <div>
-          <h1 className="font-semibold text-xl tracking-tight">资产</h1>
+          <PanelTitle module="assets" />
         </div>
         <div className="flex items-center gap-3">
           <span className="text-muted-foreground text-sm">

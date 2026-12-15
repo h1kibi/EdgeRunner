@@ -7,11 +7,13 @@
  * preventing layout or theme flicker and keeping RootLayout fully static.
  */
 import { PREFERENCE_DEFAULTS, PREFERENCE_PERSISTENCE } from "@/lib/preferences/preferences-config";
+import { THEME_PRESET_VALUES } from "@/lib/preferences/theme";
+import { defaultProfile, previewProfiles, profileStorageKey } from "@/lib/preview-profiles";
 
 export function ThemeBootScript() {
+  const themes = previewProfiles.map(({ id, themeKey, preset }) => ({ id, themeKey, preset }));
   const persistence = JSON.stringify({
     theme_mode: PREFERENCE_PERSISTENCE.theme_mode,
-    theme_preset: PREFERENCE_PERSISTENCE.theme_preset,
     font: PREFERENCE_PERSISTENCE.font,
     content_layout: PREFERENCE_PERSISTENCE.content_layout,
     navbar_style: PREFERENCE_PERSISTENCE.navbar_style,
@@ -71,7 +73,10 @@ export function ThemeBootScript() {
         }
 
         var rawMode = readPreference("theme_mode", DEFAULTS.theme_mode);
-        var rawPreset = readPreference("theme_preset", DEFAULTS.theme_preset);
+        var profileId = sessionStorage.getItem(${JSON.stringify(profileStorageKey)}) || ${JSON.stringify(defaultProfile.id)};
+        var profile = ${JSON.stringify(themes)}.find(function (p) { return p.id === profileId; });
+        var saved = profile && readCookie(profile.themeKey);
+        var preset = ${JSON.stringify(THEME_PRESET_VALUES)}.includes(saved) ? saved : (profile ? profile.preset : DEFAULTS.theme_preset);
         var rawFont = readPreference("font", DEFAULTS.font);
         var rawContentLayout = readPreference("content_layout", DEFAULTS.content_layout);
         var rawNavbarStyle = readPreference("navbar_style", DEFAULTS.navbar_style);
@@ -84,7 +89,6 @@ export function ThemeBootScript() {
           mode === "system" && window.matchMedia
             ? (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light")
             : mode;
-        var preset = rawPreset || DEFAULTS.theme_preset;
         var font = rawFont || DEFAULTS.font;
         var contentLayout = rawContentLayout || DEFAULTS.content_layout;
         var navbarStyle = rawNavbarStyle || DEFAULTS.navbar_style;
