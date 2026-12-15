@@ -1,5 +1,3 @@
-// TEMPORARY: offline build fallback — uses local Geist fonts instead of Google Fonts.
-// Restore registry.ts.bak after build.
 import localFont from "next/font/local";
 
 import { GeistPixelSquare } from "geist/font/pixel";
@@ -68,6 +66,13 @@ const geistMono = localFont({
   src: "../../../node_modules/geist/dist/fonts/geist-mono/GeistMono-Variable.woff2",
   variable: "--font-geist-mono",
 });
+const geistPixelGrid = localFont({
+  src: "../../../node_modules/geist/dist/fonts/geist-pixel/GeistPixel-Grid.woff2",
+  variable: "--font-geist-pixel-grid",
+  weight: "400",
+  adjustFontFallback: false,
+  preload: false,
+});
 const jetBrainsMono = localFont({
   src: "../../../node_modules/geist/dist/fonts/geist-mono/GeistMono-Variable.woff2",
   variable: "--font-jetbrains-mono",
@@ -75,6 +80,9 @@ const jetBrainsMono = localFont({
 
 export const fontRegistry = {
   geist: { label: "Geist", font: geist },
+  lxgwWenKaiMonoMedium: { label: "霞鹜文楷等宽 Medium" },
+  lxgwBrightGBLight: { label: "LXGW Bright GB Light" },
+  geistPixelGrid: { label: "Geist Pixel Grid · 文楷等宽", font: geistPixelGrid },
   inter: { label: "Inter", font: inter },
   notoSans: { label: "Noto Sans", font: notoSans },
   nunitoSans: { label: "Nunito Sans", font: nunitoSans },
@@ -96,14 +104,11 @@ export const fontRegistry = {
 
 export type FontKey = keyof typeof fontRegistry;
 
-export const fontVars = (Object.values(fontRegistry) as Array<(typeof fontRegistry)[FontKey]>)
-  .map((f) => f.font.variable)
+export const fontVars = Object.values(fontRegistry)
+  .flatMap((entry) => ("font" in entry ? [entry.font.variable] : []))
   .join(" ");
 
-export const fontOptions = (
-  Object.entries(fontRegistry) as [FontKey, { label: string; font: { variable: string } }][]
-).map(([key, f]) => ({
+export const fontOptions = (Object.keys(fontRegistry) as FontKey[]).map((key) => ({
   key,
-  label: f.label,
-  variable: f.font.variable,
+  label: fontRegistry[key].label,
 }));

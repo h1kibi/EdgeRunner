@@ -1,0 +1,646 @@
+html[data-visual-preview] {
+  --cockpit-primary: #fcee0a;
+  --cockpit-accent: #00e6ed;
+  --cockpit-detail: #ff435d;
+  --cockpit-text: #e0ecff;
+  --cockpit-ink: #071321;
+  --cockpit-shape: polygon(0 0, calc(100% - 8px) 0, 100% 8px, 100% 100%, 6px 100%, 0 calc(100% - 6px));
+  --cockpit-idle: linear-gradient(100deg, #63e3ff1c 2.45rem, #6bacf009 2.5rem, transparent 88%);
+  --cockpit-hover: linear-gradient(100deg, #40def355 2.45rem, #40def32b 2.5rem, #40def30d);
+  --cockpit-active: linear-gradient(100deg, #dacd10 2.45rem, var(--cockpit-primary) 2.5rem);
+  --cockpit-mark: repeating-linear-gradient(90deg, currentColor 0 3px, transparent 3px 5px);
+  --cockpit-mark-transform: skewX(-25deg);
+  --cockpit-wordmark: skewX(-10deg);
+  --cockpit-divider: linear-gradient(90deg, var(--cockpit-accent) 0 12%, transparent 12% 14%, var(--cockpit-rule) 14%);
+  --cockpit-rule: color-mix(in srgb, var(--cockpit-accent) 29%, transparent);
+  --cockpit-icon: color-mix(in srgb, var(--cockpit-accent) 40%, var(--cockpit-text));
+}
+
+html[data-visual-preview][data-theme-preset="nc-afterlife"] {
+  --cockpit-accent: #ffc157;
+  --cockpit-detail: #ff9339;
+  --cockpit-text: #fff5d9;
+  --cockpit-ink: #1e1304;
+  --cockpit-dark: #110f0b;
+  --cockpit-glow: #714415;
+  --cockpit-mesh-glow: #8b4e15;
+  --cockpit-shape: inset(0 round 2px);
+  --cockpit-idle: linear-gradient(90deg, #f5ac2514 2.45rem, #f1bc4944 2.45rem calc(2.45rem + 1px), transparent 0);
+  --cockpit-hover:
+    linear-gradient(#f5ba4559, #f5ba4559) left top / 100% 1px no-repeat,
+    linear-gradient(#f5ba4559, #f5ba4559) left bottom / 100% 1px no-repeat,
+    linear-gradient(90deg, #ffb90038, #f6af1112);
+  --cockpit-active:
+    linear-gradient(90deg, transparent 2.45rem, #55320257 2.45rem calc(2.45rem + 1px), transparent 0),
+    linear-gradient(110deg, #ffba39, var(--cockpit-primary) 46%, #f8ac29);
+  --cockpit-wordmark: skewX(-4deg);
+  --cockpit-divider: linear-gradient(
+    90deg,
+    var(--cockpit-rule) 41%,
+    var(--cockpit-accent) 41% 59%,
+    var(--cockpit-rule) 59%
+  );
+  --masthead-stripe:
+    linear-gradient(90deg, currentColor 0 65%, transparent 65%) left / 100% 1px no-repeat,
+    repeating-linear-gradient(115deg, currentColor 0 3px, transparent 3px 6px) right / 18px 100% no-repeat;
+}
+
+html[data-visual-preview][data-theme-preset="nc-edge"] {
+  --cockpit-dark: #050e18;
+  --cockpit-glow: #005574;
+  --cockpit-mesh-glow: #0d6974;
+  --cockpit-shape: polygon(8px 0, 100% 0, calc(100% - 6px) 65%, 100% 65%, calc(100% - 8px) 100%, 0 100%, 0 8px);
+  --cockpit-idle: linear-gradient(107deg, #00e6ed1d 2.45rem, #00e6ed08 2.5rem, transparent 80%);
+  --cockpit-hover: linear-gradient(107deg, #00e6ed9c 0.24rem, #00e6ed45 0.28rem 2.45rem, #00e6ed26 2.5rem, transparent);
+  --cockpit-active:
+    linear-gradient(90deg, var(--cockpit-accent) 25%, transparent 25%) bottom / 100% 3px no-repeat,
+    linear-gradient(90deg, transparent 84%, var(--cockpit-detail) 84%) top / 100% 3px no-repeat,
+    linear-gradient(107deg, #e3d70c 2.45rem, var(--cockpit-primary) 2.5rem);
+  --cockpit-mark:
+    linear-gradient(currentColor, currentColor) right top / 100% 2px no-repeat,
+    linear-gradient(currentColor, currentColor) right center / 72% 2px no-repeat,
+    linear-gradient(currentColor, currentColor) right bottom / 44% 2px no-repeat;
+  --cockpit-divider: linear-gradient(
+    90deg,
+    #00e6ed 0 17%,
+    transparent 17% 19%,
+    var(--cockpit-rule) 19% 92%,
+    #ff435d 92%
+  );
+  --masthead-shape: polygon(6px 0, 100% 0, 100% calc(100% - 6px), calc(100% - 6px) 100%, 0 100%, 0 6px);
+}
+
+html[data-visual-preview][data-theme-preset="nc-moon"] {
+  --cockpit-primary: #e4edf8;
+  --cockpit-accent: #b5dbe8;
+  --cockpit-detail: #d797ca;
+  --cockpit-text: #e4edf8;
+  --cockpit-ink: #11203a;
+  --cockpit-dark: #0b1223;
+  --cockpit-glow: #3d668f;
+  --cockpit-mesh-glow: #725983;
+  --cockpit-shape: inset(0 round 100px);
+  --cockpit-idle: radial-gradient(circle at 1.3rem 50%, #b5dbe818 0.92rem, transparent 0.98rem);
+  --cockpit-hover: linear-gradient(95deg, #b5dbe841, #b5dbe817 62%, #d797ca36);
+  --cockpit-active:
+    radial-gradient(circle at calc(100% - 1.55rem) 50%, #ffffff 5px, transparent 5.5px),
+    radial-gradient(circle at calc(100% - 1.55rem) 50%, transparent 29px, #7996bd70 30px, transparent 31px),
+    radial-gradient(circle at calc(100% - 1.55rem) 50%, transparent 43px, #7996bd5e 44px, transparent 45px),
+    linear-gradient(110deg, var(--cockpit-primary), var(--cockpit-accent) 75%, #e8c6e5);
+  --cockpit-mark: radial-gradient(circle, currentColor 2px, transparent 2.5px);
+  --cockpit-mark-transform: rotate(-29deg);
+  --cockpit-wordmark: none;
+  --cockpit-divider: linear-gradient(
+    90deg,
+    transparent,
+    var(--cockpit-accent) 48%,
+    var(--cockpit-detail) 71%,
+    transparent
+  );
+  --cockpit-badge: inset(0 round 1rem);
+  --masthead-radius: 2rem;
+  --masthead-stripe:
+    radial-gradient(circle, currentColor 2px, transparent 2.5px),
+    linear-gradient(90deg, transparent, currentColor, transparent) center / 100% 1px no-repeat;
+}
+
+html[data-visual-preview][data-theme-preset="nc-rebecca"] {
+  --cockpit-primary: #bbff65;
+  --cockpit-accent: #f46db8;
+  --cockpit-detail: #f46db8;
+  --cockpit-text: #fff0fa;
+  --cockpit-ink: #1d0820;
+  --cockpit-dark: #140a1e;
+  --cockpit-glow: #6a2357;
+  --cockpit-mesh-glow: #683298;
+  --cockpit-shape: polygon(0 0, calc(100% - 14px) 0, 100% 14px, 100% 100%, 12px 100%, 0 calc(100% - 12px));
+  --cockpit-idle: linear-gradient(73deg, #f46db823 2.45rem, transparent 2.5rem);
+  --cockpit-hover: linear-gradient(73deg, #f46db884 2.45rem, #f46db82a 2.5rem 90%, #f46db88c 90%);
+  --cockpit-active: linear-gradient(
+    73deg,
+    var(--cockpit-accent) 2.45rem,
+    var(--cockpit-primary) 2.5rem 94%,
+    #f46db8 94%
+  );
+  --cockpit-mark:
+    linear-gradient(45deg, transparent 40%, currentColor 42% 58%, transparent 60%),
+    linear-gradient(-45deg, transparent 40%, currentColor 42% 58%, transparent 60%);
+  --cockpit-mark-transform: rotate(-9deg);
+  --cockpit-divider: linear-gradient(90deg, #bbff65 12%, var(--cockpit-rule) 12% 90%, #f46db8 90%);
+  --masthead-shape: polygon(0 0, calc(100% - 9px) 0, 100% 9px, 100% 100%, 9px 100%, 0 calc(100% - 9px));
+  --masthead-stripe:
+    linear-gradient(90deg, currentColor 0 66%, transparent 66%) left / 100% 2px no-repeat,
+    linear-gradient(90deg, transparent 74%, var(--primary) 74%) left / 100% 2px no-repeat;
+}
+
+html[data-visual-preview] [data-slot="sidebar"] {
+  --sidebar: var(--cockpit-base);
+  --sidebar-foreground: var(--cockpit-text);
+  --sidebar-primary: var(--cockpit-primary);
+  --sidebar-primary-foreground: var(--cockpit-ink);
+  --sidebar-accent: color-mix(in srgb, var(--cockpit-accent) 11%, transparent);
+  --sidebar-accent-foreground: #fff;
+  --sidebar-border: var(--cockpit-rule);
+  --sidebar-ring: var(--cockpit-accent);
+  --muted-foreground: var(--cockpit-icon);
+}
+
+html[data-visual-preview] :is([data-slot="sidebar"], [data-sidebar-pattern-preview]) {
+  --cockpit-base: var(--edgerunner-sidebar-base-color, var(--cockpit-dark, #0b1526));
+  --cockpit-strength: var(--edgerunner-sidebar-gradient-strength, 0.45);
+  --cockpit-glow-color: var(--edgerunner-sidebar-glow-color, var(--cockpit-glow, #1c619e));
+  --cockpit-line-color: var(--edgerunner-sidebar-grid-color, var(--cockpit-accent));
+  --cockpit-wash: color-mix(in srgb, var(--cockpit-glow-color) calc(55% * var(--cockpit-strength)), transparent);
+  --cockpit-grid: color-mix(in srgb, var(--cockpit-line-color) calc(18% * var(--cockpit-strength)), transparent);
+  --cockpit-wallpaper:
+    radial-gradient(ellipse at 0 0, var(--cockpit-wash), transparent 58%),
+    repeating-linear-gradient(135deg, transparent 0 89px, var(--cockpit-grid) 89px 90px, transparent 90px 98px),
+    repeating-linear-gradient(90deg, transparent 0 39px, var(--cockpit-grid) 39px 40px);
+}
+
+html[data-visual-preview][data-sidebar-wallpaper="mesh"] [data-slot="sidebar"],
+html[data-visual-preview] [data-sidebar-pattern-preview="mesh"] {
+  --cockpit-base: var(--edgerunner-sidebar-base-color, var(--cockpit-dark, #171127));
+  --cockpit-glow-color: var(--edgerunner-sidebar-glow-color, var(--cockpit-mesh-glow, #7840a2));
+  --cockpit-line-color: var(--edgerunner-sidebar-grid-color, var(--cockpit-detail));
+  --cockpit-wash: color-mix(in srgb, var(--cockpit-glow-color) calc(59% * var(--cockpit-strength)), transparent);
+  --cockpit-grid: color-mix(in srgb, var(--cockpit-line-color) calc(22% * var(--cockpit-strength)), transparent);
+  --cockpit-wallpaper:
+    radial-gradient(ellipse at 100% 33%, var(--cockpit-wash), transparent 67%),
+    repeating-linear-gradient(90deg, transparent 0 23px, var(--cockpit-grid) 23px 24px),
+    repeating-linear-gradient(0deg, transparent 0 23px, var(--cockpit-grid) 23px 24px);
+}
+
+html[data-visual-preview] [data-sidebar-pattern-preview] {
+  --edgerunner-sidebar-base-color: initial;
+  --edgerunner-sidebar-glow-color: initial;
+  --edgerunner-sidebar-grid-color: initial;
+  --cockpit-strength: 0.78;
+  background-color: var(--cockpit-base);
+  background-image: var(--cockpit-wallpaper);
+  background-position: 0 0;
+  background-size: auto;
+}
+
+.artex-sidebar-palette__modes,
+.artex-sidebar-palette__colors {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.42rem;
+}
+
+.artex-sidebar-palette__modes button {
+  padding: 0.3rem 0.42rem;
+  border: 1px solid var(--art-control-border, var(--border));
+  border-radius: 0.38rem;
+  text-align: center;
+}
+
+.artex-sidebar-palette__modes button:is(:hover, [aria-pressed="true"]) {
+  border-color: var(--art-control-accent, var(--ring));
+  background: color-mix(in srgb, var(--art-control-accent, var(--ring)) 12%, transparent);
+}
+
+.artex-sidebar-palette__colors {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.artex-sidebar-palette__colors label {
+  display: grid;
+  gap: 0.27rem;
+  color: var(--art-control-muted, var(--muted-foreground));
+}
+
+.artex-sidebar-palette__colors input {
+  width: 100%;
+  height: 1.52rem;
+  padding: 0.1rem;
+  border: 1px solid var(--art-control-border, var(--border));
+  border-radius: 0.35rem;
+  background: transparent;
+  cursor: pointer;
+}
+
+.artex-sidebar-palette__colors input::-webkit-color-swatch-wrapper {
+  padding: 0;
+}
+
+.artex-sidebar-palette__colors input::-webkit-color-swatch {
+  border: 0;
+  border-radius: 0.2rem;
+}
+
+.artex-sidebar-palette__colors input::-moz-color-swatch {
+  border: 0;
+  border-radius: 0.2rem;
+}
+
+html[data-visual-preview] [data-slot="sidebar-container"] {
+  border-color: var(--sidebar-border);
+  background: transparent;
+}
+
+html[data-visual-preview] :is([data-slot="sidebar-inner"], [data-slot="sidebar"]:not([data-variant], [data-mobile])) {
+  position: relative;
+}
+
+html[data-visual-preview] :is([data-slot="sidebar-inner"], [data-slot="sidebar"]:not([data-variant])) {
+  isolation: isolate;
+  border-color: var(--sidebar-border);
+  background: transparent;
+  color: var(--sidebar-foreground);
+}
+
+/* Tint the single wallpaper layer, without fading the menu or painting its container. */
+html[data-visual-preview] :is([data-slot="sidebar-inner"], [data-slot="sidebar"]:not([data-variant]))::before {
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  border-radius: inherit;
+  background-color: var(--cockpit-base);
+  background-image: var(--cockpit-wallpaper);
+  opacity: var(--edgerunner-sidebar-opacity, 86%);
+  pointer-events: none;
+  content: "";
+}
+
+html[data-visual-preview] [data-slot="sheet-overlay"]:has(+ [data-slot="sidebar"][data-mobile="true"]) {
+  background: transparent;
+  backdrop-filter: none;
+}
+
+html[data-visual-preview] [data-slot="sidebar-inner"] {
+  border-radius: 2px;
+}
+
+html[data-visual-preview][data-theme-preset="nc-moon"] [data-slot="sidebar-inner"] {
+  border-radius: 1rem;
+}
+
+html[data-visual-preview] :is([data-slot="sidebar-header"], [data-slot="sidebar-footer"]) {
+  position: relative;
+  flex: none;
+  text-shadow: 0 1px 4px #030b17;
+}
+
+html[data-visual-preview] :is([data-slot="sidebar-header"], [data-slot="sidebar-footer"])::before {
+  position: absolute;
+  inset-inline: 0.65rem;
+  bottom: 0;
+  height: 1px;
+  background: var(--cockpit-divider);
+  content: "";
+}
+
+html[data-visual-preview] [data-slot="sidebar-footer"]::before {
+  top: 0;
+  bottom: auto;
+  transform: scaleX(-1);
+}
+
+html[data-visual-preview] :is([data-slot="sidebar-header"], [data-slot="sidebar-footer"]) [data-sidebar="menu-button"] {
+  gap: 0.75rem;
+  border-radius: 2px;
+  cursor: pointer;
+}
+
+html[data-visual-preview] [data-slot="sidebar-header"] img {
+  width: 2.75rem;
+  height: 2.75rem;
+  border-radius: 0;
+  background: #000;
+  box-shadow: none;
+  object-fit: contain;
+  object-position: center;
+}
+
+html[data-visual-preview] [data-slot="sidebar-header"] a > span {
+  padding-inline: 0.12em;
+  font-size: 1.3rem;
+  font-weight: 850;
+  letter-spacing: -0.04em;
+  color: var(--cockpit-primary);
+  transform: var(--cockpit-wordmark);
+}
+
+html[data-visual-preview][data-theme-preset="nc-moon"] [data-slot="sidebar-header"] a > span {
+  font-weight: 550;
+  letter-spacing: 0.025em;
+}
+
+html[data-visual-preview] [data-slot="sidebar-footer"] [data-account-avatar] {
+  width: 2.35rem;
+  height: 2.35rem;
+}
+
+html[data-visual-preview] [data-slot="sidebar-footer"] [data-account-avatar] + span {
+  font-size: 1rem;
+  letter-spacing: 0.025em;
+}
+
+html[data-visual-preview] [data-slot="sidebar-footer"] svg {
+  color: var(--cockpit-accent);
+}
+
+html[data-visual-preview] [data-slot="sidebar-content"] {
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-color: var(--cockpit-rule) transparent;
+}
+
+html[data-visual-preview] [data-slot="sidebar-content"] [data-nav-group] {
+  padding: 0.3rem 0.65rem;
+}
+
+html[data-visual-preview] [data-nav-group] [data-slot="sidebar-group-label"] {
+  gap: 0.55rem;
+  height: 1.85rem;
+  padding-inline: 0.35rem;
+  color: var(--cockpit-icon);
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.16em;
+  text-shadow:
+    0 1px 3px #050b19,
+    0 -1px 3px #050b19;
+}
+
+html[data-visual-preview] [data-nav-group] [data-slot="sidebar-group-label"]::before,
+html[data-visual-preview] [data-nav-item][aria-current="page"]:not(:has(+ [data-slot="sidebar-menu-badge"]))::after {
+  flex: none;
+  width: 13px;
+  height: 0.62rem;
+  background: var(--cockpit-mark);
+  transform: var(--cockpit-mark-transform);
+  content: "";
+}
+
+html[data-visual-preview] [data-nav-group] [data-slot="sidebar-group-label"]::before {
+  color: var(--cockpit-detail);
+}
+
+html[data-visual-preview] [data-nav-item][aria-current="page"]::after {
+  margin: 0 0.45rem 0 auto;
+}
+
+html[data-visual-preview][data-theme-preset="nc-moon"] [data-slot="sidebar-group-label"]::before,
+html[data-visual-preview][data-theme-preset="nc-moon"] [data-nav-item][aria-current="page"]::after {
+  width: 18px;
+  height: 9px;
+  border: 1px solid;
+  border-radius: 50%;
+}
+
+html[data-visual-preview][data-theme-preset="nc-moon"] [data-nav-item][aria-current="page"]::after {
+  background: transparent;
+  margin-right: 0.3rem;
+}
+
+html[data-visual-preview] [data-nav-group] [data-slot="sidebar-group-label"]::after {
+  flex: 1;
+  height: 1px;
+  background: linear-gradient(90deg, var(--sidebar-border), transparent);
+  content: "";
+}
+
+html[data-visual-preview] [data-nav-group] :is([data-slot="sidebar-menu"], [data-slot="sidebar-menu-sub"]) {
+  gap: 2px;
+}
+
+html[data-visual-preview] [data-nav-item] {
+  --sidebar-glyph-accent: var(--cockpit-accent);
+  --cockpit-fill: var(--cockpit-idle);
+  position: relative;
+  isolation: isolate;
+  gap: 1rem;
+  height: clamp(2rem, 3.45svh, 2.6rem);
+  padding: 0 0.7rem;
+  border-radius: 0;
+  background: transparent;
+  color: var(--sidebar-foreground);
+  font-size: 0.875rem;
+  font-weight: 500;
+  letter-spacing: 0.045em;
+  text-shadow:
+    0 1px 3px #050b19,
+    0 0 5px #050b19;
+  cursor: pointer;
+}
+
+html[data-visual-preview] [data-nav-item]::before {
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  background: var(--cockpit-fill);
+  clip-path: var(--cockpit-shape);
+  opacity: var(--edgerunner-sidebar-opacity, 86%);
+  pointer-events: none;
+  content: "";
+}
+
+html[data-visual-preview] [data-nav-item] > [data-nav-glyph] {
+  width: 1.22rem;
+  height: 1.22rem;
+  color: var(--cockpit-icon);
+  filter: drop-shadow(0 1px 2px #030712);
+}
+
+html[data-visual-preview][data-theme-preset="nc-moon"] [data-nav-item][data-active="false"] {
+  --sidebar-glyph-accent: var(--cockpit-detail);
+  font-weight: 400;
+}
+
+html[data-visual-preview][data-theme-preset="nc-rebecca"] [data-nav-item][data-active="false"] {
+  --sidebar-glyph-accent: var(--cockpit-primary);
+  font-weight: 650;
+}
+
+html[data-visual-preview] [data-nav-item][data-nav-level="child"] {
+  height: 1.95rem;
+}
+
+html[data-visual-preview] [data-nav-item]:is(:hover, [data-state="open"]) {
+  --cockpit-fill: var(--cockpit-hover);
+  color: #fff;
+}
+
+html[data-visual-preview] [data-nav-item]:is(:hover, [data-state="open"]) > [data-nav-glyph] {
+  color: var(--cockpit-accent);
+}
+
+html[data-visual-preview] [data-nav-item][data-active="true"] {
+  --cockpit-fill: var(--cockpit-active);
+  --sidebar-glyph-accent: currentColor;
+  color: var(--sidebar-primary-foreground);
+  font-weight: 750;
+  text-shadow: none;
+}
+
+html[data-visual-preview] [data-nav-item][data-active="true"]::before {
+  opacity: 1;
+}
+
+html[data-visual-preview] [data-nav-item][data-active="true"] > [data-nav-glyph] {
+  color: inherit;
+  filter: none;
+  stroke-width: 2px;
+}
+
+html[data-visual-preview] [data-nav-item="approvals"] + [data-slot="sidebar-menu-badge"] {
+  top: 50%;
+  right: 0.7rem;
+  min-width: 1.3rem;
+  height: 1.1rem;
+  border-radius: 0;
+  background: var(--cockpit-detail);
+  box-shadow: none;
+  color: var(--cockpit-ink);
+  font-size: 0.7rem;
+  font-weight: 750;
+  clip-path: var(--cockpit-badge, polygon(0 0, 100% 0, 100% 100%, 4px 100%, 0 calc(100% - 4px)));
+  transform: translateY(-50%);
+}
+
+html[data-visual-preview] [data-nav-item]:focus-visible {
+  outline: 2px solid var(--cockpit-accent);
+  outline-offset: -2px;
+}
+
+html[data-visual-preview] [data-nav-item][data-active="true"]:focus-visible {
+  outline-color: currentColor;
+  outline-offset: -4px;
+}
+
+html[data-visual-preview] [data-slot="sidebar"][data-collapsible="icon"] [data-nav-group] {
+  align-items: center;
+  padding: 0.5rem 0.3rem;
+}
+
+html[data-visual-preview] [data-collapsible="icon"] [data-slot="sidebar-group-label"],
+html[data-visual-preview] [data-slot="sidebar"][data-collapsible="icon"] [data-nav-item][aria-current]::after {
+  display: none;
+}
+
+html[data-visual-preview] [data-collapsible="icon"] [data-slot="sidebar-header"] img,
+html[data-visual-preview] [data-collapsible="icon"] [data-slot="sidebar-footer"] [data-account-avatar] {
+  width: 2rem;
+  height: 2rem;
+}
+
+html[data-visual-preview] [data-slot="sidebar"][data-collapsible="icon"] [data-nav-item] {
+  justify-content: center;
+  gap: 0;
+  margin-inline: auto;
+}
+
+html[data-visual-preview] [data-slot="sidebar"][data-collapsible="icon"] [data-nav-item][data-active="true"]::before {
+  background: var(--cockpit-primary);
+}
+
+html[data-visual-preview] [data-slot="sidebar"][data-collapsible="icon"] [data-nav-item] > span {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+html[data-visual-preview] [data-collapsible="icon"] [data-nav-item] > span:first-child:not(:last-child) {
+  position: static;
+  width: 1rem;
+  height: 1rem;
+  clip-path: none;
+}
+
+html[data-visual-preview] [data-slot="sidebar"][data-mobile="true"] [data-nav-item] {
+  min-height: 2.75rem;
+}
+
+html[data-visual-preview] [data-nav-flyout] {
+  --sidebar-glyph-accent: var(--cockpit-accent);
+  border: 1px solid var(--cockpit-rule);
+  border-radius: 2px;
+  background: var(--cockpit-dark, #101f35);
+  color: var(--cockpit-text);
+}
+
+html[data-visual-preview] [data-nav-flyout] [data-slot="dropdown-menu-item"]:is(:focus, [aria-current="page"]) {
+  background: var(--cockpit-hover);
+  color: var(--cockpit-primary);
+}
+
+html[data-visual-preview] [data-preview-masthead] {
+  --masthead-button-size: 2.15rem;
+  --masthead-accent: color-mix(in srgb, var(--ring) 75%, var(--wallpaper-text));
+  --masthead-outline: color-mix(in srgb, var(--masthead-accent) 46%, transparent);
+}
+
+html[data-visual-preview] [data-preview-masthead] > div {
+  position: relative;
+  height: 100%;
+}
+
+html[data-visual-preview] [data-preview-masthead] > div::after {
+  position: absolute;
+  bottom: -3px;
+  left: 1rem;
+  width: clamp(3rem, 7vw, 6.5rem);
+  height: 6px;
+  color: var(--masthead-accent);
+  background: var(
+    --masthead-stripe,
+    linear-gradient(90deg, currentColor 62%, transparent 62% 67%, var(--primary) 67%) center /
+    100% 2px no-repeat
+  );
+  pointer-events: none;
+  content: "";
+}
+
+html[data-visual-preview]
+  [data-preview-masthead]
+  :is([data-account-avatar], [data-size="icon"], [data-slot="sidebar-trigger"]) {
+  width: var(--masthead-button-size);
+  height: var(--masthead-button-size);
+}
+
+html[data-visual-preview] [data-preview-masthead] button:is([data-size="icon"], [data-slot="sidebar-trigger"]) {
+  border: 1px solid var(--masthead-outline);
+  border-radius: var(--masthead-radius, 2px);
+  background: var(--wallpaper-surface);
+  box-shadow: none;
+  clip-path: var(--masthead-shape, none);
+  color: var(--masthead-accent);
+  cursor: pointer;
+}
+
+html[data-visual-preview]
+  [data-preview-masthead]
+  button:is([data-size="icon"], [data-slot="sidebar-trigger"]):is(:hover, :focus-visible, [aria-expanded="true"]) {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: var(--primary-foreground);
+}
+
+html[data-visual-preview] [data-preview-masthead] button[data-variant="link"] {
+  gap: 0.55rem;
+  color: var(--wallpaper-text);
+  cursor: pointer;
+}
+
+html[data-visual-preview] [data-preview-masthead] button[data-variant="link"] svg {
+  color: var(--masthead-accent);
+}
+
+html[data-visual-preview] [data-preview-masthead] kbd {
+  border-color: var(--masthead-outline);
+  border-radius: var(--masthead-radius, 2px);
+  background: var(--wallpaper-surface);
+  color: var(--wallpaper-muted);
+}
+
+@media (max-width: 639px) {
+  html[data-visual-preview] [data-preview-masthead] {
+    --masthead-button-size: 2.4rem;
+  }
+}

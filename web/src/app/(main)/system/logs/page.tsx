@@ -2,8 +2,10 @@
 
 import * as React from "react";
 
+import { PanelTitle } from "@/components/panel-title";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { APP_CONFIG } from "@/config/app-config";
 import { sseUrl } from "@/lib/api";
 import { MOCK } from "@/lib/mock/enabled";
 import type { LogLine } from "@/lib/types";
@@ -16,7 +18,7 @@ const MOCK_LOGS: LogLine[] = [
     ts: "2026-07-26T03:55:00Z",
     level: "info",
     tag: "engine",
-    text: "ARTEX v0.1.0 backend listening on :8787 (workers=3)",
+    text: `${APP_CONFIG.name} v0.1.0 backend listening on :8787 (workers=3)`,
   },
   {
     seq: 2,
@@ -179,7 +181,7 @@ export default function LogsPage() {
   return (
     <div className="flex flex-1 flex-col gap-3">
       <div>
-        <h1 className="font-semibold text-xl tracking-tight">系统日志</h1>
+        <PanelTitle module="logs" />
         <p className="text-muted-foreground text-sm">后端实时日志流(planner / worker / 数据库 / 流量 …)</p>
       </div>
       <div className="flex flex-1 flex-col gap-3">

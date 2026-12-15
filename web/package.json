@@ -1,11 +1,14 @@
 {
-  "name": "artex-web",
+  "name": "edgerunner-web",
   "version": "2.2.0",
   "private": true,
   "scripts": {
+    "predev": "node prepare-ui.mjs",
     "dev": "next dev",
+    "prebuild": "node prepare-ui.mjs",
     "build": "next build",
     "build:static": "node -e \"process.env.NEXT_EXPORT='1';require('child_process').execFileSync(process.execPath,[require.resolve('next/dist/bin/next'),'build'],{stdio:'inherit'})\"",
+    "postbuild:static": "node prepare-ui.mjs --static",
     "start": "next start",
     "lint": "biome lint",
     "format": "biome format --write",

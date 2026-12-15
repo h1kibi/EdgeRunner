@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { type ReactElement, useState } from "react";
 
 import { Check, KeyRound, LogOut } from "lucide-react";
 
@@ -12,83 +12,74 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { auth } from "@/lib/auth";
-import { cn, getInitials } from "@/lib/utils";
+import { auth, type CurrentUser } from "@/lib/auth";
+import { MOCK } from "@/lib/mock/enabled";
+import { clearProfile, previewProfiles, selectProfile } from "@/lib/preview-profiles";
+import { getInitials } from "@/lib/utils";
 
 import { ChangePasswordDialog } from "./change-password-dialog";
 
-export function AccountSwitcher({
-  users,
-}: {
-  readonly users: ReadonlyArray<{
-    readonly id: string;
-    readonly name: string;
-    readonly email: string;
-    readonly avatar: string;
-    readonly role: string;
-  }>;
-}) {
-  const [activeUser, setActiveUser] = useState(users[0]);
+export function ProfileAvatar({ user }: { user: CurrentUser }) {
+  return (
+    <Avatar data-account-avatar>
+      <AvatarImage src={user.avatar || undefined} alt={user.name} />
+      <AvatarFallback>{getInitials(user.name)}</AvatarFallback>
+    </Avatar>
+  );
+}
+
+type AccountSwitcherProps = {
+  user: CurrentUser;
+  children?: ReactElement;
+  side?: "bottom" | "right" | "top";
+};
+
+export function AccountSwitcher({ user, children, side = "bottom" }: AccountSwitcherProps) {
   const [pwOpen, setPwOpen] = useState(false);
 
   function handleLogout() {
-    auth.clearToken();
-    window.location.href = "/login";
-  }
-
-  if (!activeUser) {
-    return null;
+    clearProfile();
+    if (!MOCK) auth.clearToken();
+    window.location.replace("/login/");
   }
 
   return (
     <>
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
-          <Avatar className="size-8 rounded-lg">
-            <AvatarImage src={activeUser.avatar || undefined} alt={activeUser.name} />
-            <AvatarFallback>{getInitials(activeUser.name)}</AvatarFallback>
-          </Avatar>
+          {children ?? (
+            <button type="button" aria-label={`切换角色，当前为 ${user.name}`} className="flex cursor-pointer">
+              <ProfileAvatar user={user} />
+            </button>
+          )}
         </DropdownMenuTrigger>
-        <DropdownMenuContent className="min-w-56 space-y-1 rounded-lg" side="bottom" align="end" sideOffset={4}>
-          {users.map((user) => (
+        <DropdownMenuContent side={side} align="end" sideOffset={8} className="min-w-48" data-account-menu>
+          {previewProfiles.map((profile) => (
             <DropdownMenuItem
-              key={user.email}
-              className={cn("p-0", user.id === activeUser.id && "bg-accent/50")}
-              aria-current={user.id === activeUser.id ? "true" : undefined}
-              onClick={() => setActiveUser(user)}
+              key={profile.id}
+              data-switch-profile={profile.name}
+              aria-current={profile.name === user.name}
+              onSelect={() => selectProfile(profile)}
             >
-              <div className="flex w-full items-center gap-2 px-1 py-1.5">
-                <Avatar className="size-9 rounded-lg">
-                  <AvatarImage src={user.avatar || undefined} alt={user.name} />
-                  <AvatarFallback>{getInitials(user.name)}</AvatarFallback>
-                </Avatar>
-                <div className="grid min-w-0 flex-1 text-left text-sm leading-tight">
-                  <span className="truncate font-semibold">{user.name}</span>
-                  <span className="truncate text-xs capitalize">{user.role}</span>
-                </div>
-                <span
-                  className={cn(
-                    "mr-1 flex size-5 items-center justify-center rounded-full text-primary opacity-0",
-                    user.id === activeUser.id && "opacity-100",
-                  )}
-                >
-                  <Check aria-hidden="true" />
-                </span>
-              </div>
+              <ProfileAvatar user={profile} />
+              {profile.name}
+              {profile.name === user.name && <Check className="ml-auto text-primary" aria-hidden />}
             </DropdownMenuItem>
           ))}
+          {!MOCK && (
+            <DropdownMenuItem onSelect={() => setPwOpen(true)}>
+              <KeyRound />
+              修改密码
+            </DropdownMenuItem>
+          )}
           <DropdownMenuSeparator />
-          <DropdownMenuItem onClick={() => setPwOpen(true)}>
-            <KeyRound />
-            修改密码
-          </DropdownMenuItem>
-          <DropdownMenuItem onClick={handleLogout} className="text-destructive focus:text-destructive">
+          <DropdownMenuItem onSelect={handleLogout} className="text-destructive focus:text-destructive">
             <LogOut />
             退出登录
           </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
-      <ChangePasswordDialog open={pwOpen} onOpenChange={setPwOpen} />
+      {!MOCK && <ChangePasswordDialog open={pwOpen} onOpenChange={setPwOpen} />}
     </>
   );
 }

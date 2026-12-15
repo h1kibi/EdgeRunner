@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 730 116" fill="#f1fa4f">
+  <title>Edgerunner</title>
+  <defs>
+    <path id="e" d="M0 0h59L48 15H19v12h32L41 41H19v13h39L47 70H0z"/>
+    <path id="r" fill-rule="evenodd" d="M0 0h50l10 10v24L49 45h-4l18 25H40L23 45h-4v25H0zm19 15v15h19l3-3v-9l-3-3z"/>
+    <path id="n" d="M0 0h20l23 37V0h18v70H42L18 32v38H0z"/>
+  </defs>
+  <g transform="translate(51 17) skewX(-15)">
+    <use href="#e"/>
+    <path transform="translate(61)" fill-rule="evenodd" d="M0 0h47l14 14v41L46 70H0zm19 16v38h16l6-6V21l-5-5z"/>
+    <path transform="translate(129)" d="M13 0h50L52 16H24l-5 5v28l5 5h18V42H30l8-14h23v42H12L0 58V13z"/>
+    <use href="#e" x="197"/>
+    <use href="#r" x="258"/>
+    <path transform="translate(325)" d="M0 0h19v49l5 5h14l5-5V0h19v57L49 70H13L0 57z"/>
+    <use href="#n" x="394"/>
+    <use href="#n" x="462"/>
+    <use href="#e" x="530"/>
+    <use href="#r" x="591"/>
+    <path d="M-38 0H9v8L-6 6zm25 54H7v16h-9zm8 23h128l-8 7zm130 0h317l-116 5-9 9-23-9zm328 0h184l9 7h-84l-8-4zM541-6h115l21-8zm88 64 63 32-55-12z"/>
+    <path fill="#52ebf7" d="M-10 22h22v3h-23zm199-8h27v3h-27zm168 53h52v3h-52zm200-12h26v2h-26zm58-39h50v2h-50zM-6 88h100l-5 4zm472-97h52l-4 3h-51z"/>
+    <path fill="#ff5778" d="M-24 46h58v3h-58zm275 26h40v3h-40zm250-25h63v3h-63zm103 39h60l8 4h-65z"/>
+  </g>
+</svg>

@@ -1,19 +1,33 @@
 <div align="center">
 
-# ARTEX
+# Edgerunner
 
-AI 自主渗透测试系统（Go 后端 + Next.js 前端）
+基于 [ARTEX](https://github.com/Hinln/ARTEX) 二次开发，采用 Edgerunner WebUI。
 
-
-🌐 **在线 Demo**： [https://artex-demo.vercel.app/](https://artex-demo.vercel.app/)
 
 </div>
 
 ---
 
-## 截图预览
+## Edgerunner 界面
 
-> 完整交互见[在线 Demo](https://artex-demo.vercel.app/)。
+登录页默认选中 Lucy。David、Lucy 和 Rebecca 分别保存自己的配色。切换角色会更换头像、显示名和主题，登录仍使用原账户及密码。点击左上角的 Edgerunner 可返回仪表盘。
+
+前端从 `web/uifile` 读取原始素材。`npm run build:static` 在 `web/out` 中生成页面和 `ui-media` 目录。开发模式启动时会生成同样的素材目录。更换文件后需要重新导出或重启开发服务。
+
+| 目录 | 内容 |
+| --- | --- |
+| `background/` | 按目录和文件名排序的桌面壁纸，支持子目录、图片、MP4 和 WebM |
+| `login/` | 登录时随机显示的图片 |
+| `icon/user/` | David、Lucy、Rebecca 的 PNG 头像 |
+| `hacking/cp_web_intro/` | 开场、等待和退出视频 |
+| `hacking/transition/` | 进入仪表盘时播放的转场视频 |
+
+桌面与侧栏可以分别调整透明度和渐变。通过浏览器导入的壁纸仅保存在该浏览器中。标题图标和侧栏标志共用 `web/public/icons/moon-city.png`。
+
+## 上游界面存档
+
+以下截图和[在线演示](https://artex-demo.vercel.app/)源自上游版本。
 
 | 仪表盘（总览 / Token 消耗 / 活动流） | 任务列表 |
 | :---: | :---: |
@@ -49,7 +63,7 @@ AI 自主渗透测试系统（Go 后端 + Next.js 前端）
 ## 审批记录详情
 
 全局「审批记录」、任务内「拦截审批」及对话中的审批卡片均支持展开查看详情。展示结构参考
-[AegisHook 的审批详情组件](https://github.com/RuoJi6/AegisHook/blob/main/web/src/components/CallDetail.vue)，沿用 ARTEX 的组件和主题：
+[AegisHook 的审批详情组件](https://github.com/RuoJi6/AegisHook/blob/main/web/src/components/CallDetail.vue)，沿用 Edgerunner 的组件和主题。
 
 
 ## 资产同步（ScopeSentry）
@@ -58,7 +72,7 @@ AI 自主渗透测试系统（Go 后端 + Next.js 前端）
 
 - 在「**资产同步**」页填 ScopeSentry 的地址与 API Key，接入数据源；
 - 按**项目**或**任务**维度选择要同步的目标与资产类型（域名 / 子域 / IP / 端口 / 站点 / 端点…）；
-- 一键导入并按公司资产范围归并，直接进入 ARTEX 的资产图供 agent 探索使用。
+- 一键导入并按公司资产范围归并，直接进入 Edgerunner 的资产图供 agent 探索使用。
 
 ---
 
@@ -148,7 +162,7 @@ ARTEX_TARGETS=linux/amd64,windows/amd64 ./build.sh --release
 
 页面一键更新固定从 [Hinln/ARTEX Releases](https://github.com/Hinln/ARTEX/releases) 检查和下载版本。克隆或通过 Git 更新源码也使用 `Hinln/ARTEX`；原项目的 Go module 路径保持不变。
 
-这是私有仓库。请为运行 ARTEX 的后端进程设置 `ARTEX_UPDATE_GITHUB_TOKEN`，令牌只需本仓库的 **Contents: read** 权限。令牌由后端用于查询 Release 和下载附件，不发送给浏览器，也不要提交到 Git。
+这是私有仓库。请为运行 Edgerunner 的后端进程设置 `ARTEX_UPDATE_GITHUB_TOKEN`，令牌只需本仓库的 **Contents: read** 权限。令牌由后端用于查询 Release 和下载附件，不发送给浏览器，也不要提交到 Git。
 
 ```bash
 # 先在当前 shell 或服务环境中安全设置 ARTEX_UPDATE_GITHUB_TOKEN
@@ -303,7 +317,7 @@ server {
 
 ## 系统技术架构
 
-ARTEX 是一套 **LLM 多 agent 驱动的自主渗透系统**：Go 单体后端（内嵌 Next.js 前端）+ PostgreSQL，agent 能力由 [`norma`](https://github.com/Autumn-27/norma) SDK 提供（`agentcore` / `tool` / `permission` / `harness` / `memory` / `transcript`）。
+Edgerunner 沿用上游的 Go 单体后端、Next.js 前端和 PostgreSQL，agent 能力由 [`norma`](https://github.com/Autumn-27/norma) SDK 提供（`agentcore` / `tool` / `permission` / `harness` / `memory` / `transcript`）。
 
 系统底层以**共享资产图 + 任务独立探索图 + 证据存储**为基础模型，并在其上构建 **Route Graph / Information Graph / Evidence Layer** 三个正交视图；围绕图模型提供**按角色投影裁剪**、**`effort` 分档与路线双层止损**、**进程内 `http_request` + 本机/WSL 自适应执行**、**非 HTTP 工具输出自动核验**、**worker 间过程级信息交换**与 **planner 多轮共享 todolist 稳定攻击链路**。
 
@@ -571,7 +585,7 @@ flowchart TB
   R3["第 3 轮（②产出 fact）　派意图③"] --> T3
 ```
 
-于是攻击链在“事件驱动 + 无状态会话”的环境下依然**稳定推进、不重复、不错序**——这是 ARTEX 能自主走完多步利用链的关键。
+上述机制使 Edgerunner 能在事件驱动的无状态会话中保留任务进度。
 
 ---
 
@@ -590,7 +604,7 @@ https://github.com/oritera/Cairn
 
 > ⚠️ **重要提示**：开源协议本身不限制软件的使用用途。以下的「使用限制」与「免责声明」是作者对使用者的额外约定与郑重声明，请务必遵守。
 
-**ARTEX 仅供个人学习、代码研究与本地技术验证使用，不得用于对任何线上系统或网站发起实际测试。**
+**Edgerunner 仅供个人学习、代码研究与本地技术验证使用，不得用于对任何线上系统或网站发起实际测试。**
 
 ### 允许使用范围
 

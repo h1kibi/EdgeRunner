@@ -1,0 +1,716 @@
+.entry-screen {
+  --signal: #fcee0a;
+  --ice: #00f0ff;
+  --danger: #ff2d55;
+  --night: #050812;
+  --frame: clamp(1rem, 2.6vw, 2.75rem);
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  min-height: 100dvh;
+  padding: clamp(2.75rem, 7vh, 6rem) 1rem;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: clamp(2rem, 5.4vh, 4.5rem);
+  overflow: hidden;
+  color: #f6fbff;
+  background: var(--night);
+  font-family: "Bahnschrift", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+}
+
+.entry-screen:has([data-profile="Lucy"][aria-pressed="true"]) {
+  --signal: #eef6ff;
+  --ice: #83d9ff;
+}
+
+.entry-screen:has([data-profile="Rebecca"][aria-pressed="true"]) {
+  --signal: #c4ff4f;
+  --ice: #ff4fa3;
+}
+
+.entry-screen::before,
+.entry-screen::after {
+  position: absolute;
+  z-index: 5;
+  left: var(--frame);
+  right: var(--frame);
+  top: var(--frame);
+  height: 1.15rem;
+  border-top: 2px solid rgba(0, 240, 255, 0.78);
+  border-left: 2px solid rgba(0, 240, 255, 0.78);
+  clip-path: polygon(0 0, 100% 0, 100% 2px, 12rem 2px, 12rem 5px, 2px 5px, 2px 100%, 0 100%);
+  opacity: 0.82;
+  pointer-events: none;
+  content: "";
+}
+
+.entry-screen::after {
+  top: auto;
+  bottom: var(--frame);
+  rotate: 180deg;
+  border-color: rgba(255, 45, 85, 0.72);
+}
+
+.entry-backdrop {
+  position: fixed;
+  z-index: -1;
+  inset: 0;
+  overflow: hidden;
+  background:
+    radial-gradient(circle at 18% 32%, rgba(23, 48, 83, 0.19), transparent 42%),
+    radial-gradient(circle at 82% 64%, rgba(43, 11, 34, 0.19), transparent 38%), #050812;
+}
+
+.entry-backdrop > img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center 38%;
+  animation: backdrop-arrive 900ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.entry-backdrop__scan,
+.entry-backdrop__flare,
+.entry-backdrop__vignette {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.entry-backdrop__scan {
+  opacity: 0.46;
+  background:
+    repeating-linear-gradient(0deg, rgba(2, 4, 11, 0.09) 0 1px, transparent 1px 4px),
+    repeating-linear-gradient(90deg, rgba(99, 232, 255, 0.045) 0 1px, transparent 1px 12.5vw);
+  mix-blend-mode: multiply;
+}
+
+.entry-backdrop__flare {
+  background:
+    radial-gradient(ellipse at 12% 46%, rgba(252, 238, 10, 0.11), transparent 34%),
+    radial-gradient(ellipse at 88% 68%, rgba(0, 240, 255, 0.12), transparent 31%),
+    linear-gradient(90deg, rgba(3, 6, 15, 0.91) 0, rgba(3, 6, 15, 0.49) 33%, transparent 63%),
+    linear-gradient(0deg, rgba(3, 6, 15, 0.95) 0, transparent 34%, rgba(3, 6, 15, 0.2) 72%, rgba(3, 6, 15, 0.62) 100%);
+}
+
+.entry-backdrop__vignette {
+  background:
+    linear-gradient(115deg, transparent 0 64%, rgba(255, 45, 85, 0.07) 64.1% 64.3%, transparent 64.4%),
+    radial-gradient(ellipse at center, transparent 48%, rgba(2, 4, 10, 0.72) 100%);
+  box-shadow: inset 0 0 11rem #01030a;
+}
+
+.entry-mark {
+  position: relative;
+  z-index: 2;
+  width: min(80vw, 52vh, 49rem);
+  margin: 0;
+  transform: rotate(-2.6deg) skewX(-2deg);
+  filter: drop-shadow(2px 3px 0 rgba(255, 45, 85, 0.85)) drop-shadow(-2px -1px 0 rgba(0, 240, 255, 0.85))
+    drop-shadow(0 1.1rem 1.4rem rgba(2, 3, 11, 0.8));
+  animation: mark-arrive 700ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.entry-mark::before,
+.entry-mark::after {
+  position: absolute;
+  z-index: 1;
+  inset: 0;
+  mask: url("/edgerunner.svg") center / contain no-repeat;
+  mix-blend-mode: screen;
+  content: "";
+  pointer-events: none;
+}
+
+.entry-mark::before {
+  background: #00efff;
+  opacity: 0.25;
+  transform: translate(5px, -2px);
+  clip-path: inset(14% 0 58% 0);
+}
+
+.entry-mark::after {
+  background: #ff174c;
+  opacity: 0.3;
+  transform: translate(-5px, 2px);
+  clip-path: inset(63% 0 9% 0);
+}
+
+.entry-mark img {
+  display: block;
+  width: 100%;
+  height: auto;
+  filter: contrast(1.08) saturate(1.18);
+}
+
+.entry-form {
+  position: relative;
+  z-index: 2;
+  display: grid;
+  width: min(93vw, 92vh, 59rem);
+  justify-items: center;
+  gap: clamp(1rem, 2.2vh, 1.6rem);
+  animation: form-arrive 760ms 90ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.entry-art-error,
+.entry-form > [role="alert"] {
+  padding: 0.45rem 1rem;
+  border-left: 3px solid var(--danger);
+  background: rgba(19, 7, 17, 0.87);
+  color: #ffd9e3;
+  font-size: 0.9rem;
+}
+
+.entry-profiles {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: clamp(0.55rem, 1.9vw, 2rem);
+  width: 100%;
+  min-width: 0;
+  margin: 0 0 clamp(0.75rem, 2.4vh, 1.75rem);
+  border: 0;
+}
+
+.entry-profiles button {
+  --cut: clamp(0.7rem, 1.35vw, 1.35rem);
+  --shape: polygon(
+    var(--cut) 0,
+    100% 0,
+    100% calc(100% - var(--cut)),
+    calc(100% - var(--cut)) 100%,
+    0 100%,
+    0 var(--cut)
+  );
+  position: relative;
+  display: grid;
+  grid-template-rows: 1fr auto;
+  aspect-ratio: 0.73;
+  width: 100%;
+  min-width: 0;
+  padding: 1px;
+  overflow: visible;
+  background: rgba(217, 247, 255, 0.6);
+  clip-path: var(--shape);
+  color: #f8fcff;
+  cursor: pointer;
+  transition:
+    transform 230ms cubic-bezier(0.2, 0.9, 0.2, 1),
+    background-color 180ms ease,
+    filter 180ms ease;
+}
+
+.entry-profiles button::before {
+  position: absolute;
+  z-index: 3;
+  top: 0;
+  right: 0;
+  width: 36%;
+  height: 2px;
+  background: var(--ice);
+  box-shadow: -2.5rem 0 0 rgba(255, 255, 255, 0.42);
+  content: "";
+}
+
+.entry-profiles button::after {
+  position: absolute;
+  z-index: 4;
+  inset: 0;
+  background: linear-gradient(118deg, transparent 0 70%, rgba(252, 238, 10, 0.32) 70.5% 71%, transparent 71.5%);
+  opacity: 0;
+  content: "";
+  pointer-events: none;
+  transition: opacity 160ms;
+}
+
+.entry-profiles button:hover {
+  background: var(--ice);
+  filter: brightness(1.08);
+  transform: translateY(-0.45rem);
+}
+
+.entry-profiles button:hover::after {
+  opacity: 1;
+}
+
+.entry-portrait {
+  position: relative;
+  overflow: hidden;
+  background: #0a152b;
+  clip-path: polygon(var(--cut) 0, 100% 0, 100% 100%, 0 100%, 0 var(--cut));
+}
+
+.entry-portrait img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center 12%;
+  transform: scale(1.08);
+  filter: saturate(0.8) brightness(0.8) contrast(1.05);
+  transition:
+    filter 230ms ease,
+    transform 340ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.entry-portrait::before {
+  position: absolute;
+  z-index: 2;
+  inset: auto 0 0;
+  height: 38%;
+  background: linear-gradient(0deg, rgba(3, 7, 17, 0.93) 0, rgba(3, 7, 17, 0.42) 52%, transparent 100%);
+  content: "";
+}
+
+.entry-portrait::after {
+  position: absolute;
+  z-index: 2;
+  inset: 0;
+  background:
+    linear-gradient(90deg, rgba(255, 45, 85, 0.07) 0 1px, transparent 1px 32px),
+    repeating-linear-gradient(0deg, rgba(2, 4, 11, 0.12) 0 1px, transparent 1px 4px),
+    linear-gradient(135deg, transparent 0 72%, rgba(0, 240, 255, 0.15) 72.5% 73%, transparent 73.5%);
+  content: "";
+  mix-blend-mode: multiply;
+  pointer-events: none;
+}
+
+.entry-name {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: clamp(2.55rem, 6.4vh, 4.1rem);
+  padding: 0 4%;
+  overflow: hidden;
+  background: rgba(7, 16, 30, 0.91);
+  clip-path: polygon(0 0, 100% 0, 100% calc(100% - var(--cut)), calc(100% - var(--cut)) 100%, 0 100%);
+  font-size: clamp(1.2rem, 3.7vh, 2.15rem);
+  font-style: italic;
+  font-weight: 900;
+  letter-spacing: 0.08em;
+  line-height: 1;
+  text-shadow:
+    2px 0 0 rgba(255, 45, 85, 0.66),
+    -2px 0 0 rgba(0, 240, 255, 0.66);
+  text-transform: uppercase;
+}
+
+.entry-name::after {
+  position: absolute;
+  right: 0.8rem;
+  width: 1.65rem;
+  height: 0.6rem;
+  background: repeating-linear-gradient(90deg, currentColor 0 4px, transparent 4px 8px);
+  opacity: 0.46;
+  transform: skewX(-28deg);
+  content: "";
+}
+
+.entry-profiles button[aria-pressed="true"] {
+  background: var(--signal);
+  filter: drop-shadow(0 0 0.85rem rgba(252, 238, 10, 0.28)) drop-shadow(0.35rem 0.35rem 0 rgba(255, 45, 85, 0.5));
+  transform: translateY(-0.75rem) scale(1.035);
+}
+
+.entry-profiles button[aria-pressed="true"] .entry-name {
+  background: var(--signal);
+  color: #080a12;
+  text-shadow: 1px 1px 0 rgba(255, 255, 255, 0.56);
+}
+
+.entry-profiles button[aria-pressed="true"] .entry-name::after {
+  opacity: 0.9;
+}
+
+.entry-profiles button:is([aria-pressed="true"], :hover, :focus-visible) .entry-portrait img {
+  filter: saturate(1.05) brightness(1) contrast(1.03);
+  transform: scale(1.14);
+}
+
+.entry-screen button:focus-visible {
+  outline: 2px solid var(--ice);
+  outline-offset: 5px;
+}
+
+.entry-check {
+  position: absolute;
+  z-index: 5;
+  inset: 0 0 auto auto;
+  width: clamp(2.15rem, 5.6vh, 3.75rem);
+  aspect-ratio: 1;
+  background: var(--signal);
+  color: #080a12;
+  clip-path: polygon(0 0, 100% 0, 100% 100%);
+}
+
+.entry-check svg {
+  position: absolute;
+  top: 8%;
+  right: 8%;
+  width: 42%;
+  height: 42%;
+}
+
+.entry-login {
+  position: relative;
+  display: flex;
+  width: min(84vw, 27rem);
+  height: clamp(3.65rem, 7.2vh, 5rem);
+  align-items: center;
+  justify-content: center;
+  padding-inline: 3.25rem;
+  border: 0;
+  background: var(--signal);
+  clip-path: polygon(1.1rem 0, 100% 0, 100% calc(100% - 1.1rem), calc(100% - 1.1rem) 100%, 0 100%, 0 1.1rem);
+  color: #070910;
+  cursor: pointer;
+  font-size: clamp(1.7rem, 4vh, 2.55rem);
+  letter-spacing: -0.02em;
+  line-height: 1;
+  filter: drop-shadow(5px 5px 0 rgba(255, 45, 85, 0.8)) drop-shadow(-4px -4px 0 rgba(0, 240, 255, 0.72));
+  transition:
+    background-color 160ms,
+    filter 160ms,
+    transform 160ms;
+}
+
+.entry-login span {
+  font-family: "Tomorrow", sans-serif;
+  font-style: italic;
+  font-weight: 900;
+  transform: translateY(-0.05em) scaleX(1.18);
+}
+
+.entry-login::before {
+  position: absolute;
+  left: 1.3rem;
+  width: 1.8rem;
+  height: 0.9rem;
+  background: repeating-linear-gradient(90deg, currentColor 0 5px, transparent 5px 10px);
+  opacity: 0.8;
+  transform: skewX(-25deg);
+  content: "";
+}
+
+.entry-login::after {
+  position: absolute;
+  right: 1.35rem;
+  width: 1rem;
+  height: 1rem;
+  border-top: 3px solid currentColor;
+  border-right: 3px solid currentColor;
+  content: "";
+}
+
+.entry-login svg {
+  position: absolute;
+  right: 2.6rem;
+  width: 1.4em;
+  height: 1.4em;
+}
+
+.entry-login:disabled {
+  background: rgba(18, 32, 51, 0.91);
+  color: #9ab3c9;
+  cursor: not-allowed;
+  filter: none;
+}
+
+.entry-login:enabled:hover {
+  background: #fff45c;
+  filter: drop-shadow(7px 7px 0 #ff2d55) drop-shadow(-5px -5px 0 #00f0ff);
+  transform: translate(-2px, -2px);
+}
+
+.entry-login:enabled:active {
+  filter: drop-shadow(2px 2px 0 #ff2d55) drop-shadow(-1px -1px 0 #00f0ff);
+  transform: translate(2px, 2px);
+}
+
+.entry-screen:has(.entry-password) {
+  padding-block: clamp(2rem, 5dvh, 4rem);
+  gap: clamp(1.4rem, 4dvh, 3rem);
+}
+
+.entry-form:has(.entry-password) {
+  width: min(93vw, 90dvh, 59rem);
+  gap: clamp(0.85rem, 1.8dvh, 1.35rem);
+}
+
+.entry-form:has(.entry-password) .entry-profiles {
+  margin-bottom: 0.5rem;
+}
+
+.entry-password {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  width: min(84vw, 27rem);
+  gap: 0.9rem;
+  padding: 0.5rem 0.9rem;
+  border-left: 3px solid var(--signal);
+  border-bottom: 1px solid color-mix(in srgb, var(--ice) 55%, transparent);
+  background: rgba(7, 16, 29, 0.91);
+  clip-path: polygon(0 0, calc(100% - 0.8rem) 0, 100% 0.8rem, 100% 100%, 0 100%);
+}
+
+.entry-password label {
+  color: var(--signal);
+  font-size: 0.875rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+}
+
+.entry-password input {
+  min-width: 0;
+  border-radius: 0;
+  border-color: transparent;
+  border-left-color: var(--ice);
+  background: rgba(0, 0, 0, 0.28);
+  color: #fff;
+  caret-color: var(--ice);
+  font-size: 1rem;
+  letter-spacing: 0.18em;
+}
+
+.entry-password:focus-within {
+  border-color: var(--ice);
+  background: #0b1d31;
+}
+
+.entry-checking {
+  position: relative;
+  z-index: 2;
+  padding: 0.5rem 1.5rem;
+  border-left: 3px solid var(--signal);
+  background: rgba(7, 16, 30, 0.85);
+  font-size: 1.15rem;
+  font-weight: 700;
+  letter-spacing: 0.16em;
+}
+
+@keyframes mark-arrive {
+  from {
+    opacity: 0;
+    transform: translateY(-1.4rem) rotate(-2.6deg) skewX(-2deg) scale(0.96);
+  }
+}
+
+@keyframes form-arrive {
+  from {
+    opacity: 0;
+    transform: translateY(1.5rem);
+  }
+}
+
+@keyframes backdrop-arrive {
+  from {
+    opacity: 0;
+    transform: scale(1.035);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .entry-mark::before {
+    animation: mark-glitch-a 2.4s steps(1, end) infinite;
+  }
+
+  .entry-mark::after {
+    animation: mark-glitch-b 1.9s steps(1, end) infinite;
+  }
+
+  .entry-backdrop__scan {
+    animation: scan-drift 9s linear infinite;
+  }
+
+  @keyframes mark-glitch-a {
+    0%, 43%, 79%, 100% {
+      opacity: 0.25;
+      transform: translate(5px, -2px);
+      clip-path: inset(14% 0 58%);
+    }
+    35% {
+      opacity: 0.92;
+      transform: translate(-8%, -3px);
+      clip-path: inset(9% 0 61%);
+    }
+    39% {
+      opacity: 0.76;
+      transform: translate(5%, 2px);
+      clip-path: inset(41% 0 48%);
+    }
+    74% {
+      opacity: 0.88;
+      transform: translate(7%, -1px);
+      clip-path: inset(54% 0 29%);
+    }
+  }
+
+  @keyframes mark-glitch-b {
+    0%, 19%, 55%, 100% {
+      opacity: 0.3;
+      transform: translate(-5px, 2px);
+      clip-path: inset(63% 0 9%);
+    }
+    15% {
+      opacity: 0.82;
+      transform: translate(-6%, 1px);
+      clip-path: inset(31% 0 55%);
+    }
+    45% {
+      opacity: 0.96;
+      transform: translate(8%, 4px);
+      clip-path: inset(56% 0 11%);
+    }
+    50% {
+      opacity: 0.72;
+      transform: translate(-4%, -3px);
+      clip-path: inset(69% 0 6%);
+    }
+  }
+
+  @keyframes scan-drift {
+    to {
+      background-position:
+        0 0,
+        45vw 0;
+    }
+  }
+}
+
+@media (max-width: 640px) {
+  .entry-screen {
+    gap: 1.6rem;
+    padding: 2.25rem 0.75rem;
+  }
+
+  .entry-screen::before,
+  .entry-screen::after {
+    display: none;
+  }
+
+  .entry-backdrop > img {
+    object-position: 62% center;
+  }
+
+  .entry-backdrop__flare {
+    background:
+      linear-gradient(0deg, rgba(3, 6, 15, 0.95) 0, rgba(3, 6, 15, 0.46) 47%, rgba(3, 6, 15, 0.56) 100%),
+      radial-gradient(ellipse at 52% 30%, transparent 0, rgba(3, 6, 15, 0.54) 72%);
+  }
+
+  .entry-mark {
+    width: min(91vw, 31vh, 25rem);
+  }
+
+  .entry-form {
+    width: 100%;
+    gap: 1rem;
+  }
+
+  .entry-profiles {
+    gap: 0.45rem;
+    margin-bottom: 0.7rem;
+  }
+
+  .entry-profiles button {
+    --cut: 0.55rem;
+    aspect-ratio: 0.53;
+  }
+
+  .entry-profiles button[aria-pressed="true"] {
+    transform: translateY(-0.45rem) scale(1.025);
+  }
+
+  .entry-name {
+    height: 2.15rem;
+    padding: 0;
+    font-size: clamp(0.67rem, 3.45vw, 0.95rem);
+    letter-spacing: 0.02em;
+  }
+
+  .entry-name::after {
+    display: none;
+  }
+
+  .entry-check {
+    width: 1.8rem;
+  }
+
+  .entry-login {
+    width: min(88vw, 20rem);
+    height: 3.4rem;
+    font-size: 1.5rem;
+  }
+
+  .entry-login::before {
+    left: 1rem;
+    width: 1.1rem;
+  }
+
+  .entry-login::after {
+    right: 1rem;
+    width: 0.75rem;
+    height: 0.75rem;
+  }
+
+  .entry-login svg {
+    right: 2rem;
+  }
+}
+
+@media (max-height: 560px) and (min-width: 641px) {
+  .entry-screen {
+    gap: 1rem;
+    padding-block: 1.5rem;
+  }
+
+  .entry-screen::before,
+  .entry-screen::after {
+    display: none;
+  }
+
+  .entry-mark {
+    width: min(64vw, 39vh, 31rem);
+  }
+
+  .entry-form {
+    width: min(82vw, 50rem);
+    gap: 0.55rem;
+  }
+
+  .entry-profiles {
+    margin-bottom: 0.45rem;
+  }
+
+  .entry-name {
+    height: 1.8rem;
+    font-size: 1rem;
+  }
+
+  .entry-login {
+    height: 2.9rem;
+    font-size: 1.25rem;
+  }
+}
+
+@media (max-height: 700px) {
+  .entry-screen:has(.entry-password) {
+    gap: 1.25rem;
+    padding-block: 1.5rem;
+  }
+
+  .entry-form:has(.entry-password) {
+    width: min(93vw, 82dvh);
+    gap: 0.7rem;
+  }
+
+  .entry-form:has(.entry-password) .entry-profiles button {
+    aspect-ratio: 0.85;
+  }
+}

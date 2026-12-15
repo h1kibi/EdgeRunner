@@ -1,0 +1,218 @@
+.preview-surface {
+  position: relative;
+  z-index: 1;
+}
+
+:root[data-theme-preset="cyberpunk"] {
+  --radius: 0.35rem;
+  --background: #ecedf2;
+  --foreground: #111725;
+  --card: #f8f9fc;
+  --card-foreground: #111725;
+  --popover: #f8f9fc;
+  --popover-foreground: #111725;
+  --primary: #314600;
+  --primary-foreground: #faffec;
+  --secondary: #e5e9f0;
+  --secondary-foreground: #182536;
+  --muted: #e4e8ef;
+  --muted-foreground: #4f5e73;
+  --accent: #dcebf0;
+  --accent-foreground: #102b3b;
+  --destructive: #9e2445;
+  --border: #c8cfda;
+  --input: #a7b3c3;
+  --ring: #006078;
+  --chart-1: #126b84;
+  --chart-2: #9b3168;
+  --chart-3: #72651a;
+  --chart-4: #4159a6;
+  --chart-5: #3a766b;
+  --preview-chart-input: var(--chart-1);
+  --preview-chart-output: var(--chart-2);
+  --preview-chart-cache: var(--chart-3);
+  --sidebar: #f1f3f9;
+  --sidebar-foreground: #192637;
+  --sidebar-primary: #314600;
+  --sidebar-primary-foreground: #faffec;
+  --sidebar-accent: #dcebf0;
+  --sidebar-accent-foreground: #143248;
+  --sidebar-border: #c8cfda;
+  --sidebar-ring: #006078;
+  --shadow-xs: 0 1px 2px #090d2917;
+  --shadow-sm: 0 2px 8px #090d291c;
+  --shadow: 0 4px 12px #090d2924;
+  --shadow-md: 0 8px 18px #090d292f;
+  --shadow-lg: 0 12px 30px #090d2940;
+  --shadow-xl: 0 18px 56px #090d2950;
+}
+
+:root.dark[data-theme-preset="cyberpunk"] {
+  --background: #090d17;
+  --foreground: #edf4ff;
+  --card: #101827;
+  --card-foreground: #edf4ff;
+  --popover: #111b2c;
+  --popover-foreground: #edf4ff;
+  --primary: #f1fa4f;
+  --primary-foreground: #171b08;
+  --secondary: #1d2a3d;
+  --secondary-foreground: #e2edff;
+  --muted: #1b2638;
+  --muted-foreground: #a3b1c6;
+  --accent: #1a3541;
+  --accent-foreground: #d9f9ff;
+  --destructive: #ff657e;
+  --border: #2b3c53;
+  --input: #3a506e;
+  --ring: #5ee7f4;
+  --chart-1: #5ee7f4;
+  --chart-2: #ff657e;
+  --chart-3: #f1fa4f;
+  --chart-4: #8da3fd;
+  --chart-5: #78ddba;
+  --sidebar: #0c1422;
+  --sidebar-foreground: #b9c9df;
+  --sidebar-primary: #e9f453;
+  --sidebar-primary-foreground: #171b08;
+  --sidebar-accent: #152c3b;
+  --sidebar-accent-foreground: #edfdff;
+  --sidebar-border: #293b53;
+  --sidebar-ring: #4de6f4;
+  --shadow-2xs: 0 1px #03060e3d;
+  --shadow-xs: 0 2px 4px #03060e66;
+  --shadow-sm: 0 4px 14px #03060e73;
+  --shadow: 0 7px 18px #03060e7a;
+  --shadow-md: 0 10px 24px #03060e8a;
+  --shadow-lg: 0 16px 38px #03060ea8;
+  --shadow-xl: 0 22px 60px #03060ec4;
+}
+
+[data-theme-preset="cyberpunk"] [data-preview-overview] h1 {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  font-size: clamp(1.65rem, 2.6vw, 2.2rem);
+  line-height: 1.2;
+}
+
+[data-theme-preset="cyberpunk"] [data-preview-overview] h1::before {
+  width: 1.2rem;
+  height: 0.95rem;
+  background: var(--primary);
+  clip-path: polygon(24% 0, 51% 0, 27% 100%, 0 100%, 24% 0, 68% 0, 95% 0, 71% 100%, 44% 100%, 68% 0);
+  content: "";
+}
+
+[data-theme-preset="cyberpunk"] [data-preview-content] [data-slot="card"] {
+  border-radius: 0;
+  box-shadow: none;
+}
+
+[data-theme-preset="cyberpunk"] [data-preview-content] [data-slot="card"]::before {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 3.2rem;
+  height: 2px;
+  background: linear-gradient(90deg, var(--signal, var(--ring)) 0 72%, transparent 72% 80%, var(--signal, var(--ring)) 80%);
+  content: "";
+  pointer-events: none;
+}
+
+[data-theme-preset="cyberpunk"] [data-preview-content] [data-slot="card"]:not(.absolute, .fixed, .sticky) {
+  position: relative;
+}
+
+[data-theme-preset="cyberpunk"] [data-preview-content] [data-slot="tabs-list"][data-orientation="horizontal"] {
+  gap: 0.35rem;
+  height: auto;
+  padding: 0;
+  background: transparent;
+}
+
+[data-theme-preset="cyberpunk"] [data-preview-content] [data-slot="tabs-trigger"] {
+  height: auto;
+  padding: 0.55rem 0.9rem;
+  border: none;
+  border-radius: 0;
+  border-bottom: 2px solid var(--border);
+  background: var(--wallpaper-surface);
+  color: var(--muted-foreground);
+  font-weight: 650;
+  cursor: pointer;
+}
+
+[data-theme-preset="cyberpunk"] [data-preview-content] [data-slot="tabs-trigger"]:is(:hover, :focus-visible) {
+  border-color: var(--ring);
+  color: var(--ring);
+}
+
+[data-theme-preset="cyberpunk"] [data-preview-content] [data-slot="tabs-trigger"][data-state="active"] {
+  border-color: var(--primary);
+  background: transparent;
+  color: var(--primary);
+  box-shadow: none;
+}
+
+[data-theme-preset="cyberpunk"] [data-preview-content] :is([data-slot="table-head"], [data-slot="table-cell"]) {
+  padding-inline: clamp(0.55rem, 0.85vw, 0.95rem);
+}
+
+[data-theme-preset="cyberpunk"] [data-preview-content] [data-slot="table-head"] {
+  color: var(--ring);
+  font-size: 0.8rem;
+  letter-spacing: 0.03em;
+}
+
+[data-theme-preset="cyberpunk"] [data-preview-content] [data-slot="table-cell"] {
+  padding-block: 0.75rem;
+  font-variant-numeric: tabular-nums;
+}
+
+[data-theme-preset="cyberpunk"] [data-preview-content] :is([data-slot="button"], [data-slot="select-trigger"], [data-slot="input"]) {
+  border-radius: 2px;
+}
+
+[data-theme-preset="cyberpunk"] [data-preview-content] button[data-variant="default"] {
+  font-weight: 700;
+  clip-path: polygon(0 0, calc(100% - 7px) 0, 100% 7px, 100% 100%, 7px 100%, 0 calc(100% - 7px));
+}
+
+[data-theme-preset="cyberpunk"] [data-preview-content] button[data-variant="default"]:focus-visible {
+  outline: 2px solid var(--primary-foreground);
+  outline-offset: -4px;
+}
+
+[data-theme-preset="cyberpunk"] :is([data-slot="popover-content"], [data-slot="dropdown-menu-content"], [data-slot="select-content"]) {
+  border: 1px solid color-mix(in srgb, var(--ring) 38%, var(--border));
+  border-radius: 2px;
+  box-shadow: 0 14px 55px #04090e80;
+}
+
+[data-account-menu] [data-slot="dropdown-menu-item"] {
+  gap: 0.75rem;
+  padding: 0.45rem 0.65rem;
+  cursor: pointer;
+}
+
+[data-account-menu] [aria-current="true"] {
+  color: var(--primary);
+  background: var(--accent);
+}
+
+[data-account-avatar] {
+  overflow: hidden;
+  border-radius: 0;
+  clip-path: polygon(5px 0, 100% 0, 100% calc(100% - 5px), calc(100% - 5px) 100%, 0 100%, 0 5px);
+}
+
+[data-account-avatar] img {
+  border-radius: 0;
+  object-position: center 25%;
+  transform: scale(1.15);
+}
+
+[data-account-avatar]::after {
+  display: none;
+}

@@ -1,0 +1,106 @@
+html[data-visual-preview] {
+  --wallpaper-surface-color: #f0f4ff;
+  --wallpaper-text: #111c2d;
+  --wallpaper-muted: #26364d;
+  --wallpaper-text-halo: #f3f7ff;
+  --wallpaper-edge: #5c759884;
+  --wallpaper-focus: #16486a;
+  --wallpaper-surface: color-mix(in srgb, var(--wallpaper-surface-color) var(--edgerunner-panel-opacity, 42%), transparent);
+}
+
+html.dark[data-visual-preview] {
+  --wallpaper-surface-color: #060b1a;
+  --wallpaper-text: #f3f8ff;
+  --wallpaper-muted: #d4e1f5;
+  --wallpaper-text-halo: #030818;
+  --wallpaper-edge: #98b1d36b;
+  --wallpaper-focus: #70d9ec;
+}
+
+html.dark[data-visual-preview][data-theme-preset="cyberpunk"] {
+  --wallpaper-edge: #84d1ef55;
+  --wallpaper-focus: var(--ring);
+}
+
+html[data-visual-preview] :is([data-slot="table-container"], [data-slot="sidebar-content"]) {
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--wallpaper-focus) 55%, transparent) transparent;
+}
+
+/* 透明表格的固定列会与横向滚动的文字叠在一起。 */
+html[data-visual-preview] [data-slot="table"] :is(th, td).sticky.right-0 {
+  position: static;
+  box-shadow: none;
+}
+
+html[data-visual-preview] :is([data-slot="sidebar-wrapper"], [data-slot="sidebar-inset"]) {
+  background: transparent;
+}
+
+html[data-visual-preview] [data-slot="sidebar-inset"] {
+  --foreground: var(--wallpaper-text);
+  --card-foreground: var(--wallpaper-text);
+  --muted-foreground: var(--wallpaper-muted);
+  --border: var(--wallpaper-edge);
+  color: var(--wallpaper-text);
+  text-shadow:
+    0 1px 2px var(--wallpaper-text-halo),
+    0 0 6px var(--wallpaper-text-halo);
+}
+
+html[data-visual-preview] [data-slot="sidebar-inset"] :is(
+    [data-preview-masthead],
+    header.sticky[class*="bg-background"],
+    [data-slot="card"],
+    [data-slot="table-container"],
+    div.bg-card,
+    aside.bg-card,
+    :has(> [data-slot="field-group"][aria-label="审批记录筛选"]) > section
+  ) {
+  border-color: var(--wallpaper-edge);
+  background: var(--wallpaper-surface);
+  backdrop-filter: none;
+}
+
+/* A card or approval section already supplies the tint for its children. */
+html[data-visual-preview] [data-slot="sidebar-inset"] :is(
+    [data-slot="card"],
+    div.bg-card,
+    aside.bg-card,
+    :has(> [data-slot="field-group"][aria-label="审批记录筛选"]) > section
+  ) :is([data-slot="card"], [data-slot="table-container"], div.bg-card, aside.bg-card) {
+  background: transparent;
+}
+
+html[data-visual-preview] [data-slot="sidebar-inset"] :is(
+    [data-slot="table"],
+    [data-slot="table-header"],
+    [data-slot="table-head"],
+    [data-slot="table-body"],
+    [data-slot="table-cell"],
+    [data-slot="table-row"],
+    [data-slot="table-footer"],
+    :has(> [data-slot="field-group"][aria-label="审批记录筛选"]) > section > div:first-child
+  ) {
+  background: transparent;
+}
+
+html[data-visual-preview] [data-slot="sidebar-inset"] [data-slot="table-body"] > [data-slot="table-row"]:is(:hover, [data-state="selected"], :has([aria-expanded="true"])) {
+  box-shadow: inset 2px 0 var(--wallpaper-focus);
+}
+
+html[data-visual-preview] [data-slot="sidebar-inset"] :is(
+    [data-slot="badge"],
+    [data-slot="alert"],
+    [data-slot="input"],
+    [data-slot="textarea"],
+    [data-slot="dialog-content"],
+    [data-slot="alert-dialog-content"],
+    [data-slot="dropdown-menu-content"],
+    [data-slot="popover-content"],
+    [data-slot="select-content"],
+    [data-slot="sheet-content"],
+    button[data-variant]:not([data-variant="ghost"]):not([data-variant="link"])
+  ) {
+  text-shadow: none;
+}

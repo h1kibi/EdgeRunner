@@ -2,6 +2,10 @@ import type { ReactNode } from "react";
 
 import type { Metadata } from "next";
 
+import { AmbientBackground } from "@/components/background-controls";
+import { HackTransition } from "@/components/hack-transition";
+import { SidebarAppearanceEffects } from "@/components/sidebar-background-controls";
+import { TabTitle } from "@/components/tab-title";
 import { Toaster } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { APP_CONFIG } from "@/config/app-config";
@@ -13,8 +17,8 @@ import { PreferencesStoreProvider } from "@/stores/preferences/preferences-provi
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: APP_CONFIG.meta.title,
   description: APP_CONFIG.meta.description,
+  icons: { icon: { url: APP_CONFIG.titleIcon, type: "image/png" } },
 };
 
 export default function RootLayout({ children }: Readonly<{ children: ReactNode }>) {
@@ -22,7 +26,9 @@ export default function RootLayout({ children }: Readonly<{ children: ReactNode 
     PREFERENCE_DEFAULTS;
   return (
     <html
-      lang="en"
+      lang="zh-CN"
+      data-visual-preview="night-city"
+      data-sidebar-wallpaper="tech"
       data-theme-mode={theme_mode}
       data-theme-preset={theme_preset}
       data-content-layout={content_layout}
@@ -37,6 +43,10 @@ export default function RootLayout({ children }: Readonly<{ children: ReactNode 
         <ThemeBootScript />
       </head>
       <body className={`${fontVars} min-h-screen antialiased`}>
+        <TabTitle />
+        <AmbientBackground />
+        <HackTransition />
+        <SidebarAppearanceEffects />
         <TooltipProvider>
           <PreferencesStoreProvider
             themeMode={theme_mode}
@@ -45,7 +55,7 @@ export default function RootLayout({ children }: Readonly<{ children: ReactNode 
             navbarStyle={navbar_style}
             font={font}
           >
-            {children}
+            <div className="preview-surface">{children}</div>
             <Toaster />
           </PreferencesStoreProvider>
         </TooltipProvider>
