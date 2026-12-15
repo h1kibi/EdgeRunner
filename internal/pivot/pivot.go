@@ -1,4 +1,4 @@
-// Package pivot 提供任务级跳板会话、回环 SOCKS5 入口与三种通道驱动。
+// Package pivot 提供任务级跳板会话、回环 SOCKS5 入口与通道驱动。
 package pivot
 
 import (
@@ -25,6 +25,8 @@ const (
 	ModeSSH         = "ssh"
 	ModeHTTPBridge  = "http_bridge"
 	ModePortForward = "port_forward"
+	ModeChisel      = "chisel"
+	ModeNeoreg      = "neoreg"
 	// ModeAuto 只用于 pivot_open：按可用输入依次尝试 ssh、http_bridge、port_forward。
 	ModeAuto = "auto"
 
@@ -69,19 +71,25 @@ type CapabilityMarker interface {
 
 // Spec 描述一次跳板会话的建立参数。
 type Spec struct {
-	Name        string
-	Mode        string // ssh | http_bridge | port_forward
-	ViaPivot    string
-	Host        string
-	Port        int
-	User        string
-	Credential  int64
-	LoginURL    string // 预设凭据的目标绑定；空 = 仅允许当前任务已授权的私网与同族资产
+	Name       string
+	Mode       string // ssh | http_bridge | port_forward | chisel | neoreg
+	ViaPivot   string
+	Host       string
+	Port       int
+	User       string
+	Credential int64
+	LoginURL   string // 预设凭据的目标绑定；空 = 仅允许当前任务已授权的私网与同族资产
+	// BridgeURL 是 HTTP 桥接地址或 Neo-reGeorg 上传后的隧道脚本 URL；
+	// BridgeToken 是桥接令牌或 Neo-reGeorg -k key。ModeNeoreg 复用这两个字段。
 	BridgeURL   string
 	BridgeToken string
 	BridgeLang  string // php | jsp | aspx | node | python
 	BridgeMode  string // full | half | oneshot；空值默认 full
-	TargetHint  string
+	// ChiselServer 是目标侧 chisel server 的 http/https 地址。
+	ChiselServer string
+	// ChiselFingerprint 是可选的服务端公钥指纹，用于校验外链隧道服务端。
+	ChiselFingerprint string
+	TargetHint        string
 	// DialAddr is the checked host:port the driver dials. Empty means Host:Port
 	// (or the bridge URL host). Host stays the identity used for registration,
 	// fingerprints and SSH host-key checks; this pins the socket to an address
@@ -333,10 +341,14 @@ func firstNonEmpty(values ...string) string {
 }
 
 func entryFingerprint(spec Spec) string {
-	return hashFingerprint(
+	parts := []string{
 		spec.Mode, spec.ViaPivot, spec.Host, strconv.Itoa(spec.Port), spec.User,
 		spec.BridgeURL, spec.BridgeToken, spec.BridgeLang, spec.TargetHint,
-	)
+	}
+	if spec.Mode == ModeChisel {
+		parts = append(parts, spec.ChiselServer, spec.ChiselFingerprint)
+	}
+	return hashFingerprint(parts...)
 }
 
 func (m *Manager) OpenWithAuth(ctx context.Context, spec Spec, auth Auth) (*Session, error) {
@@ -358,6 +370,26 @@ func (m *Manager) OpenWithAuth(ctx context.Context, spec Spec, auth Auth) (*Sess
 	case ModePortForward:
 		if spec.Host == "" || spec.Port <= 0 {
 			return nil, localErrorf("端口转发必须填写 host 与 port")
+		}
+	case ModeChisel:
+		if strings.TrimSpace(spec.ChiselServer) == "" {
+			return nil, localErrorf("Chisel 跳板必须填写 chisel_server")
+		}
+		if _, err := parseChiselServer(spec.ChiselServer); err != nil {
+			return nil, localErrorf("%s", err.Error())
+		}
+		if _, err := validateChiselFingerprint(spec.ChiselFingerprint); err != nil {
+			return nil, localErrorf("%s", err.Error())
+		}
+		if _, _, err := chiselCredentials(spec, auth); err != nil {
+			return nil, localErrorf("%s", err.Error())
+		}
+	case ModeNeoreg:
+		if _, err := parseNeoregURL(spec.BridgeURL); err != nil {
+			return nil, localErrorf("%s", err.Error())
+		}
+		if _, err := neoregKey(spec.BridgeToken); err != nil {
+			return nil, localErrorf("%s", err.Error())
 		}
 	default:
 		return nil, localErrorf("不支持的跳板模式：%s", spec.Mode)
@@ -418,7 +450,7 @@ func (m *Manager) OpenWithAuth(ctx context.Context, spec Spec, auth Auth) (*Sess
 
 	rt := newSessionRuntime(driver, token, m.cfg.OnDegraded)
 	caps := sessionCapabilities(driver, spec)
-	healthy := spec.Mode == ModeSSH || spec.Mode == ModePortForward
+	healthy := spec.Mode == ModeSSH || spec.Mode == ModePortForward || spec.Mode == ModeChisel || spec.Mode == ModeNeoreg
 	sess := &Session{
 		ID:        atomic.AddInt64(&m.nextID, 1),
 		Index:     int(atomic.AddInt64(&m.nextIdx, 1)),
@@ -470,7 +502,7 @@ func sessionCapabilities(driver Driver, spec Spec) DriverCapabilities {
 		return reporter.Capabilities()
 	}
 	switch spec.Mode {
-	case ModeSSH, ModePortForward:
+	case ModeSSH, ModePortForward, ModeChisel, ModeNeoreg:
 		return DriverCapabilities{
 			HealthStatus:      HealthAlive,
 			TransportMode:     spec.Mode,
@@ -491,6 +523,10 @@ func (m *Manager) buildDriver(ctx context.Context, spec Spec, auth Auth, parent 
 		return newHTTPBridgeDriver(ctx, spec, parent)
 	case ModePortForward:
 		return newPortForwardDriver(spec, parent)
+	case ModeChisel:
+		return newChiselDriver(ctx, spec, auth, parent)
+	case ModeNeoreg:
+		return newNeoregDriver(ctx, spec, parent)
 	default:
 		return nil, fmt.Errorf("不支持的跳板模式：%s", spec.Mode)
 	}

@@ -44,6 +44,35 @@ func TestWorkerToolBM25PureWebDefersIntranetTools(t *testing.T) {
 			t.Errorf("core tool %s must remain active, got Deferred=%v", wantActive, def.Deferred)
 		}
 	}
+	for _, wantDeferred := range []string{
+		"business_probe", "business_health", "business_hypotheses",
+		"application_model_set", "application_model_list",
+		"whitebox_scan", "lookup_intel",
+	} {
+		if !deferredSet[wantDeferred] {
+			t.Errorf("domain tool %s should be deferred for pure Web XSS intent, got Deferred=%v", wantDeferred, def.Deferred)
+		}
+	}
+}
+
+func TestWorkerToolBM25BusinessIntentUnlocksBusinessTools(t *testing.T) {
+	ts := NewToolSet(nil, "worker")
+	tools := append(ts.WorkerTools(), defaultToolsExcept("MultiEdit", "Glob", "Grep")...)
+	intent := &db.Node{
+		ID:      104,
+		Kind:    db.KindIntent,
+		Payload: json.RawMessage(`{"summary":"测试订单越权与租户隔离的业务逻辑，建立应用模型并做差分验证"}`),
+	}
+	def := applyWorkerToolSelection(NewToolSet(nil, "worker"), intent, tools, DeferredInfo{})
+	deferredSet := map[string]bool{}
+	for _, name := range def.Deferred {
+		deferredSet[name] = true
+	}
+	for _, wantActive := range []string{"business_probe", "business_hypotheses", "application_model_set"} {
+		if deferredSet[wantActive] {
+			t.Errorf("%s should be unlocked by business intent, got Deferred=%v", wantActive, def.Deferred)
+		}
+	}
 }
 
 func TestWorkerToolBM25IntranetIntentKeepsMatchedAndFamilyTools(t *testing.T) {
@@ -67,7 +96,8 @@ func TestWorkerToolBM25IntranetIntentKeepsMatchedAndFamilyTools(t *testing.T) {
 		"ssh_exec",
 		"db_inspect",
 		"credential_list",
-		"session_login",
+		"credential_matrix",
+		"channel_list",
 	} {
 		if deferredSet[wantActive] {
 			t.Errorf("%s should stay active for intranet SSH/MySQL/credential intent, got Deferred=%v", wantActive, def.Deferred)
@@ -176,24 +206,36 @@ func TestAssetNeedsIntranetToolset(t *testing.T) {
 	}
 }
 
-func TestWorkerToolsExcludeWebRecon(t *testing.T) {
+func TestWorkerDeferredMapsDropRetiredTools(t *testing.T) {
+	for _, name := range []string{"session_login", "ssrf_encode", "upload_probe", "injection_probe", "ssh_file_write", "ssh_process"} {
+		if deferredWorkerDomainTools[name] || intranetWorkerTools[name] {
+			t.Fatalf("retired/opt-in tool %s still has a worker deferred mapping", name)
+		}
+	}
+}
+
+func TestRenderFallbackToolsAreOptInOnly(t *testing.T) {
 	ts := NewToolSet(nil, "worker")
+	for _, name := range []string{"net_probe", "web_recon", "ssh_file_write", "ssh_process"} {
+		if !defaultUnbound[name] {
+			t.Fatalf("%s must be opt-in only", name)
+		}
+	}
+	for _, seed := range BuiltinToolSeeds() {
+		if seed.Key == "net_probe" || seed.Key == "web_recon" || seed.Key == "ssh_file_write" || seed.Key == "ssh_process" {
+			if len(seed.Agents) != 0 {
+				t.Fatalf("%s default agents = %v, want none", seed.Key, seed.Agents)
+			}
+		}
+	}
 	names := map[string]bool{}
-	for _, tool := range ts.WorkerTools() {
+	for _, tool := range ts.IntranetTools() {
 		names[tool.Name()] = true
 	}
-	if names["web_recon"] {
-		t.Fatal("web_recon should not be in the worker default toolset")
-	}
 	if !names["net_probe"] {
-		t.Fatal("net_probe should stay resident in the worker toolset")
+		t.Fatal("net_probe fallback implementation must stay available in IntranetTools")
 	}
-	if deferredWorkerDomainTools["web_recon"] {
-		t.Fatal("web_recon should not be deferred to workers")
-	}
-	for _, tool := range ts.IntranetTools() {
-		if tool.Name() == "web_recon" {
-			t.Fatal("web_recon should not be in IntranetTools")
-		}
+	if names["web_recon"] {
+		t.Fatal("web_recon should not be in IntranetTools")
 	}
 }

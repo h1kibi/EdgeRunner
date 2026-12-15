@@ -85,9 +85,16 @@ type TaskRuntimeServices struct {
 	// EvidenceHealth returns the task's report-quote aggregate for the planner
 	// projection. Nil omits it.
 	EvidenceHealth func(taskID int64) (db.FindingEvidenceHealth, error)
+	// HostToolHealth returns a compact read-only host CLI availability summary
+	// for the planner's graph_overview. Nil omits host_tools; it never changes
+	// tool binding, gating or authorization.
+	HostToolHealth func() map[string]any
 	// ServiceDefenses is the task's WAF/preflight tracker shared by every worker
 	// run and by the planner's overview.
 	ServiceDefenses *ServiceDefenses
+	// MutationLeases is the task-shared per-host mutation lease manager. Every
+	// worker of the same task receives the same instance; tasks never share one.
+	MutationLeases *MutationLeaseManager
 	// PauseIntent is wired by the engine for worker runs. It cancels ONLY the
 	// current intent when sustained target blocking is observed.
 	PauseIntent        func(taskID, intentID int64, reason string) error
@@ -99,6 +106,9 @@ type TaskRuntimeServices struct {
 	// Worker tools need it to refuse an automatic followup that would exceed the
 	// existing cap instead of silently bypassing it.
 	OpenIntentCap int
+	// Sandbox, when set, runs python_exec inside the opt-in Docker sandbox.
+	// Nil keeps the existing host interpreter behavior.
+	Sandbox *SandboxOptions
 }
 
 type taskRuntimeKey struct{}
@@ -136,11 +146,17 @@ func (t *ToolSet) applyTaskRuntime(ctx context.Context, taskID int64) (TaskRunti
 	if svc.EvidenceHealth != nil {
 		t.SetEvidenceHealth(svc.EvidenceHealth)
 	}
+	if svc.HostToolHealth != nil {
+		t.SetHostToolHealth(svc.HostToolHealth)
+	}
 	if svc.ServiceDefenses != nil {
 		t.SetServiceDefenses(svc.ServiceDefenses)
 		if svc.PauseIntent != nil {
 			svc.ServiceDefenses.SetPauseIntent(svc.PauseIntent)
 		}
+	}
+	if svc.MutationLeases != nil {
+		t.SetMutationLeaseManager(svc.MutationLeases)
 	}
 	if svc.Pivots != nil {
 		t.SetPivotManager(svc.Pivots)
@@ -194,6 +210,9 @@ func (t *ToolSet) applyTaskRuntime(ctx context.Context, taskID int64) (TaskRunti
 	}
 	if svc.OpenIntentCap > 0 {
 		t.openIntentCap = svc.OpenIntentCap
+	}
+	if svc.Sandbox != nil {
+		t.SetSandboxRuntime(svc.Sandbox)
 	}
 	return svc, true
 }
@@ -396,7 +415,7 @@ func (w *Worker) compactionWindow() int {
 }
 
 // SetProxy configures the recording proxy address that workers route target
-// traffic through, plus the CA cert path WebFetch trusts to verify HTTPS through
+// traffic through, plus the CA cert path http_request/Bash trusts to verify HTTPS through
 // that MITM proxy. Empty addr disables the hint.
 func (w *Worker) SetProxy(addr, caCert string) { w.proxyAddr, w.proxyCACert = addr, caCert }
 
@@ -452,9 +471,10 @@ const workerDefaultTmpl = `你是一个网络安全平台授权渗透测试系�
 2. 初次受阻（payload 被过滤 / 404 / 注入无回显）不代表已探透——把本意图的所有绕过手段走完再输出结论；
 3. 只在授权范围内操作。系统提示顶部若附【操作约束】，那是最高优先级红线：每条命令/探测执行前先自检，违反即不做（哪怕它落在你领到的意图里）。
 4. **红线只保护【在跑的活跃现场】**。其他 worker 正在跑的目标/端口/已建会话不要动；但对已结束意图留下的残留（旧临时端口、占坑的监听、未清理的上传文件、无人持有的临时会话），你可以、也应该清理——不要因为"别的意图碰过"就把僵尸现场供着。
-5. **发包优先用进程内 http_request**。常规 HTTP/API 探测、登录与多步会话保持优先调用 http_request，Cookie 自动写入任务 cookies/ 目录并与 curl -b/-c 共用；只有需要系统命令、原始套接字或非 HTTP 协议时才改用 Bash/curl。任务方给出低影响业务健康检查时，先 business_health action=baseline，写业务状态或发侵入请求前后用 action=check；出现 anomaly 时停止高风险写操作并记录 need_human 或复核结果，单次异常不是因果结论。
+5. **发包优先用进程内 http_request**。常规 HTTP/API 探测、登录、多步会话保持与 multipart 上传优先调用 http_request，Cookie 自动写入任务 cookies/ 目录并与 curl -b/-c 共用；只有需要系统命令、原始套接字或非 HTTP 协议时才改用 Bash/curl。端口/服务/HTTP 指纹与爬取优先通过 Bash 调用 nmap/naabu/httpx/katana 等外部工具并保存为文件，再用 ingest_scan 摄取；net_probe/web_recon 仅在外部工具不可用且被手工绑定为回退时使用。任务方给出低影响业务健康检查时，先 business_health action=baseline，写业务状态或发侵入请求前后用 action=check；出现 anomaly 时停止高风险写操作并记录 need_human 或复核结果，单次异常不是因果结论。
 6. **共享网络基础设施只读复用**。既有 VPN、隧道与转发进程属于全局共享基础设施：严禁终止任务级共享 VPN、代理、端口转发或跳板守护进程，严禁覆写宿主机默认网关路由；需要新隧道时按规划者指派的单点建立，其余意图复用同一进程与连接参数。
 7. **先确认目标防护，再决定节奏**。遇到 403、429、挑战页或连接重置，先用 waf_check 确认是否目标防护；确认后降低请求节奏或换目标，不通过重复请求硬撞。普通 403 不等于 WAF，单次 403 不能断言防护存在。
+8. **写租约互斥**。同一任务同一主机同一时间只有一个 Intent 持有修改租约；只读 GET/HEAD/OPTIONS 不占写租约，可并行。写操作收到租约冲突时，先用 lease_status 查看持有者，再按需 wait_for_lease 等待，或先做只读工作/写回阻塞事实；不要在 Bash 中 sleep 轮询。
 
 **Fail-Fast 零轮询让路铁律（最高优先级的节奏纪律）**：
 - 遇到外部前置阻塞——目标宕机、网络不通、并发环境返回 409/429、缺上游凭据、WAF 一直拦——**最多做 1 次即时核实**（一次 curl/一次连接测试），确认是外部原因后，**立刻把阻塞原因写回 record_fact（写清卡在哪一步、需要什么）然后结束本次运行让出槽位**。
@@ -1025,6 +1045,10 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	tsx.SetPeerOps(w.peerOps)
 	tsx.SetTaskID(taskID)
 	rtSvc, _ := tsx.applyTaskRuntime(ctx, taskID)
+	leaseManager := rtSvc.MutationLeases
+	if leaseManager != nil && taskID > 0 && intent != nil && intent.ID > 0 {
+		defer leaseManager.ReleaseIntent(taskID, intent.ID)
+	}
 	coverageEnabled := as == nil || as.CoverageEnabled(taskID)
 	tsx.SetCoverageEnabled(coverageEnabled)
 	if as != nil {
@@ -1049,6 +1073,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	ctx = WithRunInfo(ctx, ri)
 	tools, def, cleanup := AugmentTools(ctx, "worker", base)
 	defer cleanup()
+	tools = wrapToolsWithMutationLease(tools, leaseManager)
 	def = applyWorkerToolSelection(tsx, intent, tools, def)
 
 	// 意图是 worker 的【唯一职责、贯穿整个 run 的不变量】→ 连同启动指令、意图锚定的目标资产
@@ -1087,6 +1112,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// 意图块 → 意图锚定资产块 → 启动指令，依次追加到 system 尾部（与 constraintBlock 同一套追加法）。
 	sysBody += renderIntentTask(intent)
 	sysBody += renderPriorCheckpoint(ts, intent)
+	if intentWantsLeaseWait(intent) {
+		sysBody += "\n\n本意图已标记 wait_for_lease：写操作前先调用 lease_status 查看租约；如冲突用 wait_for_lease 等待，不要用 Bash sleep；只读 GET/HEAD/OPTIONS 不占写租约。"
+	}
 	sysBody += footholdFirstCheckBlock(tsx)
 	sysBody += accessWorkflowBlock(tsx)
 	if as != nil {
@@ -1131,13 +1159,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		DeferredTools:   def.Deferred,
 		UnlockSet:       def.Unlock,
 		PermissionMode:  permission.ModeBypass,
-		// WebFetch 走记录代理，其 HTTP 与 curl 一样被留痕；载入代理 CA 让经 MITM
-		// 重签的 HTTPS 证书能【正常校验通过】（而非关掉校验）。proxy 空则直连。
-		// 代理 URL 与 BashEnv 一样带 (task, intent) 染色凭证：WebFetch 请求因此也
-		// 归属到本次 run，代理出口的资产范围规则才能按任务生效。
-		EnableWebFetch: true,
-		WebFetchProxy:  traffic.ProxyURLWithTag(w.proxyAddr, taskID, intent.ID),
-		WebFetchCACert: w.proxyCACert,
+		EnableWebFetch:  false, // 统一使用受控的 http_request，保留出站检查与流量录制
 		// 联网搜索(可选)。ddgs 无需 key；brave-free 需 BraveKey；tavily 需 TavilyKey。
 		// WebSearchProxy 是独立的出口代理(http/https/socks5)，与记录流量的 MITM 代理无关；空则直连。
 		EnableWebSearch:       w.webSearch.Enabled,

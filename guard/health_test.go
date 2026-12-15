@@ -52,7 +52,7 @@ func TestBusinessHealthGatesOnlyHighImpactActions(t *testing.T) {
 		{"http_request", map[string]any{"method": "HEAD", "url": "https://shop.example/"}},
 		{"business_health", map[string]any{"action": "check", "url": "https://shop.example/health"}},
 		{"record_fact", map[string]any{"summary": "observed"}},
-		{"session_login", map[string]any{"host": "10.0.0.5"}},
+		{"credential_verify", map[string]any{"credential_id": 1, "target": "10.0.0.5"}},
 		{"listener_start", map[string]any{"port": 9001}},
 		{"Bash", map[string]any{"command": "id"}},
 	} {

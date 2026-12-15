@@ -42,7 +42,11 @@ func jsonResult(v any) (actool.Result, error) {
 func (s *Server) hostTools() ([]actool.CoreTool, map[string][]string) {
 	tools := append(s.m.HostTools(), s.orchestrationTools()...)
 	tools = append(tools, s.findingRetestTools()...)
-	tools = append(tools, s.platformTools()...) // 平台操作工具(建改 skill/工具/MCP，给 Auto 用)
+	tools = append(tools, s.findingCaseTools()...)             // 根因组读取/重复搜索/合并/统一报告/复核
+	tools = append(tools, s.platformTools()...)                // 平台操作工具(建改 skill/工具/MCP，给 Auto 用)
+	tools = append(tools, s.cyberMapTools()...)                // CyberMap 被动搜索工具(默认只给 planner/mainagent)
+	tools = append(tools, s.applicationModelTrafficTools()...) // 本任务流量抽取应用模型候选(只读本地/可选本地保存)
+	tools = append(tools, s.identityTools()...)                // 本任务 AD/ADCS 身份图摄取与只读查询(仅本地)
 	custom, err := s.customTools()
 	if err != nil {
 		log.Printf("[custom-tool] 加载失败: %v", err)
@@ -470,6 +474,10 @@ func (s *Server) seedOrchestrationTools() {
 		_ = s.m.PG().SeedTool(t.Name(), t.Description(), schema, autoAgents)
 	}
 	s.seedHTTPRequestBindingsAndIntercept() // http_request 入表默认绑定 + 旧拦截开关补齐
+	s.seedMutationLeaseTools()              // lease_status / wait_for_lease 入表并补默认绑定（保留用户自定义绑定）
+	s.seedCyberMapTools()                   // cybermap_search 入表并补默认绑定（保留用户自定义绑定）
+	s.seedApplicationModelTrafficTools()    // application_model_from_traffic 入表并补 worker/planner 默认绑定
+	s.seedIdentityTools()                   // identity_ingest/identity_query 入表并补 worker/planner 默认绑定
 	s.refreshBuiltinToolSchemas()
 	s.seedAutoDefaultBindings()
 	s.seedPlannerDefaultBindings()
@@ -493,11 +501,124 @@ func (s *Server) seedOrchestrationTools() {
 	s.seedFindingEvidenceQuoteSchema() // 增加报告引用核验可选参数（一次性）
 	s.seedNetworkZoneToolSchema()      // 凭据工具增加 network_zone 参数（一次性）
 	s.seedFindingWorkflowTools()
+	s.seedFindingCaseTools()
 	s.seedOASTTools()
 	s.seedDeferredInterceptTool()
+	s.retireDeprecatedToolBindings() // 下线重复工具并解除回退工具的默认绑定(一次性)
 	// 注：pentest 的默认工具绑定无需迁移——BuiltinToolSeeds 在全新初始化时就把
 	// list_assets/insert_assets/report_finding/list_findings/list_companies 连同
 	// pentest 一起 seed 好了（项目尚无旧库，不做迁移）。
+}
+
+// seedMutationLeaseTools seeds lease_status and wait_for_lease into existing
+// databases and appends their default agent bindings without overwriting any
+// custom bindings already present on those tool rows.
+func (s *Server) seedMutationLeaseTools() {
+	const flag = "mutation_lease_tools_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	wanted := map[string][]string{
+		"lease_status":   {"mainagent", "planner", "worker"},
+		"wait_for_lease": {"worker"},
+	}
+	for _, sd := range agent.BuiltinToolSeeds() {
+		agents, ok := wanted[sd.Key]
+		if !ok {
+			continue
+		}
+		schema, _ := json.Marshal(sd.Schema)
+		bindings, _ := json.Marshal(agents)
+		if err := s.m.pg.SeedTool(sd.Key, sd.Desc, schema, bindings); err != nil {
+			log.Printf("[tools] seed %s 失败，下次启动重试: %v", sd.Key, err)
+			return
+		}
+		for _, ak := range agents {
+			if err := s.m.pg.AddAgentToToolBinding(ak, []string{sd.Key}); err != nil {
+				log.Printf("[tools] %s 绑定 %s 失败，下次启动重试: %v", sd.Key, ak, err)
+				return
+			}
+		}
+	}
+	s.markMigrationDone(flag)
+}
+
+// seedCyberMapTools seeds cybermap_search into existing databases and adds its
+// default planner/mainagent bindings without overwriting any custom bindings
+// already present on the tool row.
+func (s *Server) seedCyberMapTools() {
+	const flag = "cybermap_tools_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	agents := []string{"planner", "mainagent"}
+	for _, t := range s.cyberMapTools() {
+		schema, _ := json.Marshal(t.InputSchema())
+		bindings, _ := json.Marshal(agents)
+		if err := s.m.pg.SeedTool(t.Name(), t.Description(), schema, bindings); err != nil {
+			log.Printf("[tools] seed %s 失败，下次启动重试: %v", t.Name(), err)
+			return
+		}
+		for _, ak := range agents {
+			if err := s.m.pg.AddAgentToToolBinding(ak, []string{t.Name()}); err != nil {
+				log.Printf("[tools] %s 绑定 %s 失败，下次启动重试: %v", t.Name(), ak, err)
+				return
+			}
+		}
+	}
+	s.markMigrationDone(flag)
+}
+
+// seedApplicationModelTrafficTools seeds application_model_from_traffic into
+// existing databases and adds its default worker/planner bindings without
+// overwriting any custom bindings already present on the tool row.
+func (s *Server) seedApplicationModelTrafficTools() {
+	const flag = "application_model_traffic_tool_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	agents := []string{"worker", "planner"}
+	for _, t := range s.applicationModelTrafficTools() {
+		schema, _ := json.Marshal(t.InputSchema())
+		bindings, _ := json.Marshal(agents)
+		if err := s.m.pg.SeedTool(t.Name(), t.Description(), schema, bindings); err != nil {
+			log.Printf("[tools] seed %s 失败，下次启动重试: %v", t.Name(), err)
+			return
+		}
+		for _, ak := range agents {
+			if err := s.m.pg.AddAgentToToolBinding(ak, []string{t.Name()}); err != nil {
+				log.Printf("[tools] %s 绑定 %s 失败，下次启动重试: %v", t.Name(), ak, err)
+				return
+			}
+		}
+	}
+	s.markMigrationDone(flag)
+}
+
+// seedIdentityTools seeds identity_ingest and identity_query into existing
+// databases and appends their default worker/planner bindings without
+// overwriting any custom bindings already present on the tool rows.
+func (s *Server) seedIdentityTools() {
+	const flag = "identity_tools_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	agents := []string{"worker", "planner"}
+	for _, t := range s.identityTools() {
+		schema, _ := json.Marshal(t.InputSchema())
+		bindings, _ := json.Marshal(agents)
+		if err := s.m.pg.SeedTool(t.Name(), t.Description(), schema, bindings); err != nil {
+			log.Printf("[tools] seed %s 失败，下次启动重试: %v", t.Name(), err)
+			return
+		}
+		for _, ak := range agents {
+			if err := s.m.pg.AddAgentToToolBinding(ak, []string{t.Name()}); err != nil {
+				log.Printf("[tools] %s 绑定 %s 失败，下次启动重试: %v", t.Name(), ak, err)
+				return
+			}
+		}
+	}
+	s.markMigrationDone(flag)
 }
 
 // seedOASTTools seeds the built-in OAST tools into the tools table, bound to the
@@ -516,6 +637,35 @@ func (s *Server) seedOASTTools() {
 			log.Printf("[oast] seed %s: %v", t.Name(), err)
 		}
 	}
+}
+
+// retireDeprecatedToolBindings performs the one-time catalog cleanup for the
+// tool-layer consolidation: retired tools lose every binding and are disabled,
+// while tools that remain available only as explicit opt-in fallbacks lose their
+// historical default worker/pentest bindings. The settings flag keeps later
+// manual opt-in bindings from being undone on every restart.
+func (s *Server) retireDeprecatedToolBindings() {
+	const flag = "tool_catalog_retire_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	if _, err := s.m.pg.Exec(`UPDATE tools
+SET agents='[]'::jsonb, enabled=false, updated_at=now()
+WHERE system AND key IN ('injection_probe','upload_probe','ssrf_encode','response_diff','session_login')`); err != nil {
+		log.Printf("[tools] 下线旧工具失败，下次启动重试: %v", err)
+		return
+	}
+	if _, err := s.m.pg.Exec(`UPDATE tools
+SET agents = agents - 'worker' - 'pentest', updated_at=now()
+WHERE system AND key IN ('ssh_file_write','ssh_process','net_probe','web_recon')`); err != nil {
+		log.Printf("[tools] 解除回退工具默认绑定失败，下次启动重试: %v", err)
+		return
+	}
+	if err := s.m.pg.AddAgentToToolBinding("planner", []string{"http_request"}); err != nil {
+		log.Printf("[tools] 为 planner 绑定 http_request 失败，下次启动重试: %v", err)
+		return
+	}
+	s.markMigrationDone(flag)
 }
 
 // markMigrationDone records a one-shot migration flag. It returns false and logs when
@@ -651,7 +801,7 @@ func (s *Server) seedHTTPRequestBindingsAndIntercept() {
 // SeedTool is first-insert-only, so a new tool parameter never reaches an old DB
 // otherwise. Preserves each tool's agent binding + enabled flag.
 // Bump the flag whenever these tools' schemas/descriptions change in code.
-const toolSchemaRefreshFlag = "tool_schema_refresh_v23_spawn_disabled"
+const toolSchemaRefreshFlag = "tool_schema_refresh_v25_mutation_lease"
 
 func (s *Server) refreshBuiltinToolSchemas() {
 	const flag = toolSchemaRefreshFlag
@@ -697,6 +847,8 @@ func (s *Server) refreshBuiltinToolSchemas() {
 		"record_fact": true, "add_intent": true, "report_finding": true,
 		"http_request": true, "get_worker_output": true,
 		"foothold_report": true, "prove_goal": true,
+		"credential_verify": true, "db_inspect": true, "ingest_scan": true,
+		"business_hypotheses": true,
 	}
 	for _, sd := range agent.BuiltinToolSeeds() {
 		if !refreshBuiltin[sd.Key] {
@@ -824,7 +976,7 @@ func (s *Server) reseedMainAgentPrompt() {
 // 找回。settings flag 守卫 → 只做一次。全新库无需处理(SeedPromptIfEmpty 已 seed 最新默认)。与
 // reseedGoalsPrompt 完全同构。
 func (s *Server) reseedPlannerPrompt() {
-	const flag = "planner_prompt_strategic_view_v9"
+	const flag = "planner_prompt_strategic_view_v10"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -868,7 +1020,7 @@ func (s *Server) reseedPlannerPrompt() {
 // SeedPromptIfEmpty 首插入only,旧库已有版本收不到,故用版本管理【追加一个新版本】并切过去,旧版本仍保留在历史里可找回。
 // settings flag 守卫 → 只做一次。全新库无需处理。与 reseedGoalsPrompt 完全同构。
 func (s *Server) reseedWorkerPrompt() {
-	const flag = "worker_prompt_task_bg_scope_v12"
+	const flag = "worker_prompt_task_bg_scope_v13"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}

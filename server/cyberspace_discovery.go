@@ -2,11 +2,11 @@ package server
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -19,29 +19,84 @@ import (
 	"github.com/Autumn-27/artex/db"
 )
 
-// 被动空间搜索：FOFA / Shodan 只提供候选与归属证据。
+// 被动空间测绘：通过外部 CyberMap 服务检索，EdgeRunner 只保留任务范围判定、
+// 候选准入和审查。
 //
 // 这里没有任何扫描、资产写入或意图创建路径。候选状态变化只修改候选表自身；
 // 资产写入与执行权限仍由既有资产接口和出站门禁决定。
 
 var (
-	errCyberspaceNotConfigured = errors.New("cyberspace provider is not configured")
-	errCyberspaceTimeout       = errors.New("cyberspace provider timed out")
-	errCyberspaceRateLimited   = errors.New("cyberspace provider rate limited")
-	errCyberspaceProviderFail  = errors.New("cyberspace provider failed")
-	errCyberspaceBadResponse   = errors.New("cyberspace provider returned an invalid response")
+	errCyberspaceNotConfigured  = errors.New("CyberMap 未配置")
+	errCyberspaceTimeout        = errors.New("CyberMap 请求超时")
+	errCyberspaceRateLimited    = errors.New("CyberMap 返回限流（rate_limited）")
+	errCyberspaceQuotaExhausted = errors.New("CyberMap 额度已耗尽（quota_exhausted）")
+	errCyberspaceUnauthorized   = errors.New("CyberMap 认证失败或无权访问")
+	errCyberspaceInvalidQuery   = errors.New("CyberMap 查询无效")
+	errCyberspaceNetwork        = errors.New("CyberMap 网络请求失败")
+	errCyberspaceBadResponse    = errors.New("CyberMap 返回格式错误")
+	errCyberspaceProviderFail   = errors.New("CyberMap 请求失败")
 )
 
 const (
-	cyberspaceMaxQueryBytes = 2048
-	cyberspaceMaxBodyBytes  = 64 << 10
-	cyberspaceMaxPageSize   = 100
-	cyberspaceMaxResults    = 100
-	cyberspaceMaxService    = 500
+	cyberspaceMaxQueryBytes      = 2048
+	cyberspaceMaxBodyBytes       = 64 << 10
+	cyberspaceMaxPageSize        = 100
+	cyberspaceMaxResults         = 100
+	cyberspaceMaxPage            = 1000
+	cyberspaceMaxService         = 500
+	cyberspaceMaxResponseBytes   = 4 << 20
+	cyberspaceMaxErrorBytes      = 300
+	cyberspaceMaxProviderIDRunes = 128
 )
+
+const cyberMapNotConfiguredHint = "，请在 config.json 的 cybermap.base_url 与 cybermap.token 配置服务地址和 Token（或设置环境变量 CYBERMAP_BASE_URL、CYBERMAP_SERVICE_TOKEN）后重试"
+
+// cyberspaceInputError keeps the user-facing validation message while still
+// matching errCyberspaceInvalidQuery for HTTP/tool classification.
+type cyberspaceInputError struct{ msg string }
+
+func (e *cyberspaceInputError) Error() string { return e.msg }
+func (e *cyberspaceInputError) Unwrap() error { return errCyberspaceInvalidQuery }
+
+func cyberspaceInputErrorf(format string, args ...any) error {
+	return &cyberspaceInputError{msg: fmt.Sprintf(format, args...)}
+}
+
+// CyberMap 2.0.1 REST paths per engine.
+var cyberspaceEnginePaths = map[string]string{
+	"fofa":      "/v1/search",
+	"shodan":    "/v1/shodan/search",
+	"hunter":    "/v1/hunter/search",
+	"daydaymap": "/v1/daydaymap/search",
+	"censys":    "/v1/censys/search",
+}
+
+// Fields each engine can actually return, aligned with CyberMap's unified
+// field vocabulary and DEFAULT_OUTPUT_FIELDS.
+var cyberspaceEngineFields = map[string][]string{
+	"fofa":      {"host", "protocol", "ip", "port", "title", "domain", "country", "server", "org", "asn", "cert", "icp", "cname", "lastupdatetime"},
+	"shodan":    {"host", "ip", "port", "protocol", "title", "domain", "hostnames", "country", "server", "org", "asn", "timestamp", "ssl_cn", "isp", "product", "version"},
+	"hunter":    {"host", "ip", "port", "protocol", "title", "domain", "country", "server", "org", "timestamp", "ssl_cn", "cert_sha256", "icp", "isp", "product", "version"},
+	"daydaymap": {"host", "ip", "port", "protocol", "title", "hostnames", "country", "org", "asn", "server", "timestamp", "cert", "ssl_cn", "icp_reg_name", "isp", "product"},
+	"censys":    {"host", "ip", "port", "protocol", "title", "domain", "hostnames", "country", "org", "asn", "timestamp", "server", "isp", "product", "version", "ssl_cn"},
+}
+
+// FOFA accounts without professional membership reject cname/lastupdatetime.
+// Retry once with base fields when the service reports a field-permission error.
+var cyberspaceEngineFieldFallback = map[string][]string{
+	"fofa": {"host", "protocol", "ip", "port", "title", "domain", "country", "server", "org", "asn", "cert", "icp"},
+}
+
+var cyberspaceEngineOrder = []string{"fofa", "shodan", "hunter", "daydaymap", "censys"}
+
+func validCyberspaceProvider(provider string) bool {
+	_, ok := cyberspaceEnginePaths[provider]
+	return ok
+}
 
 type cyberspaceSearchRequest struct {
 	Provider string `json:"provider"`
+	Engine   string `json:"engine"`
 	Query    string `json:"query"`
 	Page     int    `json:"page"`
 	PageSize int    `json:"page_size"`
@@ -65,11 +120,53 @@ type cyberspaceDraft struct {
 	Reason            string
 }
 
+// cyberspaceSearchSource carries only the explicit, sanitized provider trace
+// identifiers extracted from the CyberMap response metadata.
+type cyberspaceSearchSource struct {
+	ProviderJobID     string
+	ProviderRequestID string
+}
+
+type cyberspaceSearchOutcome struct {
+	Provider     string
+	Query        string
+	QueryID      int64
+	Source       cyberspaceSearchSource
+	Drafts       []cyberspaceDraft
+	Fetched      int
+	Candidates   []db.TaskCyberspaceCandidate
+	AutoAccepted int
+	Pending      int
+}
+
 type cyberspaceScopeIndex struct {
 	roots    map[string]bool
 	domains  map[string]bool
 	ips      map[string]bool
 	networks []*net.IPNet
+}
+
+type cyberMapSearchPayload struct {
+	Query  string   `json:"query"`
+	Fields []string `json:"fields"`
+	Size   int      `json:"size"`
+	Page   int      `json:"page"`
+	Full   bool     `json:"full"`
+}
+
+type cyberMapAssetRecord struct {
+	Values map[string]any `json:"values"`
+}
+
+type cyberMapSearchPage struct {
+	Records    []cyberMapAssetRecord `json:"records"`
+	Fields     []string              `json:"fields"`
+	Total      *int                  `json:"total"`
+	NextCursor *string               `json:"next_cursor"`
+	Page       *int                  `json:"page"`
+	Consumed   any                   `json:"consumed"`
+	Query      string                `json:"query"`
+	Metadata   map[string]any        `json:"metadata"`
 }
 
 func providerLabel(provider string) string {
@@ -78,19 +175,25 @@ func providerLabel(provider string) string {
 		return "FOFA"
 	case "shodan":
 		return "Shodan"
+	case "hunter":
+		return "Hunter"
+	case "daydaymap":
+		return "DayDayMap"
+	case "censys":
+		return "Censys"
 	}
 	return provider
 }
 
-func (s *Server) providerSettings(provider string) (config.CyberspaceProviderSettings, bool) {
-	switch provider {
-	case "fofa":
-		return s.cyberspace.FOFA, true
-	case "shodan":
-		return s.cyberspace.Shodan, true
-	default:
-		return config.CyberspaceProviderSettings{}, false
+func (s *Server) cyberMapConfigured() bool {
+	return strings.TrimSpace(s.cybermap.BaseURL) != "" && strings.TrimSpace(s.cybermap.Token) != ""
+}
+
+func (s *Server) cyberMapTimeout() time.Duration {
+	if s.cybermap.Timeout <= 0 {
+		return 20 * time.Second
 	}
+	return s.cybermap.Timeout
 }
 
 // ---------- GET /api/tasks/{id}/cyberspace/status ----------
@@ -101,13 +204,18 @@ func (s *Server) cyberspaceStatus(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "task not found")
 		return
 	}
-	fofa, _ := s.providerSettings("fofa")
-	shodan, _ := s.providerSettings("shodan")
+	configured := s.cyberMapConfigured()
+	providers := make(map[string]any, len(cyberspaceEngineOrder))
+	for _, engine := range cyberspaceEngineOrder {
+		providers[engine] = map[string]any{
+			"configured": configured,
+			"base_url":   strings.TrimSpace(s.cybermap.BaseURL),
+		}
+	}
 	payload := map[string]any{
-		"providers": map[string]any{
-			"fofa":   map[string]any{"configured": fofa.Key != "", "base_url": fofa.BaseURL},
-			"shodan": map[string]any{"configured": shodan.Key != "", "base_url": shodan.BaseURL},
-		},
+		"configured": configured,
+		"base_url":   strings.TrimSpace(s.cybermap.BaseURL),
+		"providers":  providers,
 	}
 	if pg := s.m.pg; pg != nil {
 		if taskID, err := parseTaskID(task.ID); err == nil {
@@ -150,18 +258,49 @@ func (s *Server) cyberspaceSearch(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	req.Provider = strings.ToLower(strings.TrimSpace(req.Provider))
-	if req.Provider != "fofa" && req.Provider != "shodan" {
-		writeErr(w, http.StatusBadRequest, "provider 必须是 fofa 或 shodan")
+	outcome, err := s.executeCyberspaceSearch(r.Context(), pg, taskID, req)
+	if err != nil {
+		s.writeCyberspaceSearchError(w, err)
 		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"provider":            outcome.Provider,
+		"query":               outcome.Query,
+		"query_id":            outcome.QueryID,
+		"provider_job_id":     outcome.Source.ProviderJobID,
+		"provider_request_id": outcome.Source.ProviderRequestID,
+		"fetched":             outcome.Fetched,
+		"saved":               len(outcome.Candidates),
+		"auto_accepted":       outcome.AutoAccepted,
+		"pending":             outcome.Pending,
+		"candidates":          outcome.Candidates,
+		"usage":               cyberspaceUsage(pg, taskID),
+	})
+}
+
+// executeCyberspaceSearch is the shared search path for the HTTP API and the
+// cybermap_search host tool: validate, query CyberMap, record the query audit,
+// and upsert candidates linked to that query and provider job.
+func (s *Server) executeCyberspaceSearch(ctx context.Context, pg *db.DB, taskID int64, req cyberspaceSearchRequest) (*cyberspaceSearchOutcome, error) {
+	if pg == nil {
+		return nil, errors.New("数据库不可用")
+	}
+	provider := strings.ToLower(strings.TrimSpace(req.Provider))
+	if provider == "" {
+		provider = strings.ToLower(strings.TrimSpace(req.Engine))
+	}
+	if !validCyberspaceProvider(provider) {
+		return nil, cyberspaceInputErrorf("provider 必须是 fofa、shodan、hunter、daydaymap 或 censys")
 	}
 	query, err := normalizeCyberspaceQuery(req.Query)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
+		return nil, cyberspaceInputErrorf("%s", err.Error())
 	}
 	if req.Page <= 0 {
 		req.Page = 1
+	}
+	if req.Page > cyberspaceMaxPage {
+		return nil, cyberspaceInputErrorf("page 不能超过 %d", cyberspaceMaxPage)
 	}
 	if req.PageSize <= 0 {
 		req.PageSize = 20
@@ -169,64 +308,75 @@ func (s *Server) cyberspaceSearch(w http.ResponseWriter, r *http.Request) {
 	if req.PageSize > cyberspaceMaxPageSize {
 		req.PageSize = cyberspaceMaxPageSize
 	}
-
-	settings, _ := s.providerSettings(req.Provider)
-	if settings.Key == "" {
-		writeErr(w, http.StatusBadRequest, fmt.Sprintf("%s 未配置，请在 config.json 的 cyberspace.%s.key 填写密钥后重试", providerLabel(req.Provider), req.Provider))
-		return
+	if !s.cyberMapConfigured() {
+		return nil, fmt.Errorf("%w%s", errCyberspaceNotConfigured, cyberMapNotConfiguredHint)
 	}
 
 	scope, err := pg.TaskCyberspaceScope(taskID)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
+		return nil, fmt.Errorf("读取任务范围失败：%w", err)
 	}
 	scopeIndex := buildCyberspaceScopeIndex(scope)
 	if query == "" {
-		query = defaultCyberspaceQuery(req.Provider, scope)
+		query = defaultCyberspaceQuery(provider, scope)
 		if query == "" {
-			writeErr(w, http.StatusBadRequest, "任务没有可用于检索的范围，请输入根域或查询")
-			return
+			if provider == "censys" {
+				return nil, cyberspaceInputErrorf(`任务范围中没有可用的 IP；Censys 仅支持按 IP 查询，请在查询中输入 IP（例如 ip="1.2.3.4"）`)
+			}
+			return nil, cyberspaceInputErrorf("任务没有可用于检索的范围，请输入根域或查询")
+		}
+	}
+	if provider == "censys" {
+		if _, ok := parseCensysEntityIP(query); !ok {
+			return nil, cyberspaceInputErrorf(`Censys 仅支持按 IP 的实体查询，请输入 IP（例如 ip="1.2.3.4"）`)
 		}
 	}
 
-	timeout := settings.Timeout
-	if timeout <= 0 {
-		timeout = 20 * time.Second
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), timeout)
+	timeout := s.cyberMapTimeout()
+	searchCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	started := time.Now()
-	drafts, err := searchCyberspaceProvider(ctx, req.Provider, settings, query, req.Page, req.PageSize)
+	fetched, err := searchCyberMapWithSource(searchCtx, s.cybermap, provider, query, req.Page, req.PageSize)
 	queryStatus := "success"
+	resultCount := 0
 	if err != nil {
 		switch {
 		case errors.Is(err, errCyberspaceTimeout):
 			queryStatus = "timeout"
 		case errors.Is(err, errCyberspaceRateLimited):
 			queryStatus = "rate_limited"
+		case errors.Is(err, errCyberspaceQuotaExhausted):
+			queryStatus = "quota_exhausted"
 		default:
 			queryStatus = "error"
 		}
+	} else {
+		resultCount = len(fetched.Drafts)
 	}
 	recordErr := ""
 	if err != nil {
-		recordErr = err.Error()
+		recordErr = cyberMapSanitize(err.Error(), s.cybermap.Token)
+	}
+	var source cyberspaceSearchSource
+	if err == nil {
+		source = fetched.Source
 	}
 	// Usage is forensic bookkeeping; a logging failure must not hide the actual
-	// provider error or results.
-	_ = pg.RecordTaskCyberspaceQuery(context.Background(), db.TaskCyberspaceQuery{
-		TaskID: taskID, Provider: req.Provider, Query: query, Page: req.Page, PageSize: req.PageSize,
-		Status: queryStatus, ResultCount: len(drafts), DurationMS: time.Since(started).Milliseconds(), Error: recordErr,
+	// service error or results.
+	queryID, _ := pg.RecordTaskCyberspaceQueryReturningID(context.Background(), db.TaskCyberspaceQuery{
+		TaskID: taskID, Provider: provider, Query: query, Page: req.Page, PageSize: req.PageSize,
+		Status: queryStatus, ResultCount: resultCount, DurationMS: time.Since(started).Milliseconds(),
+		Error: recordErr, ProviderJobID: source.ProviderJobID, ProviderRequestID: source.ProviderRequestID,
 	})
 	if err != nil {
-		s.writeCyberspaceProviderError(w, req.Provider, err)
-		return
+		return nil, err
 	}
 
-	candidates := make([]db.TaskCyberspaceCandidate, 0, len(drafts))
-	autoAccepted, pending := 0, 0
-	for _, draft := range drafts {
+	outcome := &cyberspaceSearchOutcome{
+		Provider: provider, Query: query, QueryID: queryID, Source: source,
+		Fetched: len(fetched.Drafts), Candidates: make([]db.TaskCyberspaceCandidate, 0, len(fetched.Drafts)),
+	}
+	for _, draft := range fetched.Drafts {
 		decideCyberspaceCandidate(&draft, scopeIndex)
 		input := db.TaskCyberspaceCandidateInput{
 			TaskID:            taskID,
@@ -242,30 +392,36 @@ func (s *Server) cyberspaceSearch(w http.ResponseWriter, r *http.Request) {
 			ProviderUpdatedAt: draft.ProviderUpdatedAt,
 			Status:            draft.Status,
 			Reason:            draft.Reason,
+			QueryID:           queryID,
+			ProviderJobID:     source.ProviderJobID,
 		}
 		saved, err := pg.UpsertTaskCyberspaceCandidate(input)
 		if err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
+			return nil, fmt.Errorf("保存候选失败：%w", err)
 		}
-		candidates = append(candidates, *saved)
+		outcome.Candidates = append(outcome.Candidates, *saved)
 		switch saved.Status {
 		case "auto_accepted":
-			autoAccepted++
+			outcome.AutoAccepted++
 		case "pending":
-			pending++
+			outcome.Pending++
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"provider":      req.Provider,
-		"query":         query,
-		"fetched":       len(drafts),
-		"saved":         len(candidates),
-		"auto_accepted": autoAccepted,
-		"pending":       pending,
-		"candidates":    candidates,
-		"usage":         cyberspaceUsage(pg, taskID),
-	})
+	return outcome, nil
+}
+
+func (s *Server) writeCyberspaceSearchError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, errCyberspaceNotConfigured), errors.Is(err, errCyberspaceInvalidQuery):
+		writeErr(w, http.StatusBadRequest, cyberMapSanitize(err.Error(), s.cybermap.Token))
+	case errors.Is(err, errCyberspaceTimeout), errors.Is(err, errCyberspaceRateLimited),
+		errors.Is(err, errCyberspaceQuotaExhausted), errors.Is(err, errCyberspaceUnauthorized),
+		errors.Is(err, errCyberspaceBadResponse), errors.Is(err, errCyberspaceNetwork),
+		errors.Is(err, errCyberspaceProviderFail):
+		s.writeCyberspaceProviderError(w, err)
+	default:
+		writeErr(w, http.StatusInternalServerError, cyberMapSanitize(err.Error(), s.cybermap.Token))
+	}
 }
 
 func cyberspaceUsage(pg *db.DB, taskID int64) db.TaskCyberspaceUsage {
@@ -273,19 +429,27 @@ func cyberspaceUsage(pg *db.DB, taskID int64) db.TaskCyberspaceUsage {
 	return usage
 }
 
-func (s *Server) writeCyberspaceProviderError(w http.ResponseWriter, provider string, err error) {
-	label := providerLabel(provider)
+func (s *Server) writeCyberspaceProviderError(w http.ResponseWriter, err error) {
+	message := cyberMapSanitize(err.Error(), s.cybermap.Token)
 	switch {
 	case errors.Is(err, errCyberspaceNotConfigured):
-		writeErr(w, http.StatusBadRequest, label+" 未配置")
+		writeErr(w, http.StatusBadRequest, message)
+	case errors.Is(err, errCyberspaceInvalidQuery):
+		writeErr(w, http.StatusBadRequest, message)
 	case errors.Is(err, errCyberspaceTimeout):
-		writeErr(w, http.StatusGatewayTimeout, label+" 请求超时；本次候选拉取失败，任务继续运行")
+		writeErr(w, http.StatusGatewayTimeout, message+"；本次候选拉取失败，任务继续运行")
 	case errors.Is(err, errCyberspaceRateLimited):
-		writeErr(w, http.StatusTooManyRequests, label+" 返回限流；本次候选拉取失败，任务继续运行")
+		writeErr(w, http.StatusTooManyRequests, message+"；本次候选拉取失败，任务继续运行")
+	case errors.Is(err, errCyberspaceQuotaExhausted):
+		writeErr(w, http.StatusPaymentRequired, message+"；本次候选拉取失败，任务继续运行")
+	case errors.Is(err, errCyberspaceUnauthorized):
+		writeErr(w, http.StatusBadGateway, message+"；本次候选拉取失败，任务继续运行")
 	case errors.Is(err, errCyberspaceBadResponse):
-		writeErr(w, http.StatusBadGateway, label+" 返回格式错误；本次候选拉取失败，任务继续运行")
+		writeErr(w, http.StatusBadGateway, message+"；本次候选拉取失败，任务继续运行")
+	case errors.Is(err, errCyberspaceNetwork):
+		writeErr(w, http.StatusBadGateway, message+"；本次候选拉取失败，任务继续运行")
 	default:
-		writeErr(w, http.StatusBadGateway, label+" 请求失败；本次候选拉取失败，任务继续运行")
+		writeErr(w, http.StatusBadGateway, message+"；本次候选拉取失败，任务继续运行")
 	}
 }
 
@@ -392,21 +556,174 @@ func (s *Server) cyberspaceDecideCandidate(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, candidate)
 }
 
-// ---------- provider requests ----------
+// ---------- CyberMap REST client ----------
 
-func searchCyberspaceProvider(ctx context.Context, provider string, settings config.CyberspaceProviderSettings, query string, page, pageSize int) ([]cyberspaceDraft, error) {
-	client := &http.Client{Timeout: settings.Timeout}
-	if client.Timeout <= 0 {
-		client.Timeout = 20 * time.Second
+func searchCyberMap(ctx context.Context, settings config.CyberMapSettings, provider, query string, page, pageSize int) ([]cyberspaceDraft, error) {
+	outcome, err := searchCyberMapWithSource(ctx, settings, provider, query, page, pageSize)
+	return outcome.Drafts, err
+}
+
+func searchCyberMapWithSource(ctx context.Context, settings config.CyberMapSettings, provider, query string, page, pageSize int) (cyberspaceSearchOutcome, error) {
+	path, ok := cyberspaceEnginePaths[provider]
+	if !ok {
+		return cyberspaceSearchOutcome{}, fmt.Errorf("%w: 未知引擎 %s", errCyberspaceInvalidQuery, provider)
 	}
-	switch provider {
-	case "fofa":
-		return searchFOFA(ctx, client, settings, query, page, pageSize)
-	case "shodan":
-		return searchShodan(ctx, client, settings, query, page, pageSize)
-	default:
-		return nil, errCyberspaceProviderFail
+	baseURL := strings.TrimSpace(settings.BaseURL)
+	token := strings.TrimSpace(settings.Token)
+	if baseURL == "" || token == "" {
+		return cyberspaceSearchOutcome{}, errCyberspaceNotConfigured
 	}
+	query = strings.TrimSpace(query)
+	if query == "" {
+		return cyberspaceSearchOutcome{}, fmt.Errorf("%w: 查询条件不能为空", errCyberspaceInvalidQuery)
+	}
+	if len(query) > cyberspaceMaxQueryBytes {
+		return cyberspaceSearchOutcome{}, fmt.Errorf("%w: 查询条件不能超过 %d 字节", errCyberspaceInvalidQuery, cyberspaceMaxQueryBytes)
+	}
+	if page < 1 {
+		page = 1
+	}
+	if page > cyberspaceMaxPage {
+		return cyberspaceSearchOutcome{}, fmt.Errorf("%w: page 不能超过 %d", errCyberspaceInvalidQuery, cyberspaceMaxPage)
+	}
+	if pageSize <= 0 {
+		pageSize = 20
+	}
+	if pageSize > cyberspaceMaxPageSize {
+		pageSize = cyberspaceMaxPageSize
+	}
+	if provider == "censys" {
+		if _, ok := parseCensysEntityIP(query); !ok {
+			return cyberspaceSearchOutcome{}, fmt.Errorf(`%w: Censys 仅支持按 IP 的实体查询，请输入 IP（例如 ip="1.2.3.4"）`, errCyberspaceInvalidQuery)
+		}
+	}
+	fields := cyberspaceEngineFields[provider]
+	if len(fields) == 0 {
+		return cyberspaceSearchOutcome{}, fmt.Errorf("%w: %s 缺少默认返回字段", errCyberspaceProviderFail, providerLabel(provider))
+	}
+	outcome, err := fetchCyberMapSearch(ctx, settings, path, provider, query, fields, page, pageSize)
+	if err != nil {
+		if fallback := cyberspaceEngineFieldFallback[provider]; len(fallback) > 0 && cyberMapFieldPermissionError(err) {
+			outcome, err = fetchCyberMapSearch(ctx, settings, path, provider, query, fallback, page, pageSize)
+		}
+	}
+	return outcome, err
+}
+
+func cyberMapFieldPermissionError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	lower := strings.ToLower(msg)
+	return (strings.Contains(msg, "字段") && (strings.Contains(msg, "权限") || strings.Contains(msg, "无法返回"))) ||
+		strings.Contains(lower, "field permission") || strings.Contains(lower, "unknown field")
+}
+
+func fetchCyberMapSearch(ctx context.Context, settings config.CyberMapSettings, path, provider, query string, fields []string, page, pageSize int) (cyberspaceSearchOutcome, error) {
+	token := strings.TrimSpace(settings.Token)
+	body, err := json.Marshal(cyberMapSearchPayload{
+		Query: query, Fields: fields, Size: pageSize, Page: page, Full: false,
+	})
+	if err != nil {
+		return cyberspaceSearchOutcome{}, fmt.Errorf("%w: 请求编码失败", errCyberspaceProviderFail)
+	}
+	target := strings.TrimRight(strings.TrimSpace(settings.BaseURL), "/") + path
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, strings.NewReader(string(body)))
+	if err != nil {
+		return cyberspaceSearchOutcome{}, fmt.Errorf("%w: %v", errCyberspaceNetwork, err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "EdgeRunner-CyberMap")
+
+	timeout := settings.Timeout
+	if timeout <= 0 {
+		timeout = 20 * time.Second
+	}
+	client := &http.Client{Timeout: timeout}
+	res, err := client.Do(req)
+	if err != nil {
+		return cyberspaceSearchOutcome{}, cyberspaceTransportError(err)
+	}
+	defer res.Body.Close()
+
+	raw, err := readCyberspaceBody(res.Body)
+	if err != nil {
+		return cyberspaceSearchOutcome{}, err
+	}
+	if res.StatusCode != http.StatusOK {
+		return cyberspaceSearchOutcome{}, cyberMapStatusError(res.StatusCode, raw, token)
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || !strings.HasPrefix(trimmed, "{") {
+		return cyberspaceSearchOutcome{}, fmt.Errorf("%w: CyberMap 返回了非 JSON 对象响应", errCyberspaceBadResponse)
+	}
+	var pageData cyberMapSearchPage
+	if err := json.Unmarshal(raw, &pageData); err != nil {
+		return cyberspaceSearchOutcome{}, fmt.Errorf("%w: %v", errCyberspaceBadResponse, err)
+	}
+	if len(pageData.Records) > cyberspaceMaxResults {
+		pageData.Records = pageData.Records[:cyberspaceMaxResults]
+	}
+	if len(pageData.Records) > pageSize {
+		pageData.Records = pageData.Records[:pageSize]
+	}
+	out := make([]cyberspaceDraft, 0, len(pageData.Records))
+	for _, record := range pageData.Records {
+		if draft, ok := cyberMapRecordDraft(provider, record.Values); ok {
+			out = append(out, draft)
+		}
+	}
+	return cyberspaceSearchOutcome{
+		Provider: provider, Query: query,
+		Source: cyberMapSearchSourceFromMetadata(pageData.Metadata, token),
+		Drafts: out,
+	}, nil
+}
+
+// cyberMapSearchSourceFromMetadata extracts only the explicit job/request
+// identifiers from CyberMap response metadata. Unknown metadata is ignored.
+func cyberMapSearchSourceFromMetadata(metadata map[string]any, token string) cyberspaceSearchSource {
+	return cyberspaceSearchSource{
+		ProviderJobID:     cyberMapMetadataIdentifier(metadata, token, "job_id", "jobid"),
+		ProviderRequestID: cyberMapMetadataIdentifier(metadata, token, "request_id", "requestid"),
+	}
+}
+
+func cyberMapMetadataIdentifier(metadata map[string]any, token string, keys ...string) string {
+	for key, value := range metadata {
+		for _, want := range keys {
+			if strings.EqualFold(strings.TrimSpace(key), want) {
+				return cleanCyberMapProviderIdentifier(cyberMapAnyString(value), token)
+			}
+		}
+	}
+	return ""
+}
+
+func cleanCyberMapProviderIdentifier(value, token string) string {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return ""
+	}
+	var b strings.Builder
+	for _, r := range value {
+		if unicode.IsControl(r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	out := strings.TrimSpace(b.String())
+	if token = strings.TrimSpace(token); token != "" {
+		out = strings.ReplaceAll(out, token, "[redacted]")
+	}
+	runes := []rune(out)
+	if len(runes) > cyberspaceMaxProviderIDRunes {
+		out = string(runes[:cyberspaceMaxProviderIDRunes])
+	}
+	return strings.TrimSpace(out)
 }
 
 func cyberspaceTransportError(err error) error {
@@ -417,115 +734,127 @@ func cyberspaceTransportError(err error) error {
 	if errors.As(err, &netErr) && netErr.Timeout() {
 		return errCyberspaceTimeout
 	}
-	return fmt.Errorf("%w: %v", errCyberspaceProviderFail, err)
+	return fmt.Errorf("%w: %v", errCyberspaceNetwork, err)
 }
 
-func cyberspaceStatusError(status int) error {
-	switch status {
-	case http.StatusTooManyRequests:
-		return errCyberspaceRateLimited
-	case http.StatusUnauthorized, http.StatusForbidden, http.StatusPaymentRequired:
-		return fmt.Errorf("%w: HTTP %d", errCyberspaceProviderFail, status)
+func cyberMapStatusError(status int, body []byte, token string) error {
+	code, message := cyberMapErrorInfo(body)
+	detail := strings.TrimSpace(message)
+	if code != "" {
+		if detail != "" {
+			detail = code + ": " + detail
+		} else {
+			detail = code
+		}
+	}
+	if detail == "" {
+		detail = fmt.Sprintf("HTTP %d", status)
+	}
+	detail = cyberMapSanitize(detail, token)
+	switch {
+	case status == http.StatusUnauthorized || status == http.StatusForbidden || code == "auth_failed" || code == "permission_denied":
+		return fmt.Errorf("%w: %s", errCyberspaceUnauthorized, detail)
+	case status == http.StatusTooManyRequests || code == "rate_limited":
+		return fmt.Errorf("%w: %s", errCyberspaceRateLimited, detail)
+	case status == http.StatusPaymentRequired || code == "quota_exhausted":
+		return fmt.Errorf("%w: %s", errCyberspaceQuotaExhausted, detail)
+	case code == "invalid_query" || code == "unsupported":
+		return fmt.Errorf("%w: %s", errCyberspaceInvalidQuery, detail)
+	case code == "invalid_response":
+		return fmt.Errorf("%w: %s", errCyberspaceBadResponse, detail)
+	case code == "transport_error":
+		return fmt.Errorf("%w: %s", errCyberspaceNetwork, detail)
 	default:
-		return fmt.Errorf("%w: HTTP %d", errCyberspaceProviderFail, status)
+		return fmt.Errorf("%w: HTTP %d %s", errCyberspaceProviderFail, status, detail)
 	}
 }
 
+func cyberMapErrorInfo(body []byte) (code, message string) {
+	var obj map[string]any
+	if err := json.Unmarshal(body, &obj); err != nil {
+		return "", cyberMapTruncate(strings.TrimSpace(string(body)))
+	}
+	if raw, ok := obj["error"]; ok {
+		switch typed := raw.(type) {
+		case map[string]any:
+			code = cyberMapAnyString(typed["code"])
+			message = cyberMapAnyString(typed["message"])
+		case string:
+			message = typed
+		}
+	}
+	if message == "" {
+		if detail, ok := obj["detail"]; ok {
+			switch typed := detail.(type) {
+			case string:
+				message = typed
+			default:
+				if encoded, err := json.Marshal(typed); err == nil {
+					message = string(encoded)
+				}
+			}
+		}
+	}
+	if message == "" && code == "" && len(obj) > 0 {
+		if encoded, err := json.Marshal(obj); err == nil {
+			message = string(encoded)
+		}
+	}
+	return code, cyberMapTruncate(message)
+}
+
+func cyberMapTruncate(value string) string {
+	runes := []rune(strings.TrimSpace(value))
+	if len(runes) > cyberspaceMaxErrorBytes {
+		return string(runes[:cyberspaceMaxErrorBytes])
+	}
+	return string(runes)
+}
+
+func cyberMapSanitize(value, token string) string {
+	if token = strings.TrimSpace(token); token != "" {
+		value = strings.ReplaceAll(value, token, "[redacted]")
+	}
+	return cyberMapTruncate(value)
+}
+
 func readCyberspaceBody(body io.Reader) ([]byte, error) {
-	raw, err := io.ReadAll(io.LimitReader(body, 4<<20))
+	raw, err := io.ReadAll(io.LimitReader(body, cyberspaceMaxResponseBytes+1))
 	if err != nil {
 		return nil, cyberspaceTransportError(err)
+	}
+	if len(raw) > cyberspaceMaxResponseBytes {
+		return nil, fmt.Errorf("%w: 响应正文过大", errCyberspaceBadResponse)
 	}
 	return raw, nil
 }
 
-var fofaFields = []string{
-	"host", "ip", "port", "protocol", "title", "server", "domain",
-	"cert", "asn", "org", "icp", "updated_at", "cname",
-}
+// ---------- CyberMap record mapping ----------
 
-func searchFOFA(ctx context.Context, client *http.Client, settings config.CyberspaceProviderSettings, query string, page, pageSize int) ([]cyberspaceDraft, error) {
-	if strings.TrimSpace(settings.Key) == "" {
-		return nil, errCyberspaceNotConfigured
+func cyberMapRecordDraft(provider string, values map[string]any) (cyberspaceDraft, bool) {
+	if len(values) == 0 {
+		return cyberspaceDraft{}, false
 	}
-	base := strings.TrimRight(settings.BaseURL, "/")
-	if base == "" {
-		base = "https://fofa.info"
-	}
-	values := url.Values{}
-	values.Set("qbase64", base64.StdEncoding.EncodeToString([]byte(query)))
-	values.Set("fields", strings.Join(fofaFields, ","))
-	values.Set("size", strconv.Itoa(pageSize))
-	values.Set("page", strconv.Itoa(page))
-	values.Set("key", settings.Key)
-	if settings.Email != "" {
-		values.Set("email", settings.Email)
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/v1/search/all?"+values.Encode(), nil)
-	if err != nil {
-		return nil, errCyberspaceProviderFail
-	}
-	req.Header.Set("Accept", "application/json")
-	res, err := client.Do(req)
-	if err != nil {
-		return nil, cyberspaceTransportError(err)
-	}
-	defer res.Body.Close()
-	if res.StatusCode != http.StatusOK {
-		return nil, cyberspaceStatusError(res.StatusCode)
-	}
-	body, err := readCyberspaceBody(res.Body)
-	if err != nil {
-		return nil, err
-	}
-	var data struct {
-		Error   bool       `json:"error"`
-		Results [][]string `json:"results"`
-	}
-	if err := json.Unmarshal(body, &data); err != nil {
-		return nil, fmt.Errorf("%w: invalid FOFA response", errCyberspaceBadResponse)
-	}
-	if data.Error {
-		return nil, fmt.Errorf("%w: FOFA returned an error", errCyberspaceProviderFail)
-	}
-	if len(data.Results) > cyberspaceMaxResults {
-		data.Results = data.Results[:cyberspaceMaxResults]
-	}
-	out := make([]cyberspaceDraft, 0, len(data.Results))
-	for _, row := range data.Results {
-		if draft, ok := fofaRowDraft(row); ok {
-			out = append(out, draft)
+	field := func(keys ...string) string {
+		for _, key := range keys {
+			if value := cyberMapAnyString(values[key]); value != "" {
+				return value
+			}
 		}
+		return ""
 	}
-	return out, nil
-}
-
-func fofaRowDraft(row []string) (cyberspaceDraft, bool) {
-	field := func(index int) string {
-		if index < 0 || index >= len(row) {
-			return ""
-		}
-		return strings.TrimSpace(row[index])
-	}
-	rawHost := field(0)
-	ip := field(1)
-	port := parseCyberspacePort(field(2))
-	protocol := field(3)
-	title := field(4)
-	server := field(5)
-	domainField := field(6)
-	cert := field(7)
-	asn := field(8)
-	org := field(9)
-	icp := field(10)
-	updated := field(11)
-	cname := field(12)
-
+	rawHost := field("host")
 	hostname := cyberspaceHostname(rawHost)
-	if hostname == "" {
-		hostname = db.DomainKey(domainField)
+	hostnames := splitCyberspaceCNAMEs(field("hostnames"))
+	if hostname == "" && len(hostnames) > 0 {
+		hostname = hostnames[0]
 	}
-	if net.ParseIP(hostname) != nil {
+	domainValue := db.DomainKey(field("domain"))
+	if hostname == "" && domainValue != "" {
+		hostname = domainValue
+	}
+	ip := field("ip")
+	if hostname != "" && net.ParseIP(hostname) != nil {
 		if ip == "" {
 			ip = hostname
 		}
@@ -542,16 +871,35 @@ func fofaRowDraft(row []string) (cyberspaceDraft, bool) {
 	if hostname != "" {
 		root, _ = db.RootDomain(hostname)
 	}
-	cnames := splitCyberspaceCNAMEs(cname)
-	cdnSignals := cyberspaceCDNSignals(org, asn, server, cert)
+	port := cyberMapPort(values["port"])
+	protocol := field("protocol", "base_protocol")
+	title := field("title")
+	server := field("server")
+	org := field("org", "as_org", "company")
+	asn := field("asn")
+	isp := field("isp")
+	cert := field("cert", "ssl_cn", "certificate_subject")
+	certSHA := field("cert_sha256")
+	icp := field("icp", "icp_reg_name")
+	product := field("product")
+	version := field("version")
+	updated := field("timestamp", "updated_at", "lastupdatetime", "update_time")
+	cnames := splitCyberspaceCNAMEs(field("cname"))
+	cdnSignals := cyberspaceCDNSignals(org, isp, asn, server, cert, product)
 	ownership := map[string]any{
-		"provider":    "FOFA",
-		"certificate": cert,
-		"asn":         asn,
-		"org":         org,
-		"icp":         icp,
-		"server":      server,
-		"protocol":    protocol,
+		"provider":           providerLabel(provider),
+		"certificate":        cert,
+		"certificate_sha256": certSHA,
+		"asn":                asn,
+		"org":                org,
+		"isp":                isp,
+		"icp":                icp,
+		"server":             server,
+		"protocol":           protocol,
+		"product":            product,
+		"version":            version,
+		"domain":             domainValue,
+		"hostnames":          hostnames,
 	}
 	dns := map[string]any{
 		"domain":       hostname,
@@ -564,15 +912,18 @@ func fofaRowDraft(row []string) (cyberspaceDraft, bool) {
 	if ip != "" {
 		dns["addresses"] = []string{ip}
 	}
+	if len(hostnames) > 0 {
+		dns["hostnames"] = hostnames
+	}
 	return cyberspaceDraft{
-		Source:            "fofa",
+		Source:            provider,
 		Target:            target,
-		Kind:              cyberspaceKind(hostname, port, false),
+		Kind:              cyberspaceKind(hostname, port, len(cdnSignals) > 0),
 		Hostname:          hostname,
 		RootDomain:        root,
 		IP:                ip,
 		Port:              port,
-		Service:           cyberspaceServiceSummary(title, protocol, server),
+		Service:           cyberspaceServiceSummary(title, protocol, server, product, version),
 		OwnershipEvidence: pruneCyberspaceOwnership(ownership),
 		DNSEvidence:       dns,
 		ProviderUpdatedAt: parseCyberspaceTime(updated),
@@ -581,154 +932,60 @@ func fofaRowDraft(row []string) (cyberspaceDraft, bool) {
 	}, true
 }
 
-type shodanMatch struct {
-	IPStr     string   `json:"ip_str"`
-	Port      int      `json:"port"`
-	Hostnames []string `json:"hostnames"`
-	Domains   []string `json:"domains"`
-	Org       string   `json:"org"`
-	ISP       string   `json:"isp"`
-	ASN       string   `json:"asn"`
-	Product   string   `json:"product"`
-	Version   string   `json:"version"`
-	Transport string   `json:"transport"`
-	Timestamp string   `json:"timestamp"`
-	Title     string   `json:"title"`
-	HTTP      struct {
-		Title  string `json:"title"`
-		Server string `json:"server"`
-	} `json:"http"`
-	SSL struct {
-		Cert struct {
-			Subject struct {
-				CN string `json:"CN"`
-			} `json:"subject"`
-			Issuer struct {
-				O string `json:"O"`
-			} `json:"issuer"`
-		} `json:"cert"`
-	} `json:"ssl"`
-	Location struct {
-		CountryName string `json:"country_name"`
-	} `json:"location"`
+func cyberMapAnyString(value any) string {
+	switch typed := value.(type) {
+	case string:
+		return strings.TrimSpace(typed)
+	case float64:
+		if math.IsNaN(typed) || math.IsInf(typed, 0) {
+			return ""
+		}
+		return strconv.FormatFloat(typed, 'f', -1, 64)
+	case json.Number:
+		return strings.TrimSpace(typed.String())
+	case bool:
+		if typed {
+			return "true"
+		}
+		return ""
+	case []any:
+		parts := make([]string, 0, len(typed))
+		for _, item := range typed {
+			if text := cyberMapAnyString(item); text != "" {
+				parts = append(parts, text)
+			}
+		}
+		return strings.Join(parts, ",")
+	case []string:
+		return strings.Join(typed, ",")
+	default:
+		return ""
+	}
 }
 
-func searchShodan(ctx context.Context, client *http.Client, settings config.CyberspaceProviderSettings, query string, page, pageSize int) ([]cyberspaceDraft, error) {
-	if strings.TrimSpace(settings.Key) == "" {
-		return nil, errCyberspaceNotConfigured
-	}
-	base := strings.TrimRight(settings.BaseURL, "/")
-	if base == "" {
-		base = "https://api.shodan.io"
-	}
-	values := url.Values{}
-	values.Set("key", settings.Key)
-	values.Set("query", query)
-	values.Set("page", strconv.Itoa(page))
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/shodan/host/search?"+values.Encode(), nil)
-	if err != nil {
-		return nil, errCyberspaceProviderFail
-	}
-	req.Header.Set("Accept", "application/json")
-	res, err := client.Do(req)
-	if err != nil {
-		return nil, cyberspaceTransportError(err)
-	}
-	defer res.Body.Close()
-	if res.StatusCode != http.StatusOK {
-		return nil, cyberspaceStatusError(res.StatusCode)
-	}
-	body, err := readCyberspaceBody(res.Body)
-	if err != nil {
-		return nil, err
-	}
-	var data struct {
-		Matches []shodanMatch `json:"matches"`
-	}
-	if err := json.Unmarshal(body, &data); err != nil {
-		return nil, fmt.Errorf("%w: invalid Shodan response", errCyberspaceBadResponse)
-	}
-	if len(data.Matches) > cyberspaceMaxResults {
-		data.Matches = data.Matches[:cyberspaceMaxResults]
-	}
-	out := make([]cyberspaceDraft, 0, len(data.Matches))
-	for _, match := range data.Matches {
-		if draft, ok := shodanMatchDraft(match); ok {
-			out = append(out, draft)
+func cyberMapPort(value any) *int {
+	switch typed := value.(type) {
+	case float64:
+		if math.IsNaN(typed) || math.IsInf(typed, 0) || typed != math.Trunc(typed) {
+			return nil
 		}
-	}
-	return out, nil
-}
-
-func shodanMatchDraft(match shodanMatch) (cyberspaceDraft, bool) {
-	ip := strings.TrimSpace(match.IPStr)
-	hostname := ""
-	for _, host := range match.Hostnames {
-		if host = db.DomainKey(host); host != "" && net.ParseIP(host) == nil {
-			hostname = host
-			break
+		n := int(typed)
+		if n <= 0 || n > 65535 {
+			return nil
 		}
+		return &n
+	case json.Number:
+		return parseCyberspacePort(typed.String())
+	case int:
+		if typed <= 0 || typed > 65535 {
+			return nil
+		}
+		return &typed
+	case string:
+		return parseCyberspacePort(typed)
+	default:
+		return nil
 	}
-	target := hostname
-	if target == "" {
-		target = ip
-	}
-	if target == "" {
-		return cyberspaceDraft{}, false
-	}
-	root := ""
-	if hostname != "" {
-		root, _ = db.RootDomain(hostname)
-	}
-	port := match.Port
-	var portPtr *int
-	if port > 0 {
-		portPtr = &port
-	}
-	certCN := strings.TrimSpace(match.SSL.Cert.Subject.CN)
-	certIssuer := strings.TrimSpace(match.SSL.Cert.Issuer.O)
-	service := cyberspaceServiceSummary(match.HTTP.Title, match.Title, match.Product, match.Version, match.HTTP.Server)
-	cdnSignals := cyberspaceCDNSignals(match.Org, match.ISP, match.ASN, certIssuer, match.Product, match.HTTP.Server)
-	ownership := map[string]any{
-		"provider":            "Shodan",
-		"certificate_subject": certCN,
-		"certificate_issuer":  certIssuer,
-		"asn":                 match.ASN,
-		"org":                 match.Org,
-		"isp":                 match.ISP,
-		"product":             match.Product,
-		"version":             match.Version,
-		"transport":           match.Transport,
-		"domains":             match.Domains,
-		"hostnames":           match.Hostnames,
-		"country":             match.Location.CountryName,
-	}
-	dns := map[string]any{
-		"domain":      hostname,
-		"cdn":         len(cdnSignals) > 0,
-		"cdn_signals": cdnSignals,
-		"addresses":   []string{},
-	}
-	if ip != "" {
-		dns["addresses"] = []string{ip}
-	}
-	if len(match.Domains) > 0 {
-		dns["domains"] = match.Domains
-	}
-	return cyberspaceDraft{
-		Source:            "shodan",
-		Target:            target,
-		Kind:              cyberspaceKind(hostname, portPtr, false),
-		Hostname:          hostname,
-		RootDomain:        root,
-		IP:                ip,
-		Port:              portPtr,
-		Service:           service,
-		OwnershipEvidence: pruneCyberspaceOwnership(ownership),
-		DNSEvidence:       dns,
-		ProviderUpdatedAt: parseCyberspaceTime(match.Timestamp),
-		CDN:               len(cdnSignals) > 0,
-	}, true
 }
 
 func cyberspaceHostname(raw string) string {
@@ -991,12 +1248,77 @@ func normalizeCyberspaceQuery(raw string) (string, error) {
 	return query, nil
 }
 
-// defaultCyberspaceQuery derives the provider query from task-owned scope only.
+// parseCensysEntityIP accepts Censys entity lookups (bare IP, ip="...",
+// host.ip=...). Anything else cannot be served by the Censys engine.
+func parseCensysEntityIP(query string) (string, bool) {
+	trimmed := strings.TrimSpace(query)
+	lower := strings.ToLower(trimmed)
+	for _, prefix := range []string{"host.ip", "ip"} {
+		if !strings.HasPrefix(lower, prefix) {
+			continue
+		}
+		rest := strings.TrimSpace(trimmed[len(prefix):])
+		if !strings.HasPrefix(rest, "=") {
+			continue
+		}
+		rest = strings.TrimSpace(rest[1:])
+		rest = strings.TrimSpace(strings.Trim(rest, `"'`))
+		if parsed := net.ParseIP(rest); parsed != nil {
+			return parsed.String(), true
+		}
+		return "", false
+	}
+	if parsed := net.ParseIP(strings.Trim(trimmed, `"'`)); parsed != nil {
+		return parsed.String(), true
+	}
+	return "", false
+}
+
+func cyberspaceScopeIPs(scope db.TaskCyberspaceScope) []string {
+	seen := map[string]bool{}
+	out := []string{}
+	add := func(value string) {
+		parsed := net.ParseIP(strings.TrimSpace(value))
+		if parsed == nil {
+			return
+		}
+		canonical := parsed.String()
+		if seen[canonical] {
+			return
+		}
+		seen[canonical] = true
+		out = append(out, canonical)
+	}
+	for _, ip := range scope.IPs {
+		add(ip)
+	}
+	for _, cidr := range scope.CIDRs {
+		parsed, network, err := net.ParseCIDR(strings.TrimSpace(cidr))
+		if err != nil {
+			continue
+		}
+		ones, bits := network.Mask.Size()
+		if ones == bits && parsed != nil {
+			add(parsed.String())
+		}
+	}
+	return out
+}
+
+// defaultCyberspaceQuery derives the engine query from task-owned scope only.
 // It never reads stored candidates, so a candidate cannot widen the next search.
 func defaultCyberspaceQuery(provider string, scope db.TaskCyberspaceScope) string {
+	if provider == "censys" {
+		ips := cyberspaceScopeIPs(scope)
+		if len(ips) == 0 {
+			return ""
+		}
+		return `ip="` + fofaQueryValue(ips[0]) + `"`
+	}
 	terms := []string{}
 	seenDomains := map[string]bool{}
-	if provider == "fofa" {
+	switch provider {
+	case "fofa", "hunter", "daydaymap":
 		for _, root := range scope.Roots {
 			root = db.DomainKey(root)
 			if root == "" || seenDomains[root] {
@@ -1011,7 +1333,11 @@ func defaultCyberspaceQuery(provider string, scope db.TaskCyberspaceScope) strin
 				continue
 			}
 			seenDomains[domain] = true
-			terms = append(terms, `host="`+fofaQueryValue(domain)+`"`)
+			if provider == "fofa" {
+				terms = append(terms, `host="`+fofaQueryValue(domain)+`"`)
+			} else {
+				terms = append(terms, `domain="`+fofaQueryValue(domain)+`"`)
+			}
 		}
 		for _, ip := range scope.IPs {
 			terms = append(terms, `ip="`+fofaQueryValue(ip)+`"`)

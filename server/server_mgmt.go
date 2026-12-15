@@ -870,6 +870,48 @@ func (s *Server) pgResetTool(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"ok": true})
 		return
 	}
+	// cybermap_search — default-bind to planner/mainagent.
+	cyberMapAgents, _ := json.Marshal([]string{"planner", "mainagent"})
+	for _, t := range s.cyberMapTools() {
+		if t.Name() != key {
+			continue
+		}
+		schema, _ := json.Marshal(t.InputSchema())
+		if err := pg.UpsertToolForce(t.Name(), t.Description(), schema, cyberMapAgents); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true})
+		return
+	}
+	// 身份图工具 — default-bind to worker/planner.
+	identityAgents, _ := json.Marshal([]string{"worker", "planner"})
+	for _, t := range s.identityTools() {
+		if t.Name() != key {
+			continue
+		}
+		schema, _ := json.Marshal(t.InputSchema())
+		if err := pg.UpsertToolForce(t.Name(), t.Description(), schema, identityAgents); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true})
+		return
+	}
+	// finding-case tools — default-bind to planner/reporter.
+	findingCaseAgents, _ := json.Marshal([]string{"planner", "reporter"})
+	for _, t := range s.findingCaseTools() {
+		if t.Name() != key {
+			continue
+		}
+		schema, _ := json.Marshal(t.InputSchema())
+		if err := pg.UpsertToolForce(t.Name(), t.Description(), schema, findingCaseAgents); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true})
+		return
+	}
 	writeErr(w, 404, "非内置工具或不存在: "+key)
 }
 

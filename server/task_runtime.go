@@ -599,6 +599,53 @@ func (m *Manager) attachTaskRuntime(t *Task) {
 	t.pivotCfgFn = func() pivot.Config {
 		return m.buildPivotConfig(t, taskID)
 	}
+	if taskID > 0 && t.mutationLeaseRelease == nil {
+		t.mutationLeaseRelease = func() { m.releaseTaskMutationLeases(taskID) }
+	}
+}
+
+// mutationLeaseManagerFor returns the task-shared lease manager, creating it on
+// first use. Different task ids always receive different managers.
+func (m *Manager) mutationLeaseManagerFor(taskID int64) *agent.MutationLeaseManager {
+	if m == nil || taskID <= 0 {
+		return nil
+	}
+	m.leaseMu.Lock()
+	defer m.leaseMu.Unlock()
+	if m.mutationLeases == nil {
+		m.mutationLeases = map[int64]*agent.MutationLeaseManager{}
+	}
+	mgr := m.mutationLeases[taskID]
+	if mgr == nil {
+		mgr = agent.NewMutationLeaseManager()
+		m.mutationLeases[taskID] = mgr
+	}
+	return mgr
+}
+
+func (m *Manager) releaseTaskMutationLeases(taskID int64) {
+	if m == nil || taskID <= 0 {
+		return
+	}
+	m.leaseMu.Lock()
+	mgr := m.mutationLeases[taskID]
+	m.leaseMu.Unlock()
+	if mgr != nil {
+		mgr.ReleaseTask(taskID)
+	}
+}
+
+func (m *Manager) forgetTaskMutationLeases(taskID int64) {
+	if m == nil || taskID <= 0 {
+		return
+	}
+	m.leaseMu.Lock()
+	mgr := m.mutationLeases[taskID]
+	delete(m.mutationLeases, taskID)
+	m.leaseMu.Unlock()
+	if mgr != nil {
+		mgr.ReleaseTask(taskID)
+	}
 }
 
 func (m *Manager) taskRuntimeFor(_ context.Context, taskID int64) agent.TaskRuntimeServices {
@@ -627,7 +674,10 @@ func (m *Manager) taskRuntimeFor(_ context.Context, taskID int64) agent.TaskRunt
 		CredentialAttemptLimit: m.credentialPolicy.MaxAttemptsPerTarget,
 		OpenIntentCap:          2 * m.Workers(),
 		ServiceDefenses:        m.serviceDefenses,
+		MutationLeases:         m.mutationLeaseManagerFor(taskID),
 		EvidenceHealth:         m.pg.FindingEvidenceHealth,
+		HostToolHealth:         hostToolHealthSummary,
+		Sandbox:                sandboxOptionsForManager(m),
 	}
 	if t, ok := m.Task(strconv.FormatInt(taskID, 10)); ok && t != nil && t.Guard != nil {
 		svc.GuardAttributions = t.Guard.Attributions

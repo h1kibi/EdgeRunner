@@ -172,11 +172,12 @@ func extractToken(r *http.Request) string {
 }
 
 // requireAuth wraps h with JWT validation.
-// /api/auth/* and /api/health are exempt.
+// /api/auth/* and /api/health are exempt. 精确的 /mcp 由外部 MCP 服务端 handler
+// 自己校验 Bearer API Token，不放行任何其他 /api/* 路径。
 func (s *Server) requireAuth(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
-		if strings.HasPrefix(p, "/api/auth/") || p == "/api/health" {
+		if strings.HasPrefix(p, "/api/auth/") || p == "/api/health" || p == "/mcp" {
 			h.ServeHTTP(w, r)
 			return
 		}

@@ -202,7 +202,10 @@ type ToolSet struct {
 	worker          string
 	taskID          int64 // PG tasks.id; 0 when unknown (tests / orchestrator cross-task reads)
 	artifactRoots   []string
-	httpCfg         HTTPRequestConfig
+	// sandbox, when set, runs python_exec inside the opt-in Docker sandbox
+	// instead of the host interpreter. nil keeps the existing host behavior.
+	sandbox *SandboxOptions
+	httpCfg HTTPRequestConfig
 	// defenses is the task's process-wide protection tracker (WAF preflight,
 	// pacing, block counters). nil disables the automatic preflight.
 	defenses *ServiceDefenses
@@ -280,6 +283,9 @@ type ToolSet struct {
 	// evidenceHealth, if set, returns the task's report-quote aggregate so the
 	// planner sees whether cited evidence is missing or still unassessed.
 	evidenceHealth func(taskID int64) (db.FindingEvidenceHealth, error)
+	// hostToolHealth, if set, returns a compact read-only summary of host CLI
+	// availability for graph_overview. Nil omits the host_tools block.
+	hostToolHealth func() map[string]any
 	// notifyHint, if set, wakes the planner AND records ONE "人新增了 N 条战略提示：…"
 	// trigger for a whole add_hint call (batch-aware — one call, one trigger) so the next
 	// round is told the round was fired by a new hint and spells the hint out, instead of
@@ -309,6 +315,7 @@ type ToolSet struct {
 	models         ApplicationModelStore
 	businessHealth BusinessHealthStore
 	engagement     TaskEngagement
+	mutationLeases *MutationLeaseManager
 	// requireReproduction is copied from TaskEngagement. Real engagements fail
 	// closed for high/critical findings with no structured reproduction.
 	requireReproduction bool
@@ -397,6 +404,12 @@ func (t *ToolSet) SetEvidenceHealth(fn func(taskID int64) (db.FindingEvidenceHea
 	t.evidenceHealth = fn
 }
 
+// SetHostToolHealth wires the read-only host CLI summary into graph_overview.
+// A nil callback omits host_tools (task-less tool sets and tests).
+func (t *ToolSet) SetHostToolHealth(fn func() map[string]any) {
+	t.hostToolHealth = fn
+}
+
 // SetPeerOps wires the per-task peer request registry. Workers set it on each
 // run; other agents leave it nil so the tools stay unavailable.
 func (t *ToolSet) SetPeerOps(ops PeerOps) { t.peerOps = ops }
@@ -465,6 +478,13 @@ func NewToolSet(ts *db.ExplorationStore, worker string) *ToolSet {
 // dual-write to the standalone findings table (which survives task deletion).
 func (t *ToolSet) SetTaskID(id int64) { t.taskID = id }
 
+// SetMutationLeaseManager binds the task-shared mutation lease manager.
+func (t *ToolSet) SetMutationLeaseManager(m *MutationLeaseManager) {
+	if t != nil {
+		t.mutationLeases = m
+	}
+}
+
 // SetOpenIntentCap bounds a Planner-like run's open frontier. Non-engine callers
 // (the triage followup path) use it so the same cap check applies outside
 // engine-built tool sets.
@@ -487,12 +507,21 @@ func (t *ToolSet) SetArtifactRoots(dirs ...string) {
 	t.artifactRoots = clean
 }
 
+// SetSandboxRuntime wires the optional Docker sandbox used by python_exec.
+// A nil value keeps host execution; a non-nil value with Err set refuses calls
+// without falling back to the host.
+func (t *ToolSet) SetSandboxRuntime(opts *SandboxOptions) {
+	if t != nil {
+		t.sandbox = opts
+	}
+}
+
 // SetHTTPConfig supplies the proxy tag, MITM CA, cookie dir and artifact dir used
 // by the in-process http_request tool of this run.
 func (t *ToolSet) SetHTTPConfig(cfg HTTPRequestConfig) { t.httpCfg = cfg }
 
 // SetServiceDefenses wires the task's protection tracker into http_request,
-// response_diff, waf_check and the planner/worker context summaries.
+// waf_check and the planner/worker context summaries.
 func (t *ToolSet) SetServiceDefenses(sd *ServiceDefenses) { t.defenses = sd }
 
 // SetPivotManager wires the task-scoped pivot sessions (pivot_*, net_probe,
@@ -520,14 +549,14 @@ func (t *ToolSet) SetFootholdStore(s FootholdStore) { t.footholds = s }
 func (t *ToolSet) SetEgressGuard(g *egress.Guard) { t.egress = g }
 
 // SetAuthLimiter wires the shared authentication-storm limiter for raw_path and
-// session_login.
+// credential_verify HTTP login.
 func (t *ToolSet) SetAuthLimiter(l *egress.AuthLimiter) { t.authLimit = l }
 
 // SetRawTrafficRecorder wires the traffic store used by http_request(raw_path).
 func (t *ToolSet) SetRawTrafficRecorder(r RawTrafficRecorder) { t.rawTraffic = r }
 
-// SetTrafficEvidenceReader wires the read side used by response_diff's
-// traffic:<id> sources. A nil reader makes that source unavailable.
+// SetTrafficEvidenceReader wires the read side used by the internal response
+// diff library's traffic:<id> sources. A nil reader makes that source unavailable.
 func (t *ToolSet) SetTrafficEvidenceReader(r TrafficEvidenceReader) { t.trafficEv = r }
 
 // SetListenerManager wires the task-scoped TCP callback receiver.
@@ -552,7 +581,7 @@ func (t *ToolSet) httpRequest() actool.CoreTool {
 }
 
 // resolvedHTTPConfig binds the per-run proxy, cookie, artifact and egress wiring
-// for both http_request and response_diff.
+// for http_request and the internal response diff library.
 func (t *ToolSet) resolvedHTTPConfig(ctx context.Context) HTTPRequestConfig {
 	cfg := HTTPRequestConfig{}
 	switch {
@@ -573,6 +602,10 @@ func (t *ToolSet) resolvedHTTPConfig(ctx context.Context) HTTPRequestConfig {
 		}
 	}
 	cfg.TaskID = t.taskID
+	ri := RunInfoFrom(ctx)
+	if cfg.TaskID <= 0 && ri.TaskID > 0 {
+		cfg.TaskID = ri.TaskID
+	}
 	cfg.Credentials = t.creds
 	cfg.Pivots = t.pivots
 	cfg.Egress = t.guardRef()
@@ -581,8 +614,23 @@ func (t *ToolSet) resolvedHTTPConfig(ctx context.Context) HTTPRequestConfig {
 	cfg.AutoPivotScope = t.autoPivotScope
 	cfg.PivotCloudMetadata = t.pivotCloudMetadata
 	cfg.Defenses = t.defenses
-	if ri := RunInfoFrom(ctx); ri.IntentID > 0 {
+	if ri.IntentID > 0 {
 		cfg.IntentID = ri.IntentID
+	}
+	if t.mutationLeases != nil && cfg.TaskID > 0 && cfg.IntentID > 0 && cfg.BeforeRedirect == nil {
+		leases := t.mutationLeases
+		taskID, intentID := cfg.TaskID, cfg.IntentID
+		cfg.BeforeRedirect = func(ctx context.Context, req *http.Request) error {
+			if req == nil || req.URL == nil || isReadOnlyHTTPMethod(req.Method) {
+				return nil
+			}
+			hosts := normalizeLeaseHosts([]string{req.URL.Hostname()})
+			if len(hosts) == 0 {
+				return nil
+			}
+			_, err := leases.AcquireAll(taskID, hosts, intentID)
+			return err
+		}
 	}
 	return cfg
 }
@@ -1211,6 +1259,19 @@ type intentItem struct {
 	ChainParentFindingID int64  `json:"-"`
 	ChainKind            string `json:"-"`
 	ChainExpectedImpact  string `json:"-"`
+	// WaitForLease marks an intent whose worker should check/wait for a host
+	// mutation lease before writing instead of immediately conflicting.
+	WaitForLease bool `json:"wait_for_lease"`
+}
+
+func intentWantsLeaseWait(intent *db.Node) bool {
+	if intent == nil || len(intent.Payload) == 0 {
+		return false
+	}
+	var p struct {
+		WaitForLease bool `json:"wait_for_lease"`
+	}
+	return json.Unmarshal(intent.Payload, &p) == nil && p.WaitForLease
 }
 
 // addOneIntent 创建一条意图节点并连上游血缘，返回 id。
@@ -1597,6 +1658,9 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	}
 	payload["effort"] = effort
 	payload["dimension"] = dimension
+	if it.WaitForLease {
+		payload["wait_for_lease"] = true
+	}
 	if risk != "" {
 		payload["risk"] = risk
 	}
@@ -1786,7 +1850,7 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 	return t.writeExpTool("add_intent", "生成【探索方向】写入 frontier，并连入探索链路。意图是开放的探索方向，不是固定类型——用 summary 一句话自由描述要探索/验证/利用什么。\n"+
 		"★优先批量：一轮筛出的多个新方向放进 intents 数组一次提交（比逐条调用省往返）。返回 ids 数组，与 intents 等长同序（失败项 id=0，详情见 errors）。单条则省略 intents 直接给顶层 summary。",
 		obj(map[string]any{
-			"intents":           map[string]any{"type": "array", "description": "【优先用这个】要新增的探索方向数组，按顺序处理。每个元素字段同下方顶层字段（summary/asset_ids/parent_ids/priority/continuation_of/objective/phase/expected_evidence/success_condition/effort/dimension/goal_ids/depends_on）。返回 ids 与本数组等长、同序。", "items": map[string]any{"type": "object"}},
+			"intents":           map[string]any{"type": "array", "description": "【优先用这个】要新增的探索方向数组，按顺序处理。每个元素字段同下方顶层字段（summary/asset_ids/parent_ids/priority/continuation_of/objective/phase/expected_evidence/success_condition/effort/dimension/goal_ids/depends_on/wait_for_lease）。返回 ids 与本数组等长、同序。", "items": map[string]any{"type": "object"}},
 			"summary":           str("[单条] 一句话描述这个探索方向：做什么+为什么。已写清方向即可，不依赖资产 id。"),
 			"asset_ids":         map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "本方向要测试/攻击的【目标资产 id】（尽量传，来自 list_assets）：effort=\"probe\" 的广度存活或端口测绘可绑定多个资产 id；effort=\"standard\" / \"deep\" 的漏洞验证与利用每条意图至多绑定 1 个目标资产，多台目标主机或服务请分别放入 intents 数组批量提交。用于覆盖去重与资产链路；纯全局侦察且确实没有具体目标资产时才留空。"},
 			"parent_ids":        map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "上游锚点 id（可选，0/1/多个）：本方向由哪些【已确认的事实(fact)/发现(finding)】综合得出。**只能填已存在的 fact/finding 节点 id,不能填意图/目标/提示**——意图必须锚在已确认知识上,发现驱动而非凭空规划。多个事实共同产生一个新意图就传多个;顶层全新侦察方向请留空（会自动挂到任务起点 origin fact）。传入 checkpoint 时会自动解析为其来源意图并按 continuation_of 处理。"},
@@ -1796,6 +1860,7 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 			"phase":             map[string]any{"type": "string", "enum": db.RoutePhases, "description": "路线阶段（可选）：recon/validation/exploitation/privilege/lateral/objective/verification/evidence/cleanup。接续时留空则继承。"},
 			"expected_evidence": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "预期证据（可选）：什么响应/差异才能证明本阶段成功或排除假设。"},
 			"success_condition": str("本阶段成功条件（可选）：确认什么或排除什么。"),
+			"wait_for_lease":    map[string]any{"type": "boolean", "default": false, "description": "可选，默认 false。true 表示该目标主机已有修改租约时，Worker 写操作前优先等待租约（lease_status/wait_for_lease）或先做只读工作；只读操作不占写租约。"},
 			"effort": map[string]any{
 				"type": "string", "enum": db.Efforts,
 				"description": "本意图的运行档位（可选，默认 standard）：probe=广度测绘/端口指纹/静态盘点/单接口快探（35 轮，首个周期结束即交接）；standard=常规单靶点漏洞挖掘与闭环利用、已有凭据横向验证（80 轮，有实质进展可自主续 1 周期）；deep=多步复杂利用链、反序列化/逆向/多层内网转发（130 轮，有阶段突破可自主续 2 周期）。不用填任何数字预算——档位由引擎确定性换算。",
@@ -3551,6 +3616,7 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		t.expandDigest(),
 		t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(), t.listGoals(), t.addIntent(), t.proveGoal(), t.goalMet(),
 		t.intentDependencies(),
+		t.leaseStatusTool(),
 		t.killWorkTool(), t.steerWorkTool(), t.retryWorkTool(), t.cancelIntentTool(),
 		// report_finding：规划态势研判时若自身已确证漏洞，可直接登记（与 worker 同工具）。
 		t.addFinding(),
@@ -3571,5 +3637,7 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		// 业务模型与假设：规划者需要读 application_models 并用 business_hypotheses
 		// 生成 BOLA/BFLA/租户/状态机/竞态候选，而不是只派技术漏洞方向。
 		t.applicationModelList(), t.businessHypotheses(),
+		// http_request：轻量开局探测统一走带出站检查与流量录制的受控 HTTP 入口。
+		WrapUntrustedTool(t.httpRequest(), "http_request"),
 	}
 }

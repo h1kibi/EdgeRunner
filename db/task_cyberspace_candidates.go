@@ -30,6 +30,8 @@ type TaskCyberspaceCandidate struct {
 	Reason            string          `json:"reason"`
 	CreatedAt         time.Time       `json:"created_at"`
 	UpdatedAt         time.Time       `json:"updated_at"`
+	QueryID           *int64          `json:"query_id"`
+	ProviderJobID     string          `json:"provider_job_id"`
 }
 
 // TaskCyberspaceCandidateInput is the write form. Status is computed by the
@@ -48,6 +50,8 @@ type TaskCyberspaceCandidateInput struct {
 	ProviderUpdatedAt *time.Time
 	Status            string
 	Reason            string
+	QueryID           int64
+	ProviderJobID     string
 }
 
 type TaskCyberspaceCandidatePage struct {
@@ -73,7 +77,7 @@ var (
 
 const taskCyberspaceCandidateColumns = `id, task_id, source, target, kind, root_domain, ip, COALESCE(port,0),
 COALESCE(service,''), ownership_evidence::text, dns_evidence::text, provider_updated_at,
-observed_at, status, reason, created_at, updated_at`
+observed_at, status, reason, created_at, updated_at, query_id, COALESCE(provider_job_id,'')`
 
 func scanTaskCyberspaceCandidate(sc interface{ Scan(...any) error }) (*TaskCyberspaceCandidate, error) {
 	var (
@@ -82,14 +86,19 @@ func scanTaskCyberspaceCandidate(sc interface{ Scan(...any) error }) (*TaskCyber
 		ownership    string
 		dns          string
 		providerTime sql.NullTime
+		queryID      sql.NullInt64
 	)
 	if err := sc.Scan(&c.ID, &c.TaskID, &c.Source, &c.Target, &c.Kind, &c.RootDomain, &c.IP,
 		&port, &c.Service, &ownership, &dns, &providerTime, &c.ObservedAt, &c.Status,
-		&c.Reason, &c.CreatedAt, &c.UpdatedAt); err != nil {
+		&c.Reason, &c.CreatedAt, &c.UpdatedAt, &queryID, &c.ProviderJobID); err != nil {
 		return nil, err
 	}
 	if port > 0 {
 		c.Port = &port
+	}
+	if queryID.Valid {
+		id := queryID.Int64
+		c.QueryID = &id
 	}
 	if providerTime.Valid {
 		t := providerTime.Time
@@ -106,8 +115,17 @@ func scanTaskCyberspaceCandidate(sc interface{ Scan(...any) error }) (*TaskCyber
 	return &c, nil
 }
 
+func validCyberspaceEngine(engine string) bool {
+	switch engine {
+	case "fofa", "shodan", "hunter", "daydaymap", "censys":
+		return true
+	default:
+		return false
+	}
+}
+
 func validCyberspaceSource(source string) bool {
-	return source == "fofa" || source == "shodan"
+	return validCyberspaceEngine(source)
 }
 
 func validCyberspaceKind(kind string) bool {
@@ -162,11 +180,16 @@ func (d *DB) UpsertTaskCyberspaceCandidate(input TaskCyberspaceCandidateInput) (
 	if input.Port != nil && *input.Port > 0 {
 		port = *input.Port
 	}
+	var queryID any
+	if input.QueryID > 0 {
+		queryID = input.QueryID
+	}
 	query := `
 INSERT INTO task_cyberspace_candidates(
     task_id, source, target, kind, root_domain, ip, port, service,
-    ownership_evidence, dns_evidence, provider_updated_at, status, reason)
-VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10::jsonb,$11,$12,$13)
+    ownership_evidence, dns_evidence, provider_updated_at, status, reason,
+    query_id, provider_job_id)
+VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10::jsonb,$11,$12,$13,$14,$15)
 ON CONFLICT (task_id, source, target, (COALESCE(port,0))) DO UPDATE SET
     kind=EXCLUDED.kind,
     root_domain=EXCLUDED.root_domain,
@@ -175,6 +198,8 @@ ON CONFLICT (task_id, source, target, (COALESCE(port,0))) DO UPDATE SET
     ownership_evidence=EXCLUDED.ownership_evidence,
     dns_evidence=EXCLUDED.dns_evidence,
     provider_updated_at=EXCLUDED.provider_updated_at,
+    query_id=EXCLUDED.query_id,
+    provider_job_id=EXCLUDED.provider_job_id,
     observed_at=now(),
     status=CASE WHEN task_cyberspace_candidates.status IN ('approved','rejected')
                 THEN task_cyberspace_candidates.status ELSE EXCLUDED.status END,
@@ -184,7 +209,7 @@ ON CONFLICT (task_id, source, target, (COALESCE(port,0))) DO UPDATE SET
 RETURNING ` + taskCyberspaceCandidateColumns
 	row := d.QueryRow(query, input.TaskID, input.Source, strings.TrimSpace(input.Target), input.Kind,
 		input.RootDomain, input.IP, port, input.Service, string(ownership), string(dns),
-		input.ProviderUpdatedAt, input.Status, input.Reason)
+		input.ProviderUpdatedAt, input.Status, input.Reason, queryID, input.ProviderJobID)
 	return scanTaskCyberspaceCandidate(row)
 }
 

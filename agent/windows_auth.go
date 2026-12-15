@@ -23,7 +23,7 @@ import (
 //   - SMB2：NEGOTIATE + SESSION_SETUP（NTLMSSP Type1/Type2/Type3）；
 //   - WinRM：WS-Management HTTP 端点的 Negotiate/NTLMSSP 三轮握手。
 // 不实现 SMB2 签名、会话密钥、文件/管道操作，也不执行 WinRM 命令或 WS-Management
-// 操作；能力边界在 credential_verify / db_inspect 的工具描述中明确写出。
+// 操作；能力边界在 credential_verify 的工具描述中明确写出。
 
 const (
 	smb2CommandNegotiate    = 0
@@ -52,8 +52,8 @@ const (
 )
 
 // windowsAuthError is a definite SMB/WinRM handshake outcome. Kind uses the
-// unified tool-error vocabulary so db_inspect records it in the authentication
-// matrix through the same classifier as the database drivers.
+// unified tool-error vocabulary so credential_verify records it in the
+// authentication matrix through the same classifier as the database drivers.
 type windowsAuthError struct {
 	Kind   string
 	Detail string
@@ -95,7 +95,7 @@ func windowsHandshakeDeadline(ctx context.Context) time.Time {
 
 // windowsAuthenticate performs one authentication handshake for smb or winrm.
 // dial is the caller's already-gated dialer (same pivot/egress path as
-// ssh_exec/db_inspect); this function never dials on its own.
+// ssh_exec/credential_verify); this function never dials on its own.
 func windowsAuthenticate(ctx context.Context, dial func(context.Context, string, string) (net.Conn, error), host string, port int, protocol, identity, password string, insecureTLS bool) (map[string]any, error) {
 	identity = strings.TrimSpace(identity)
 	if identity == "" {

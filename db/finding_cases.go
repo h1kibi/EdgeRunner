@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"sort"
@@ -19,13 +20,16 @@ import (
 // row, evidence, traffic bindings, reproduction and disposition. Removing a
 // member only clears findings.case_id and never deletes evidence.
 type FindingCase struct {
-	ID           int64        `json:"id"`
-	TaskID       int64        `json:"task_id"`
-	RootCauseKey string       `json:"root_cause_key"`
-	VulnClass    string       `json:"vulnclass"`
-	CreatedAt    time.Time    `json:"created_at"`
-	UpdatedAt    time.Time    `json:"updated_at"`
-	Findings     []*DBFinding `json:"findings,omitempty"`
+	ID            int64              `json:"id"`
+	TaskID        int64              `json:"task_id"`
+	RootCauseKey  string             `json:"root_cause_key"`
+	VulnClass     string             `json:"vulnclass"`
+	CreatedAt     time.Time          `json:"created_at"`
+	UpdatedAt     time.Time          `json:"updated_at"`
+	Findings      []*DBFinding       `json:"findings,omitempty"`
+	Report        *FindingCaseReport `json:"report,omitempty"`
+	ReportVersion int64              `json:"report_version,omitempty"`
+	ReportStatus  string             `json:"report_status,omitempty"`
 }
 
 // FindingRootCauseKey derives a stable, human-readable key from the fields that
@@ -116,10 +120,42 @@ func normalizeCaseToken(s string) string {
 	return s
 }
 
+// FindingRootCauseKeyForFinding derives the same root-cause key used at record
+// time from a persisted finding row.
+func FindingRootCauseKeyForFinding(f *DBFinding) string {
+	if f == nil {
+		return ""
+	}
+	rep := f.Reproduction
+	in := RecordFindingInput{
+		VulnClass: f.VulnClass, Name: f.Name, Summary: f.Summary,
+		AssetIDs: f.AssetIDs, Reproduction: &rep,
+	}
+	return FindingRootCauseKey(in, rep)
+}
+
+// FindingRootCauseEntryPointKey returns the normalized "METHOD path" entry for
+// candidate matching, or "" when the finding has no usable entry point.
+func FindingRootCauseEntryPointKey(rep Reproduction) string {
+	method, path := caseEntry(rep.EntryPoint)
+	if path == "" {
+		return ""
+	}
+	return method + " " + path
+}
+
 // assignFindingCaseTx creates or reuses the root-cause case and attaches the
 // finding. Called inside RecordFindingTx's evidence transaction.
 func assignFindingCaseTx(ctx context.Context, tx *sql.Tx, taskID, findingID int64, in RecordFindingInput, reproduction Reproduction) (int64, error) {
 	if taskID <= 0 || findingID <= 0 {
+		return 0, nil
+	}
+	var blocked bool
+	err := tx.QueryRowContext(ctx, `SELECT COALESCE(case_merge_blocked, false) FROM findings WHERE id=$1`, findingID).Scan(&blocked)
+	if err != nil {
+		return 0, err
+	}
+	if blocked {
 		return 0, nil
 	}
 	key := FindingRootCauseKey(in, reproduction)
@@ -132,7 +168,7 @@ SET updated_at=now(), vulnclass=EXCLUDED.vulnclass
 RETURNING id`, taskID, key, strings.TrimSpace(in.VulnClass)).Scan(&caseID); err != nil {
 		return 0, err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE findings SET case_id=$1 WHERE id=$2`, caseID, findingID); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE findings SET case_id=$1 WHERE id=$2 AND NOT COALESCE(case_merge_blocked, false)`, caseID, findingID); err != nil {
 		return 0, err
 	}
 	return caseID, nil
@@ -184,6 +220,9 @@ WHERE f.case_id = ANY($1) ORDER BY f.created_at DESC, f.id DESC`, caseIDs(out))
 			out[idx].Findings = append(out[idx].Findings, f)
 		}
 	}
+	if err := d.attachFindingCaseReports(out); err != nil {
+		return nil, err
+	}
 	return out, nil
 }
 
@@ -195,38 +234,215 @@ func caseIDs(cases []FindingCase) []int64 {
 	return ids
 }
 
-// RemoveFindingFromCase detaches one finding from its root-cause case while
-// preserving the finding and all of its evidence.
-func (d *DB) RemoveFindingFromCase(findingID int64) error {
-	if findingID <= 0 {
-		return fmt.Errorf("finding_id 必须为正数")
+func (d *DB) attachFindingCaseReports(cases []FindingCase) error {
+	if len(cases) == 0 {
+		return nil
 	}
-	_, err := d.Exec(`UPDATE findings SET case_id=NULL WHERE id=$1`, findingID)
-	return err
-}
-
-// AddFindingToCase attaches a finding to a case in the same task.
-func (d *DB) AddFindingToCase(caseID, findingID int64) error {
-	if caseID <= 0 || findingID <= 0 {
-		return fmt.Errorf("case_id 和 finding_id 必须为正数")
+	byID := make(map[int64]int, len(cases))
+	for i := range cases {
+		byID[cases[i].ID] = i
 	}
-	res, err := d.Exec(`UPDATE findings f SET case_id=c.id
-FROM finding_cases c
-WHERE f.id=$1 AND c.id=$2 AND f.task_id=c.task_id`, findingID, caseID)
+	rows, err := d.Query(`SELECT `+findingCaseReportCols+`
+FROM finding_case_reports WHERE case_id = ANY($1)`, caseIDs(cases))
 	if err != nil {
 		return err
 	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
-		return fmt.Errorf("finding 或 case 不存在，或不属于同一任务")
+	defer rows.Close()
+	for rows.Next() {
+		report, err := scanFindingCaseReport(rows)
+		if err != nil {
+			return err
+		}
+		if idx, ok := byID[report.CaseID]; ok {
+			cases[idx].Report = report
+			cases[idx].ReportVersion = report.Version
+			cases[idx].ReportStatus = report.Status
+		}
 	}
-	return nil
+	return rows.Err()
+}
+
+// GetFindingCase returns one root-cause case with its members and current
+// unified report, or nil when the case does not exist.
+func (d *DB) GetFindingCase(caseID int64) (*FindingCase, error) {
+	if caseID <= 0 {
+		return nil, fmt.Errorf("case_id 必须为正数")
+	}
+	var c FindingCase
+	err := d.QueryRow(`SELECT id, task_id, root_cause_key, vulnclass, created_at, updated_at
+FROM finding_cases WHERE id=$1`, caseID).Scan(&c.ID, &c.TaskID, &c.RootCauseKey, &c.VulnClass, &c.CreatedAt, &c.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	rows, err := d.Query(`SELECT `+findingSelectCols+`
+FROM findings f LEFT JOIN tasks t ON f.task_id=t.id
+WHERE f.case_id=$1 ORDER BY f.created_at DESC, f.id DESC`, caseID)
+	if err != nil {
+		return nil, err
+	}
+	findings, err := scanFindings(rows)
+	rows.Close()
+	if err != nil {
+		return nil, err
+	}
+	c.Findings = findings
+	report, err := d.GetFindingCaseReport(caseID)
+	if err != nil {
+		return nil, err
+	}
+	c.Report = report
+	if report != nil {
+		c.ReportVersion = report.Version
+		c.ReportStatus = report.Status
+	}
+	return &c, nil
+}
+
+// ListTaskFindings returns a bounded set of findings owned by one task, used by
+// duplicate search and merge validation. Rows of other tasks are never included.
+func (d *DB) ListTaskFindings(taskID int64, limit int) ([]*DBFinding, error) {
+	if taskID <= 0 {
+		return nil, fmt.Errorf("task_id 必须为正数")
+	}
+	if limit <= 0 {
+		limit = 500
+	}
+	if limit > 2000 {
+		limit = 2000
+	}
+	rows, err := d.Query(`SELECT `+findingSelectCols+`
+FROM findings f LEFT JOIN tasks t ON f.task_id=t.id
+WHERE f.task_id=$1 ORDER BY f.created_at DESC, f.id DESC LIMIT $2`, taskID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanFindings(rows)
+}
+
+func findingCaseAuditArgs(audit []string) (operator, reason string) {
+	operator = "console"
+	if len(audit) > 0 {
+		if value := strings.TrimSpace(audit[0]); value != "" {
+			operator = value
+		}
+	}
+	if len(audit) > 1 {
+		reason = strings.TrimSpace(audit[1])
+	}
+	return operator, reason
+}
+
+// RemoveFindingFromCase detaches one finding from its root-cause case while
+// preserving the finding and all of its evidence. The removal sets
+// case_merge_blocked so automatic grouping/backfill never reattaches it.
+// Optional audit arguments are operator and reason (default operator console).
+func (d *DB) RemoveFindingFromCase(findingID int64, audit ...string) error {
+	if findingID <= 0 {
+		return fmt.Errorf("finding_id 必须为正数")
+	}
+	operator, reason := findingCaseAuditArgs(audit)
+	ctx := context.Background()
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	var taskID, caseID sql.NullInt64
+	err = tx.QueryRowContext(ctx, `SELECT task_id, case_id FROM findings WHERE id=$1 FOR UPDATE`, findingID).Scan(&taskID, &caseID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("%w：finding_id=%d", ErrFindingNotFound, findingID)
+	}
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE findings SET case_id=NULL, case_merge_blocked=true WHERE id=$1`, findingID); err != nil {
+		return err
+	}
+	if caseID.Valid {
+		if _, err := tx.ExecContext(ctx, `UPDATE finding_cases SET updated_at=now() WHERE id=$1`, caseID.Int64); err != nil {
+			return err
+		}
+	}
+	caseValue := int64(0)
+	if caseID.Valid {
+		caseValue = caseID.Int64
+	}
+	summary := fmt.Sprintf("将发现 #%d 移出根因组 #%d（操作者：%s）", findingID, caseValue, operator)
+	if reason != "" {
+		summary += "；原因：" + truncateFindingCaseAudit(reason)
+	}
+	if taskID.Valid {
+		if _, err := insertFindingCaseAuditTx(ctx, tx, taskID.Int64, operator, summary, map[string]any{
+			"action": "remove", "finding_id": findingID, "case_id": caseValue,
+			"operator": operator, "reason": reason,
+		}); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// AddFindingToCase attaches a finding to a case in the same task. An explicit
+// manual add clears case_merge_blocked so later automatic grouping is allowed
+// again. Optional audit arguments are operator and reason (default console).
+func (d *DB) AddFindingToCase(caseID, findingID int64, audit ...string) error {
+	if caseID <= 0 || findingID <= 0 {
+		return fmt.Errorf("case_id 和 finding_id 必须为正数")
+	}
+	operator, reason := findingCaseAuditArgs(audit)
+	ctx := context.Background()
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	var caseTaskID int64
+	err = tx.QueryRowContext(ctx, `SELECT task_id FROM finding_cases WHERE id=$1 FOR UPDATE`, caseID).Scan(&caseTaskID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("%w：case_id=%d", ErrFindingCaseNotFound, caseID)
+	}
+	if err != nil {
+		return err
+	}
+	var findingTaskID sql.NullInt64
+	err = tx.QueryRowContext(ctx, `SELECT task_id FROM findings WHERE id=$1 FOR UPDATE`, findingID).Scan(&findingTaskID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("%w：finding_id=%d", ErrFindingNotFound, findingID)
+	}
+	if err != nil {
+		return err
+	}
+	if !findingTaskID.Valid || findingTaskID.Int64 != caseTaskID {
+		return fmt.Errorf("%w：finding_id=%d，case_id=%d", ErrFindingCaseCrossTask, findingID, caseID)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE findings SET case_id=$1, case_merge_blocked=false WHERE id=$2`, caseID, findingID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE finding_cases SET updated_at=now() WHERE id=$1`, caseID); err != nil {
+		return err
+	}
+	summary := fmt.Sprintf("将发现 #%d 加入根因组 #%d（操作者：%s）", findingID, caseID, operator)
+	if reason != "" {
+		summary += "；原因：" + truncateFindingCaseAudit(reason)
+	}
+	if _, err := insertFindingCaseAuditTx(ctx, tx, caseTaskID, operator, summary, map[string]any{
+		"action": "add", "finding_id": findingID, "case_id": caseID,
+		"operator": operator, "reason": reason,
+	}); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // BackfillFindingCases assigns cases to historical findings that predate
 // finding_cases. It reads the persisted reproduction and asset ids, so it does
 // not invent an entry point. Findings without a task or without any usable
-// root-cause signal are left ungrouped.
+// root-cause signal are left ungrouped. Findings blocked by a manual removal are
+// skipped until a human explicitly adds them to a case.
 func (d *DB) BackfillFindingCases(ctx context.Context, limit int) (int, error) {
 	if limit <= 0 || limit > 20000 {
 		limit = 5000
@@ -245,7 +461,7 @@ func (d *DB) BackfillFindingCases(ctx context.Context, limit int) (int, error) {
 SELECT id, task_id, COALESCE(vulnclass,''), COALESCE(name,''), COALESCE(summary,''),
        COALESCE(asset_ids,'[]')::text, COALESCE(reproduction,'{}')::text
 FROM findings
-WHERE task_id IS NOT NULL AND case_id IS NULL
+WHERE task_id IS NOT NULL AND case_id IS NULL AND NOT COALESCE(case_merge_blocked, false)
 ORDER BY id
 LIMIT $1`, limit)
 		if err != nil {
@@ -273,7 +489,7 @@ LIMIT $1`, limit)
 			_ = json.Unmarshal([]byte(item.repJSON), &rep)
 			input := RecordFindingInput{
 				TaskID: item.taskID, VulnClass: item.vulnClass, Name: item.name,
-				Summary: item.summary, AssetIDs: assets,
+				Summary: item.summary, AssetIDs: assets, Reproduction: &rep,
 			}
 			if _, err := assignFindingCaseTx(ctx, tx, item.taskID, item.id, input, rep); err != nil {
 				return err

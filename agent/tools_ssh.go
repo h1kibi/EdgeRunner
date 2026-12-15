@@ -6,8 +6,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -299,7 +301,7 @@ func (t *ToolSet) sshClient(ctx context.Context, pivotName, host string, port in
 		conn.Close()
 		return nil, "", allowedMethods, err
 	}
-	if err := conn.SetDeadline(time.Time{}); err != nil {
+	if err := conn.SetDeadline(time.Time{}); err != nil && !errors.Is(err, net.ErrClosed) {
 		sshConn.Close()
 		return nil, "", allowedMethods, fmt.Errorf("清除握手超时失败：%w", err)
 	}

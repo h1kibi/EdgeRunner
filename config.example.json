@@ -1,5 +1,5 @@
 {
-  "_comment": "复制为 config.json（或用环境变量 ARTEX_CONFIG 指定其它路径）。本文件含 database、skill_dir、pivot、credentials、defenses 与 cyberspace；LLM 等其余配置走环境变量或应用内设置，不在此文件。",
+  "_comment": "复制为 config.json（或用环境变量 ARTEX_CONFIG 指定其它路径）。本文件含 database、skill_dir、pivot、credentials、defenses、planner、sandbox 与 cybermap；LLM 等其余配置走环境变量或应用内设置，不在此文件。",
 
   "_comment_database": "PostgreSQL 连接。优先级：环境变量 ARTEX_PG_DSN > 本文件 database。两种写法二选一：(A) 填下面的分字段；(B) 只填 database.dsn 一个完整连接串。",
   "database": {
@@ -44,18 +44,23 @@
     "preflight_ttl_seconds": 3600
   },
 
-  "_comment_cyberspace": "被动空间搜索（FOFA / Shodan）。key 为空表示未配置，不会发起请求。base_url 可指向自建代理；timeout_seconds 默认 20。",
-  "cyberspace": {
-    "fofa": {
-      "base_url": "https://fofa.info",
-      "email": "",
-      "key": "",
-      "timeout_seconds": 20
-    },
-    "shodan": {
-      "base_url": "https://api.shodan.io",
-      "key": "",
-      "timeout_seconds": 20
-    }
+  "_comment_sandbox": "Worker 命令执行沙箱（显式启用）。mode=off 保持现有宿主机/WSL 行为；mode=docker 时 Bash 与 python_exec 在受限 Docker 容器内执行，Docker 缺失、镜像缺失、配置非法或容器启动失败都会显式报错，不会回退宿主机。image 在 docker 模式下必填，程序不会自动拉取镜像（示例：debian:bookworm-slim）。network 默认 none；network=none 时不能配置 proxy_url（容器无法访问代理）。proxy_url 仅支持 http/https/socks5/socks5h，不允许明文用户名口令。mode=docker、network 非 none 且 proxy_url 为空时，Worker Bash 与 python_exec 自动使用按任务启动的默认拒绝 Egress Proxy：代理通过 host.docker.internal 访问，使用随机临时凭据认证，仅放行任务授权 CIDR（无授权范围时拒绝全部）；显式配置 proxy_url 或 network=none 时不自动启动代理。memory_mb 默认 1024（16-65536），pids_limit 默认 256（8-8192），cpus 默认 2（0.05-64），tmpfs_mb 默认 64（1-4096），timeout_seconds 默认 120（1-7200）。环境变量 ARTEX_SANDBOX_MODE、ARTEX_SANDBOX_IMAGE、ARTEX_SANDBOX_NETWORK、ARTEX_SANDBOX_PROXY_URL、ARTEX_SANDBOX_MEMORY_MB、ARTEX_SANDBOX_PIDS_LIMIT、ARTEX_SANDBOX_CPUS、ARTEX_SANDBOX_TMPFS_MB、ARTEX_SANDBOX_TIMEOUT_SECONDS 优先于本文件。",
+  "sandbox": {
+    "mode": "off",
+    "image": "",
+    "network": "none",
+    "proxy_url": "",
+    "memory_mb": 1024,
+    "pids_limit": 256,
+    "cpus": 2,
+    "tmpfs_mb": 64,
+    "timeout_seconds": 120
+  },
+
+  "_comment_cybermap": "外部 CyberMap 服务（统一接入 FOFA / Shodan / Hunter / DayDayMap / Censys）。base_url 或 token 为空表示未配置，不会发起请求；供应商密钥只保存在 CyberMap 服务。环境变量 CYBERMAP_BASE_URL、CYBERMAP_SERVICE_TOKEN、CYBERMAP_TIMEOUT_SECONDS 优先于本文件；timeout_seconds 默认 20。token 不会写入日志或通过 API 返回。",
+  "cybermap": {
+    "base_url": "http://127.0.0.1:8000",
+    "token": "",
+    "timeout_seconds": 20
   }
 }

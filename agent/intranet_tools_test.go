@@ -246,7 +246,7 @@ func TestListenerRejectsWildcardAndLowPorts(t *testing.T) {
 func TestIntranetToolsRefuseWithoutWiring(t *testing.T) {
 	ts := NewToolSet(nil, "")
 	ts.SetTaskID(5)
-	for _, name := range []string{"pivot_open", "pivot_list", "pivot_close", "pivot_env", "foothold_report", "ssh_exec", "db_inspect", "tcp_send", "credential_list", "credential_add", "credential_verify", "session_login", "net_probe"} {
+	for _, name := range []string{"pivot_open", "pivot_list", "pivot_close", "pivot_env", "foothold_report", "ssh_exec", "db_inspect", "tcp_send", "credential_list", "credential_add", "credential_verify", "net_probe"} {
 		var tool actool.CoreTool
 		for _, candidate := range ts.IntranetTools() {
 			if candidate.Name() == name {
@@ -263,6 +263,27 @@ func TestIntranetToolsRefuseWithoutWiring(t *testing.T) {
 		}
 		if !res.IsError {
 			t.Fatalf("%s without wiring returned non-error: %s", name, res.Flatten())
+		}
+	}
+}
+
+func TestDBInspectRejectsWindowsProtocols(t *testing.T) {
+	ts := NewToolSet(nil, "")
+	ts.SetTaskID(1)
+	schema := ts.dbInspect().InputSchema()
+	props := schema["properties"].(map[string]any)
+	kindProps := props["kind"].(map[string]any)
+	enum := kindProps["enum"].([]string)
+	for _, value := range enum {
+		if value == "smb" || value == "winrm" {
+			t.Fatalf("db_inspect schema still exposes %s: %v", value, enum)
+		}
+	}
+	for _, kind := range []string{"smb", "winrm"} {
+		raw, _ := json.Marshal(map[string]any{"kind": kind, "host": "127.0.0.1"})
+		res, err := ts.dbInspect().Call(context.Background(), raw, nil)
+		if err != nil || !res.IsError || !strings.Contains(res.Flatten(), "mysql") {
+			t.Fatalf("db_inspect %s accepted: err=%v result=%s", kind, err, res.Flatten())
 		}
 	}
 }
@@ -385,19 +406,24 @@ func TestCredentialAddRejectsPlaintext(t *testing.T) {
 	}
 }
 
-func TestSessionLoginRefusesQueryCredentials(t *testing.T) {
+func TestCredentialVerifyRefusesQueryCredentials(t *testing.T) {
+	creds := newFakeCredentialService()
+	stored, _ := creds.StoreCandidate(3, db.TaskCredential{
+		Role: "web", Kind: "password", Username: "alice",
+		Endpoint: "https://login.example.invalid/", Health: "unknown",
+	}, "fixture-secret")
 	tools := NewToolSet(nil, "")
 	tools.SetTaskID(3)
-	tools.SetCredentialService(newFakeCredentialService())
-	res := callAgentTool(t, tools.sessionLogin(), map[string]any{
-		"credential_id": 1, "endpoint": "https://login.example.invalid/", "method": "get",
+	tools.SetCredentialService(creds)
+	res := callAgentTool(t, newHTTPVerifyTool(tools), map[string]any{
+		"credential_id": stored.ID, "endpoint": "https://login.example.invalid/", "method": "get",
 	})
 	if !res.IsError || !strings.Contains(res.Flatten(), "必须通过请求体提交凭据") {
 		t.Fatalf("query-based login was not refused at input validation: %s", res.Flatten())
 	}
 }
 
-func TestSessionLoginDoesNotFollowCredentialRedirect(t *testing.T) {
+func TestCredentialVerifyDoesNotFollowCredentialRedirect(t *testing.T) {
 	const canary = "fixture-login-secret"
 	requests := make(chan string, 2)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -418,7 +444,7 @@ func TestSessionLoginDoesNotFollowCredentialRedirect(t *testing.T) {
 	tools.SetTaskID(3)
 	tools.SetCredentialService(creds)
 	tools.loginEgressCheck = func(_ context.Context, _, _ string, _ int, _ string) error { return nil }
-	res := callAgentTool(t, tools.sessionLogin(), map[string]any{"credential_id": cred.ID, "endpoint": endpoint, "session": "none"})
+	res := callAgentTool(t, newHTTPVerifyTool(tools), map[string]any{"credential_id": cred.ID, "endpoint": endpoint, "session": "none"})
 	if res.IsError || strings.Contains(res.Flatten(), canary) {
 		t.Fatal("login failed or returned sensitive data")
 	}
@@ -457,7 +483,7 @@ func TestSessionLoginChecksEgressBeforeSendingSecret(t *testing.T) {
 	tools.SetTaskID(3)
 	tools.SetCredentialService(creds)
 	tools.SetEgressGuard(egress.NewGuard())
-	res := callAgentTool(t, tools.sessionLogin(), map[string]any{"credential_id": cred.ID, "endpoint": endpoint, "session": "none"})
+	res := callAgentTool(t, newHTTPVerifyTool(tools), map[string]any{"credential_id": cred.ID, "endpoint": endpoint, "session": "none"})
 	if !res.IsError || !strings.Contains(res.Flatten(), "出站") {
 		t.Fatalf("login did not surface egress rejection: %s", res.Flatten())
 	}
@@ -488,12 +514,12 @@ func TestSessionLoginStopsAtPerTargetAttemptLimit(t *testing.T) {
 	tools.SetCredentialService(svc)
 	tools.SetCredentialAttemptLimit(5)
 	tools.loginEgressCheck = func(_ context.Context, _, _ string, _ int, _ string) error { return nil }
-	res := callAgentTool(t, tools.sessionLogin(), map[string]any{"credential_id": cred.ID, "endpoint": endpoint, "session": "none"})
+	res := callAgentTool(t, newHTTPVerifyTool(tools), map[string]any{"credential_id": cred.ID, "endpoint": endpoint, "session": "none"})
 	if !res.IsError || !strings.Contains(res.Flatten(), "单目标上限") {
-		t.Fatalf("session_login ignored the attempt cap: %s", res.Flatten())
+		t.Fatalf("credential_verify ignored the attempt cap: %s", res.Flatten())
 	}
 	if requests != 0 {
-		t.Fatalf("session_login sent %d requests after the cap", requests)
+		t.Fatalf("credential_verify sent %d requests after the cap", requests)
 	}
 }
 

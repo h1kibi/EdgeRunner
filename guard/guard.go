@@ -76,8 +76,8 @@ type Guard struct {
 var readOnlyBlockedTools = map[string]bool{
 	"Bash": true, "shell_open": true, "shell_send": true, "shell_close": true,
 	"python_exec": true,
-	"ssh_exec":    true, "db_inspect": true, "tcp_send": true, "session_login": true, "credential_verify": true,
-	"upload_probe": true, "injection_probe": true, "ssh_file_write": true, "ssh_process": true,
+	"ssh_exec":    true, "db_inspect": true, "tcp_send": true, "credential_verify": true,
+	"ssh_file_write": true, "ssh_process": true,
 	"pivot_open": true, "pivot_bridge": true,
 	"listener_start": true, "listener_send": true, "listener_stop": true,
 	"nuclei": true,
@@ -96,18 +96,14 @@ var readOnlyBlockedTools = map[string]bool{
 // not in localOnlyTools and not statically classified is refused.
 var readOnlyLocalTools = map[string]bool{
 	"record_coverage": true, "list_coverage": true, "list_capabilities": true,
-	"ssrf_encode": true,
 }
 
-// delegatedEgressTools open no connection of their own. upload_probe and
-// injection_probe call http_request and the SSH post-exploitation actions call
-// ssh_exec, so the inner call performs the real egress and asset-scope check.
-// Scanning their arguments as destinations would mistake payload text (cloud
-// metadata addresses, file:// paths, uploaded file content) for a target and
-// block the structured action before the inner gate ever runs. ssrf_encode is
-// purely local construction and never dials.
+// delegatedEgressTools open no connection of their own. The SSH
+// post-exploitation actions call ssh_exec, so the inner call performs the real
+// egress and asset-scope check. Scanning their arguments as destinations would
+// mistake payload text for a target and block the structured action before the
+// inner gate ever runs.
 var delegatedEgressTools = map[string]bool{
-	"ssrf_encode": true, "upload_probe": true, "injection_probe": true,
 	"ssh_file_write": true, "ssh_process": true,
 }
 
@@ -742,7 +738,7 @@ func programActionForTool(tool string, input []byte, unwrapped bool) string {
 			return db.ProgramActionAuth
 		}
 		return db.ProgramActionScript
-	case "credential_verify", "session_login":
+	case "credential_verify":
 		return db.ProgramActionAuth
 	case "ssh_exec":
 		// Password/private-key fields are accepted for compatibility, but they
@@ -781,17 +777,6 @@ func programActionForTool(tool string, input []byte, unwrapped bool) string {
 			return db.ProgramActionAuth
 		}
 		return db.ProgramActionIntrusive
-	case "upload_probe", "injection_probe":
-		if hasPlaintextSecret(input) {
-			return db.ProgramActionAuth
-		}
-		if tool == "upload_probe" {
-			return db.ProgramActionWrite
-		}
-		return db.ProgramActionIntrusive
-	case "ssrf_encode":
-		// Pure local construction: it builds candidate URLs and never dials.
-		return db.ProgramActionRead
 	case "pivot_bridge":
 		// A bridge template is deployed on the target and keeps a durable access
 		// path, so it belongs to the persistence category rather than plain
@@ -826,7 +811,7 @@ func programActionForTool(tool string, input []byte, unwrapped bool) string {
 		// The tool itself rejects anything except GET/HEAD; classify it so an
 		// allowlist that excludes reads also excludes this nested probe.
 		return db.ProgramActionRead
-	case "response_diff", "web_recon", "WebFetch", "Read", "Grep", "Glob":
+	case "web_recon", "WebFetch", "Read", "Grep", "Glob":
 		return db.ProgramActionRead
 	}
 	return ""
@@ -1018,8 +1003,6 @@ func (g *Guard) postToolUse(_ context.Context, ev hook.Event) hook.Result {
 		class = classifyBashAttribution(ev.Result, ev.IsError)
 	case "http_request":
 		class = classifyHTTPAttribution(ev.Result)
-	case "response_diff":
-		class = classifyDiffAttribution(ev.Result)
 	default:
 		return hook.Result{}
 	}
@@ -1069,30 +1052,6 @@ func classifyHTTPAttribution(result []byte) string {
 		return "blocked"
 	case "502", "503":
 		if reChallengeMarker.Match(result) {
-			return "blocked"
-		}
-	}
-	return ""
-}
-
-// classifyDiffAttribution reads response_diff's structured status_diff. Body
-// challenge markers are not available in the diff output, so status is the
-// signal here.
-func classifyDiffAttribution(result []byte) string {
-	var out struct {
-		StatusDiff *struct {
-			A int `json:"a"`
-			B int `json:"b"`
-		} `json:"status_diff"`
-	}
-	if json.Unmarshal(result, &out) != nil || out.StatusDiff == nil {
-		return ""
-	}
-	for _, status := range []int{out.StatusDiff.A, out.StatusDiff.B} {
-		switch status {
-		case 429:
-			return "rate_limited"
-		case 403:
 			return "blocked"
 		}
 	}

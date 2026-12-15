@@ -68,7 +68,7 @@ func TestWorkerToolsFrameTargetFacingResults(t *testing.T) {
 	ts := NewToolSet(nil, "")
 	want := map[string]bool{
 		"http_request": false, "ssh_exec": false, "db_inspect": false, "business_probe": false,
-		"python_exec": false, "waf_check": false, "response_diff": false,
+		"python_exec": false, "waf_check": false, "web_recon": false,
 		"net_probe": false, "tcp_send": false, "listener_sessions": false,
 		"ingest_scan": false, "whitebox_scan": false, "lookup_intel": false, "business_health": false,
 	}

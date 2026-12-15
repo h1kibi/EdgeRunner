@@ -31,7 +31,7 @@ description: 取得初始访问或可用凭据后，执行会话稳定、提权�
 - 验证任何凭据前，先用 `net_context` 或只读目录查询确认账号锁定策略：`lockoutThreshold`、`lockoutDuration`、`lockoutObservationWindow`。
 - 无法确认锁定策略时不提交密码验证，改用哈希、票据或已有会话确认身份。
 - 每个登录入口默认最多尝试 3 组凭据；达到上限即停止，改走只读枚举。
-- 凭据只通过 `session_login` 提交，禁止手工拼接认证请求。
+- 凭据只通过 `credential_verify` 提交（用 protocol 区分 http/https/ssh/数据库/smb/winrm），禁止手工拼接认证请求。
 
 ### 采样上限
 
@@ -50,10 +50,10 @@ description: 取得初始访问或可用凭据后，执行会话稳定、提权�
 | `pivot_env` | 需要读取任务注入的代理、DNS 或环境变量 | 只读，不回写宿主机环境 |
 | `foothold_report` | 立足点首检结束后写回自身接口、网关、接口配置与真实响应观测 | 只写观测；不产生授权，网关资产自动降权 |
 | `net_context` | 确认当前网段、路由、已登记资产与锁定策略 | 横向移动前必跑 |
-| `net_probe` | 确认端口开放与协议指纹 | 单端口单次探测；全端口扫描须任务明确允许 |
+| `Bash` + `ingest_scan` | 用 nmap/naabu/httpx 确认端口开放与协议指纹，输出经 `ingest_scan` 摄取 | 单端口单次探测；全端口扫描须任务明确允许；外部工具缺失时才手工绑定 `net_probe` 回退 |
 | `ssh_exec` | 在 Linux 目标上执行只读命令 | 非交互执行，命令与输出完整记录 |
 | `db_inspect` | 确认数据库访问级别与表结构 | 只读查询，结果行数 ≤10 |
-| `session_login` | 提交凭据建立会话 | 入口唯一；先查锁定策略，最多 3 组 |
+| `credential_verify` | 提交凭据做受控认证核验（HTTP/SSH/数据库/smb/winrm） | 入口唯一；先查锁定策略，最多 3 组 |
 | `python_exec` | 解析命令输出、构造探测请求、整理票据线索 | 不用于修改目标状态 |
 | `read_output` | 读取 `cmd-output/` 与 `tasks/<id>/shared/` 下的结果文件 | 按 `offset` 与 `lines` 分页，单次 ≤500 行 |
 
@@ -61,7 +61,7 @@ description: 取得初始访问或可用凭据后，执行会话稳定、提权�
 
 1. 先 `net_context` 确认范围与锁定策略，再选通道工具。
 2. 需要命令执行时优先 `ssh_exec`；本地解析与后处理用 `python_exec`。
-3. 凭据确认只走 `session_login`；数据库只读确认走 `db_inspect`。
+3. 凭据确认只走 `credential_verify`；数据库只读确认走 `db_inspect`。
 4. 结果文件统一用 `read_output` 分页读取，不整文件载入。
 
 ---
@@ -71,7 +71,7 @@ description: 取得初始访问或可用凭据后，执行会话稳定、提权�
 ### 每次动作后
 
 - [ ] 用 `record_fact` 记录：主机、账号、权限级别、执行工具、命令或参数摘要、结果。
-- [ ] 附可复核的凭据：`session_login` 返回的会话标识，或 `ssh_exec`、`db_inspect`、`net_probe` 的原始输出片段。
+- [ ] 附可复核的凭据：`credential_verify` 返回的认证结果，或 `ssh_exec`、`db_inspect`、`Bash`/`ingest_scan` 的原始输出片段。
 - [ ] 提权线索只记录观察到的配置与版本，附带命令回执，不写成结论性判断。
 
 ### 汇报时

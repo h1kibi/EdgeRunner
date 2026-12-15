@@ -215,39 +215,8 @@ type sessionLoginInput struct {
 	ParsedURL *url.URL `json:"-"`
 }
 
-func (t *ToolSet) sessionLogin() actool.CoreTool {
-	return writeTool("session_login",
-		"用任务账本凭据发起一次受控登录：校验 endpoint 与凭据绑定，401 记为明确拒绝并按连续两次熔断，403/429 可能来自 WAF 或前置代理，记为结果未知且不计认证失败。2xx 响应、Set-Cookie 和调用方指定的 token_field 都受目标控制，不能证明认证成功；只有 verify_url 的独立验证通过（匿名请求被拒绝，Cookie 或令牌单独访问成功）才记成功，且只登记实际通过的能力，否则记为未知并等待复核。可选 TOTP（单独的 totp_credential_id），登录得到的 Cookie 写入任务 Netscape cookie jar 供后续 http_request 复用；发送前执行出站检查与按身份、目标、协议合并计算的上限；network_zone 不拆分预算；可选经 pivot 转发。口令不出现在结果里。",
-		obj(map[string]any{
-			"credential_id":      idp("任务账本凭据 id"),
-			"network_zone":       str("可选：本次登录记录使用的网络区（取 graph_overview/credential_matrix 的 network_zone）；认证预算合并同一目标的所有网络区"),
-			"endpoint":           str("登录地址，必须与凭据的 endpoint 同主机"),
-			"pivot":              str("经哪个跳板（可选）"),
-			"session":            str("Cookie 会话名，默认 default"),
-			"method":             str("HTTP 方法，默认 POST；不允许 GET、HEAD 或 CONNECT"),
-			"username_field":     str("用户名字段名，默认 username"),
-			"password_field":     str("口令字段名，默认 password"),
-			"totp_field":         str("动态口令字段名；填写时配合 totp_credential_id"),
-			"totp_credential_id": idp("TOTP 种子的凭据 id"),
-			"token_field":        str("可选：响应 JSON 顶层字段名；字段值仅登记为可注入请求头的凭据，不证明认证成功"),
-			"verify_url":         str("可选：需要登录才能访问的验证地址，必须与登录目标同源（协议、主机与端口一致）；匿名请求返回 401/403 后，Cookie 与令牌分别单独访问，只有成功的对应能力才记为已验证"),
-			"token_header":       str("令牌注入请求头名，默认 Authorization"),
-			"token_prefix":       str("令牌前缀，默认 Authorization 使用 Bearer；其他头默认不加前缀"),
-			"extra_fields":       map[string]any{"type": "object", "description": "附加表单字段"},
-			"timeout_sec":        intp("超时秒数，默认 15"),
-			"insecure_tls":       map[string]any{"type": "boolean", "description": "跳过 TLS 校验"},
-		}, "credential_id", "endpoint"),
-		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
-			var a sessionLoginInput
-			if err := json.Unmarshal(in, &a); err != nil {
-				return actool.Errorf("session_login 参数不是合法 JSON：" + err.Error()), nil
-			}
-			return t.performSessionLogin(ctx, a)
-		})
-}
-
-// performSessionLogin is the typed core shared by session_login and
-// credential_verify. Callers validate their own wrapper input once.
+// performSessionLogin is the typed HTTP login core reached through
+// credential_verify's HTTP branch. Callers validate their own wrapper input once.
 func (t *ToolSet) performSessionLogin(ctx context.Context, a sessionLoginInput) (result actool.Result, resultErr error) {
 	zone, err := db.NormalizeTaskNetworkZone(t.taskID, a.NetworkZone)
 	if err != nil {
@@ -255,10 +224,10 @@ func (t *ToolSet) performSessionLogin(ctx context.Context, a sessionLoginInput) 
 	}
 	a.NetworkZone = zone
 	if t.creds == nil {
-		return actool.Errorf("session_login 需要任务凭据服务；当前运行未配置"), nil
+		return actool.Errorf("HTTP 登录需要任务凭据服务；当前运行未配置"), nil
 	}
 	if t.taskID <= 0 {
-		return actool.Errorf("session_login 需要任务上下文"), nil
+		return actool.Errorf("HTTP 登录需要任务上下文"), nil
 	}
 	if a.CredentialID <= 0 {
 		return actool.Errorf("credential_id 必填"), nil
@@ -866,17 +835,18 @@ type credentialVerifyInput struct {
 	TokenHeader      string          `json:"token_header"`
 	TokenPrefix      string          `json:"token_prefix"`
 	VerifyURL        string          `json:"verify_url"`
+	Method           string          `json:"method"`
 }
 
 // credentialVerify is the single controlled authentication-matrix entry point.
 // It resolves the protocol from the credential/target (or a unique sibling asset
 // when both are absent), enforces the per-target attempt budget and the
 // credential breaker, then delegates to the typed HTTP login core, performs an
-// SSH handshake, an SMB/WinRM authentication handshake, or hands database
+// SSH handshake or an SMB/WinRM authentication handshake, or hands database
 // targets to db_inspect. Secrets never enter the result.
 func (t *ToolSet) credentialVerify() actool.CoreTool {
 	return writeTool("credential_verify",
-		"用任务账本凭据对单个目标做一次受控认证核验（HTTP登录、SSH握手、mysql/postgres/redis/mssql连通认证，或 smb/winrm的 NTLMv2认证握手）。HTTP只在 verify_url独立验证通过时记为认证成功，仅登记 Cookie或令牌单独验证通过的能力，2xx响应与 token_field本身不构成证明。目标省略且凭据未登记 endpoint时，从同族资产推断唯一主机与端口协议，多个候选要求显式 target。凭据熔断与按身份、目标、协议合并计算的单目标尝试上限生效；network_zone不拆分预算；出站检查拒绝不会发送凭据，也不计入尝试。数据库核验交给 db_inspect统一解密与回写认证矩阵；smb/winrm同样交给 db_inspect的 ping握手：smb只完成 SMB2协商与 NTLMv2会话认证，winrm只完成 /wsman的 Negotiate/NTLMv2握手，不执行任何文件、管道、命令或 WS-Management操作；Kerberos、证书认证与哈希传递不支持。仅返回状态，不返回口令。",
+		"用任务账本凭据对单个目标做一次受控认证核验（HTTP登录、SSH握手、mysql/postgres/redis/mssql连通认证，或 smb/winrm的 NTLMv2认证握手）。HTTP只在 verify_url独立验证通过时记为认证成功，仅登记 Cookie或令牌单独验证通过的能力，2xx响应与 token_field本身不构成证明；HTTP 登录字段包括 method、session、totp_field/totp_credential_id、extra_fields、token_field/token_header/token_prefix 与 verify_url。目标省略且凭据未登记 endpoint时，从同族资产推断唯一主机与端口协议，多个候选要求显式 target。凭据熔断与按身份、目标、协议合并计算的单目标尝试上限生效；network_zone 不单独划分预算；出站检查拒绝不会发送凭据，也不计入尝试。数据库核验交给 db_inspect统一解密与回写认证矩阵；smb/winrm由本工具直接完成 NTLMv2 握手并回写认证矩阵。",
 		obj(map[string]any{
 			"credential_id":      idp("任务账本凭据 id（必填）"),
 			"network_zone":       str("可选：本次核验记录使用的网络区（取 graph_overview/credential_matrix的 network_zone）；认证预算合并同一目标的所有网络区"),
@@ -890,6 +860,7 @@ func (t *ToolSet) credentialVerify() actool.CoreTool {
 			"password_field":     str("HTTP 口令字段名，默认 password"),
 			"extra_fields":       map[string]any{"type": "object", "description": "HTTP 附加表单字段"},
 			"session":            str("HTTP Cookie 会话名，默认 default"),
+			"method":             str("HTTP 方法，默认 POST；不允许 GET、HEAD 或 CONNECT"),
 			"totp_field":         str("HTTP 动态口令字段名"),
 			"totp_credential_id": idp("HTTP TOTP 种子凭据 id"),
 			"token_field":        str("可选：响应 JSON 顶层字段名；字段值仅登记为可注入请求头的凭据，不证明认证成功"),
@@ -978,8 +949,10 @@ func (t *ToolSet) credentialVerify() actool.CoreTool {
 			case "ssh":
 				return t.verifyCredentialSSH(ctx, cred, a, target)
 
-			case "mysql", "postgres", "redis", "mssql", "smb", "winrm":
+			case "mysql", "postgres", "redis", "mssql":
 				return t.verifyCredentialDB(ctx, cred, a, target, protocol)
+			case "smb", "winrm":
+				return t.verifyCredentialWindows(ctx, cred, a, target, protocol)
 			default:
 				return actool.Errorf(fmt.Sprintf("不支持的核验协议：%s（可用 auto/http/https/ssh/mysql/postgres/redis/mssql/smb/winrm）", protocol)), nil
 			}
@@ -997,6 +970,7 @@ func (t *ToolSet) verifyCredentialHTTP(ctx context.Context, a credentialVerifyIn
 		Endpoint:         u.String(),
 		Pivot:            a.Pivot,
 		Session:          a.Session,
+		Method:           a.Method,
 		UsernameField:    a.UsernameField,
 		PasswordField:    a.PasswordField,
 		ExtraFields:      a.ExtraFields,
@@ -1115,6 +1089,123 @@ func (t *ToolSet) verifyCredentialSSH(ctx context.Context, cred *db.TaskCredenti
 	if serr := budget.settle(db.AttemptOK, "", "", true); serr != nil {
 		return actool.Errorf(fmt.Sprintf("SSH 认证已成功但结果未记录：%s", serr.Error())), nil
 	}
+	return jsonResult(out)
+}
+
+// verifyCredentialWindows performs one SMB/WinRM NTLMv2 handshake through the
+// same egress, pivot, attempt-budget and matrix writeback paths as SSH and
+// database verification. It never accepts hash/pass-the-hash credentials.
+func (t *ToolSet) verifyCredentialWindows(ctx context.Context, cred *db.TaskCredential, a credentialVerifyInput, target, kind string) (result actool.Result, resultErr error) {
+	var host string
+	var port int
+	defaultPort := defaultPortForProtocol(kind)
+	if u, err := url.Parse(target); err == nil && strings.Contains(target, "://") && u.Hostname() != "" {
+		host = u.Hostname()
+		port = defaultPort
+		if p := u.Port(); p != "" {
+			parsed, perr := strconv.Atoi(p)
+			if perr != nil || parsed < 1 || parsed > 65535 {
+				return actool.Errorf("Windows 认证目标端口无效"), nil
+			}
+			port = parsed
+		}
+	} else if h, text, err := net.SplitHostPort(target); err == nil {
+		parsed, perr := strconv.Atoi(text)
+		if perr != nil || parsed < 1 || parsed > 65535 {
+			return actool.Errorf("Windows 认证目标端口无效"), nil
+		}
+		host, port = h, parsed
+	} else {
+		host = strings.TrimSpace(target)
+		if host == "" {
+			return actool.Errorf("Windows 认证缺少 target"), nil
+		}
+		port = defaultPort
+	}
+	if a.Port > 0 {
+		port = a.Port
+	}
+	if strings.EqualFold(strings.TrimSpace(cred.Kind), "hash") {
+		return actool.Errorf(fmt.Sprintf("%s认证握手只支持明文口令；该凭据是哈希，哈希传递（pass-the-hash）不在本能力边界内", kind)), nil
+	}
+	username := strings.TrimSpace(a.Username)
+	if username == "" {
+		username = strings.TrimSpace(cred.Username)
+	}
+	if username == "" {
+		return actool.Errorf(fmt.Sprintf("%s认证需要 username（域账号可写 DOMAIN\\user或 user@domain）", kind)), nil
+	}
+	secret, _, err := t.creds.Decrypt(t.taskID, a.CredentialID)
+	if err != nil {
+		return actool.Errorf("解密凭据失败：" + err.Error()), nil
+	}
+	if strings.TrimSpace(secret) == "" {
+		return actool.Errorf(fmt.Sprintf("%s认证需要口令；当前凭据没有可用口令", kind)), nil
+	}
+	timeout := a.TimeoutSec
+	if timeout <= 0 {
+		timeout = 15
+	}
+	if timeout > 60 {
+		timeout = 60
+	}
+	pivotName := strings.TrimSpace(a.Pivot)
+	rawURL := kind + "://" + net.JoinHostPort(host, strconv.Itoa(port))
+	if err := t.checkEgress(ctx, pivotName, host, port, rawURL); err != nil {
+		return actool.Errorf("credential_verify 被出站检查拒绝：" + err.Error()), nil
+	}
+	budget, err := t.reserveCredentialAttempt(a.CredentialID, username, host, port, kind, a.NetworkZone)
+	if err != nil {
+		return actool.Errorf(err.Error()), nil
+	}
+	defer func() { result = budget.abandonResult(result) }()
+	dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return t.dialTarget(ctx, pivotName, network, addr, rawURL)
+	}
+	runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
+	defer cancel()
+	out, runErr := windowsAuthenticate(runCtx, dial, host, port, kind, username, secret, a.InsecureTLS)
+	if runErr != nil {
+		if serr := settleDBAttempt(budget, runErr); serr != nil {
+			return actool.Errorf(fmt.Sprintf("credential_verify %s 的认证结算或退回失败：%s；本次失败：%s",
+				kind, serr.Error(), classifyDBError(runErr))), nil
+		}
+		res, err := jsonResult(map[string]any{
+			"ref": dbInspectRef(kind, host, port, ""), "kind": kind, "host": host, "port": port,
+			"error_kind": classifyDBErrorKind(runErr), "error": classifyDBError(runErr),
+		})
+		res.IsError = true
+		return res, err
+	}
+	reg, regErr := t.registerControlPoint(controlPoint{
+		Kind: kind, Host: host, Port: port, Service: kind,
+		Username: username, Privilege: "user",
+		Pivot: pivotName, PivotEpoch: t.pivotInstanceEpoch(pivotName),
+		Fingerprint: dbEntryFingerprint(kind, username, host, port),
+		Note:        kind + "认证成功", CredentialID: a.CredentialID,
+	})
+	if regErr != nil {
+		log.Printf("[credential] %s 控制点登记失败 task_id=%d host=%s port=%d: %v", kind, t.taskID, host, port, regErr)
+		out["foothold_registered"] = false
+		out["foothold_error"] = regErr.Error()
+	} else {
+		out["foothold_registered"] = true
+		out["foothold_id"] = reg.FootholdID
+		out["network_zone"] = reg.NetworkZone
+		if reg.ViaFootholdID > 0 {
+			out["via_foothold_id"] = reg.ViaFootholdID
+		}
+		applyControlPointCapability(out, reg)
+	}
+	if serr := budget.settle(db.AttemptOK, "", "", true); serr != nil {
+		return actool.Errorf(fmt.Sprintf("credential_verify %s 认证已成功但结果未记录：%s", kind, serr.Error())), nil
+	}
+	out["credential_id"] = a.CredentialID
+	out["protocol"] = kind
+	out["target"] = net.JoinHostPort(host, strconv.Itoa(port))
+	out["status"] = db.AttemptOK
+	out["health"] = "ok"
+	out["ref"] = dbInspectRef(kind, host, port, "")
 	return jsonResult(out)
 }
 

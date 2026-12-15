@@ -398,10 +398,12 @@ type FindingDTO struct {
 	ID        string `json:"id"`
 	FindingID string `json:"finding_id,omitempty"` // standalone findings-table id — the handle for status updates
 	CaseID    string `json:"case_id,omitempty"`    // 同根因归组 id
-	VulnClass string `json:"vulnclass"`
-	Name      string `json:"name,omitempty"` // 漏洞名称;为空时前端回退展示 vulnclass
-	Severity  string `json:"severity"`       // critical | high | medium | low
-	Status    string `json:"status"`         // pending | in_progress | confirmed | resolved | fixed | false_positive | ignored | duplicate | risk_accepted
+	// CaseMergeBlocked 标记人工移出根因组后的自动归并抑制。
+	CaseMergeBlocked bool   `json:"case_merge_blocked,omitempty"`
+	VulnClass        string `json:"vulnclass"`
+	Name             string `json:"name,omitempty"` // 漏洞名称;为空时前端回退展示 vulnclass
+	Severity         string `json:"severity"`       // critical | high | medium | low
+	Status           string `json:"status"`         // pending | in_progress | confirmed | resolved | fixed | false_positive | ignored | duplicate | risk_accepted
 	// TriageState is the Auto-Triager verdict (confirmed/verifying/rejected), kept
 	// separate from the human disposition in Status.
 	TriageState string `json:"triage_state,omitempty"`
@@ -568,10 +570,11 @@ func findingFromDB(f *db.DBFinding, assets map[int64]*db.Asset) FindingDTO {
 		caseID = i64s(*f.CaseID)
 	}
 	d := FindingDTO{
-		ID:           i64s(f.ID),
-		FindingID:    i64s(f.ID),
-		CaseID:       caseID,
-		TrafficCount: f.TrafficCount, EvidenceVersion: f.EvidenceVersion, ReportEvidenceVersion: f.ReportEvidenceVersion,
+		ID:               i64s(f.ID),
+		FindingID:        i64s(f.ID),
+		CaseID:           caseID,
+		CaseMergeBlocked: f.CaseMergeBlocked,
+		TrafficCount:     f.TrafficCount, EvidenceVersion: f.EvidenceVersion, ReportEvidenceVersion: f.ReportEvidenceVersion,
 		ReportStale: f.Report != "" && f.EvidenceVersion != f.ReportEvidenceVersion, TrafficBindings: f.TrafficBindings,
 		VulnClass:   f.VulnClass,
 		Name:        f.Name,

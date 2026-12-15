@@ -989,18 +989,15 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 	tools := []actool.CoreTool{
 		// list_findings 保留：报漏洞前先查本任务已确认漏洞，避免重复上报同一漏洞。
 		t.listFindings(),
-		t.addFinding(), t.recordFact(),
+		t.addFinding(), t.recordFact(), t.askOperator(),
 		// http_request：进程内轻量发包，登录会话 Cookie 与 Bash 的 curl 共用任务级文件。
 		WrapUntrustedTool(t.httpRequest(), "http_request"),
 		// waf_check：首次访问目标前的低风险 WAF 预检，只提示不扩权。
 		WrapUntrustedTool(t.wafCheck(), "waf_check"),
-		// response_diff：A/B 响应结构差分，用于越权、枚举与噪声排除。
-		WrapUntrustedTool(t.responseDiff(), "response_diff"),
 		// evidence_check：上报前影响层级自检，只提示缺口，不阻断入库。
 		t.evidenceCheck(),
-		// ssrf_encode：纯本地构造 SSRF载荷；upload_probe/injection_probe执行真实请求，
-		//但每一个都经 http_request的同一条出站门禁。
-		t.ssrfEncode(), t.uploadProbe(), t.injectionProbe(),
+		// web_recon：默认不绑定（defaultUnbound），仅在 UI 手工绑定后按需回退使用。
+		WrapUntrustedTool(t.webRecon(), "web_recon"),
 		// python_exec：直接运行 Python 3，代码里的引号与反斜杠不需要 shell 转义；
 		// read_output 按行分页读取超长产物，单行截断，避免整文件读入内存。
 		WrapUntrustedTool(t.pythonExec(), "python_exec"),
@@ -1015,6 +1012,8 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		// node_detail：worker 拿到 intent_id/节点 id 后可查该节点完整详情（配合上面的回看）。
 		t.nodeDetail(),
 		t.intentDependencies(),
+		// 修改租约：写操作前冲突时查看/等待同任务同主机的租约，不要用 Bash sleep 轮询。
+		t.leaseStatusTool(), t.waitForLeaseTool(),
 		// coverage/capability ledger：把"测过什么、结论如何、还持有什么能力"写成可核验状态；
 		// capability_path 查询当前能力是否就绪、通道状态与候选关系。
 		t.recordCoverage(), t.recordCapability(), t.listCoverage(), t.listCapabilities(), t.capabilityPath(),
@@ -1027,8 +1026,7 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		// worker 只做单条意图的执行与写回）：list_facts / list_companies / list_worker_traces。
 	}
 	//后渗透结构化动作复用 ssh_exec的认证、跳板、超时与出站门禁，并把创建的文件/
-	//进程登记到 task_channels；它们不进入 IntranetTools，避免非 worker的调用方
-	//在任务外误用。
+	//进程登记到 task_channels；它们默认不绑定（defaultUnbound），需要时在 UI 手工绑定。
 	tools = append(tools, t.sshFileWrite(), t.sshProcess())
 	tools = append(tools, t.IntranetTools()...)
 	return tools
@@ -1038,6 +1036,7 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 func (t *ToolSet) MainAgentTools() []actool.CoreTool {
 	return []actool.CoreTool{
 		t.graphOverview(), t.listFindings(), t.listFacts(), t.nodeDetail(),
+		t.leaseStatusTool(),
 		t.expandDigest(), // cold-digest §6.1
 		t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(), t.addHint(), t.addIntent(),
 		t.intentDependencies(), t.confirmIntentDependency(),

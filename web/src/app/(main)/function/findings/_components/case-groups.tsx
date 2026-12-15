@@ -43,6 +43,12 @@ interface CaseGroupsProps extends RowProps {
 
 const MEMBER_PAGE_SIZES = [10, 20, 50];
 
+function reportStatusLabel(status?: string) {
+  if (status === "completed") return "已完成";
+  if (status === "in_review") return "复核中";
+  return "草稿";
+}
+
 interface MemberState {
   items: Finding[];
   total: number;
@@ -263,6 +269,11 @@ function CaseGroupCard({
               {group.case_id ? (
                 <Badge variant="secondary" className="shrink-0">
                   根因 #{group.case_id}
+                </Badge>
+              ) : null}
+              {group.case_id && group.report_version ? (
+                <Badge variant="outline" className="shrink-0">
+                  统一报告 v{group.report_version} · {reportStatusLabel(group.report_status)}
                 </Badge>
               ) : null}
             </CardTitle>

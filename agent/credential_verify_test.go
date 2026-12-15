@@ -18,8 +18,43 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	actool "github.com/Autumn-27/norma/tool"
 	"golang.org/x/crypto/ssh"
 )
+
+// newHTTPVerifyTool calls the unified credential_verify entry with the legacy
+// endpoint payload shape mapped onto target + protocol=http, so existing HTTP
+// login scenarios continue exercising the single auth entry point.
+type httpVerifyTool struct {
+	actool.CoreTool
+	base actool.CoreTool
+}
+
+func newHTTPVerifyTool(ts *ToolSet) httpVerifyTool {
+	base := ts.credentialVerify()
+	return httpVerifyTool{CoreTool: base, base: base}
+}
+
+func (h httpVerifyTool) Call(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
+	var m map[string]any
+	if err := json.Unmarshal(in, &m); err != nil {
+		return h.base.Call(ctx, in, tc)
+	}
+	if ep, ok := m["endpoint"]; ok {
+		if _, has := m["target"]; !has {
+			m["target"] = ep
+		}
+		delete(m, "endpoint")
+	}
+	if _, ok := m["protocol"]; !ok {
+		m["protocol"] = "http"
+	}
+	raw, err := json.Marshal(m)
+	if err != nil {
+		return h.base.Call(ctx, in, tc)
+	}
+	return h.base.Call(ctx, raw, tc)
+}
 
 type verifyCredentialService struct {
 	*fakeCredentialService
@@ -317,7 +352,7 @@ func TestCredentialVerifyHTTPIgnoresHistoricalSessionCookie(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	res, err := ts.sessionLogin().Call(context.Background(), json.RawMessage(fmt.Sprintf(
+	res, err := newHTTPVerifyTool(ts).Call(context.Background(), json.RawMessage(fmt.Sprintf(
 		`{"credential_id":1,"endpoint":%q,"verify_url":%q}`, srv.URL, srv.URL+"/admin")), nil)
 	if err != nil || res.IsError {
 		t.Fatalf("login failed: err=%v result=%s", err, res.Flatten())
@@ -373,7 +408,7 @@ func TestCredentialVerifyHTTPLoginStartsWithoutHistoricalCookie(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	res, err := ts.sessionLogin().Call(context.Background(), json.RawMessage(fmt.Sprintf(
+	res, err := newHTTPVerifyTool(ts).Call(context.Background(), json.RawMessage(fmt.Sprintf(
 		`{"credential_id":1,"endpoint":%q,"verify_url":%q}`, srv.URL, srv.URL+"/admin")), nil)
 	if err != nil || res.IsError {
 		t.Fatalf("login failed: err=%v result=%s", err, res.Flatten())
@@ -524,7 +559,7 @@ func TestCredentialVerifyHTTPRotatedCookiePersists(t *testing.T) {
 
 	ts, _ := newVerifyToolSet(t, srv.URL, "alice", "s3cr3t")
 	ts.httpCfg.CookieDir = t.TempDir()
-	res, err := ts.sessionLogin().Call(context.Background(), json.RawMessage(fmt.Sprintf(
+	res, err := newHTTPVerifyTool(ts).Call(context.Background(), json.RawMessage(fmt.Sprintf(
 		`{"credential_id":1,"endpoint":%q,"verify_url":%q,"insecure_tls":true}`, srv.URL, srv.URL+"/app/admin")), nil)
 	if err != nil || res.IsError {
 		t.Fatalf("login failed: err=%v result=%s", err, res.Flatten())
@@ -664,7 +699,7 @@ func TestCredentialVerifyHTTPVerifyURLMustShareLoginPort(t *testing.T) {
 	defer login.Close()
 
 	ts, svc := newVerifyToolSet(t, login.URL, "alice", "s3cr3t")
-	res, err := ts.sessionLogin().Call(context.Background(), json.RawMessage(fmt.Sprintf(
+	res, err := newHTTPVerifyTool(ts).Call(context.Background(), json.RawMessage(fmt.Sprintf(
 		`{"credential_id":1,"endpoint":%q,"verify_url":%q}`, login.URL, other.URL+"/admin")), nil)
 	if err != nil || res.IsError {
 		t.Fatalf("login failed: err=%v result=%s", err, res.Flatten())
@@ -696,7 +731,7 @@ func TestCredentialVerifyHTTPRefusesProtocolDowngrade(t *testing.T) {
 	host := strings.TrimPrefix(srv.URL, "https://")
 
 	ts, svc := newVerifyToolSet(t, srv.URL, "alice", "s3cr3t")
-	res, err := ts.sessionLogin().Call(context.Background(), json.RawMessage(fmt.Sprintf(
+	res, err := newHTTPVerifyTool(ts).Call(context.Background(), json.RawMessage(fmt.Sprintf(
 		`{"credential_id":1,"endpoint":%q,"insecure_tls":true,"verify_url":%q}`, srv.URL, "http://"+host+"/admin")), nil)
 	if err != nil || res.IsError {
 		t.Fatalf("login failed: err=%v result=%s", err, res.Flatten())
@@ -725,7 +760,7 @@ func TestCredentialVerifyHTTPRefusesVerifyURLUserInfo(t *testing.T) {
 	host := strings.TrimPrefix(srv.URL, "http://")
 
 	ts, svc := newVerifyToolSet(t, srv.URL, "alice", "s3cr3t")
-	res, err := ts.sessionLogin().Call(context.Background(), json.RawMessage(fmt.Sprintf(
+	res, err := newHTTPVerifyTool(ts).Call(context.Background(), json.RawMessage(fmt.Sprintf(
 		`{"credential_id":1,"endpoint":%q,"verify_url":%q}`, srv.URL, "http://user:topsecret@"+host+"/admin")), nil)
 	if err != nil || res.IsError {
 		t.Fatalf("login failed: err=%v result=%s", err, res.Flatten())
@@ -764,7 +799,7 @@ func TestCredentialVerifyHTTPAnonymousThrottleOrErrorStaysUnknown(t *testing.T) 
 			defer srv.Close()
 
 			ts, svc := newVerifyToolSet(t, srv.URL, "alice", "s3cr3t")
-			res, err := ts.sessionLogin().Call(context.Background(), json.RawMessage(fmt.Sprintf(
+			res, err := newHTTPVerifyTool(ts).Call(context.Background(), json.RawMessage(fmt.Sprintf(
 				`{"credential_id":1,"endpoint":%q,"verify_url":%q}`, srv.URL, srv.URL+"/admin")), nil)
 			if err != nil || res.IsError {
 				t.Fatalf("login failed: err=%v result=%s", err, res.Flatten())
@@ -802,7 +837,7 @@ func TestCredentialVerifyHTTPExplicitUnauthorizedBaselineProvesLogin(t *testing.
 			defer srv.Close()
 
 			ts, svc := newVerifyToolSet(t, srv.URL, "alice", "s3cr3t")
-			res, err := ts.sessionLogin().Call(context.Background(), json.RawMessage(fmt.Sprintf(
+			res, err := newHTTPVerifyTool(ts).Call(context.Background(), json.RawMessage(fmt.Sprintf(
 				`{"credential_id":1,"endpoint":%q,"verify_url":%q}`, srv.URL, srv.URL+"/admin")), nil)
 			if err != nil || res.IsError {
 				t.Fatalf("login failed: err=%v result=%s", err, res.Flatten())
@@ -842,7 +877,7 @@ func TestCredentialVerifyHTTPVerifyURLRedirectNotFollowed(t *testing.T) {
 	defer srv.Close()
 
 	ts, svc := newVerifyToolSet(t, srv.URL, "alice", "s3cr3t")
-	res, err := ts.sessionLogin().Call(context.Background(), json.RawMessage(fmt.Sprintf(
+	res, err := newHTTPVerifyTool(ts).Call(context.Background(), json.RawMessage(fmt.Sprintf(
 		`{"credential_id":1,"endpoint":%q,"verify_url":%q}`, srv.URL, srv.URL+"/admin")), nil)
 	if err != nil || res.IsError {
 		t.Fatalf("login failed: err=%v result=%s", err, res.Flatten())
@@ -991,7 +1026,7 @@ func TestSessionLoginAttemptBudgetUsesIdentityAndZone(t *testing.T) {
 		egressChecked = true
 		return nil
 	}
-	res, err := ts.sessionLogin().Call(context.Background(), json.RawMessage(fmt.Sprintf(
+	res, err := newHTTPVerifyTool(ts).Call(context.Background(), json.RawMessage(fmt.Sprintf(
 		`{"credential_id":%d,"endpoint":"https://login.example.invalid/","network_zone":"global"}`, cred.ID)), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -1431,7 +1466,7 @@ func TestSessionLoginRejectsCredentialFieldOverrides(t *testing.T) {
 			defer srv.Close()
 			ts, svc := newVerifyToolSet(t, srv.URL, "alice", "password")
 			input := fmt.Sprintf(`{"credential_id":1,"endpoint":%q,"username_field":"account","password_field":"secret","extra_fields":{%q:"replacement"}}`, srv.URL, field)
-			result, err := ts.sessionLogin().Call(context.Background(), json.RawMessage(input), nil)
+			result, err := newHTTPVerifyTool(ts).Call(context.Background(), json.RawMessage(input), nil)
 			if err != nil || !result.IsError || !strings.Contains(result.Flatten(), "extra_fields") {
 				t.Fatalf("result=%s err=%v", result.Flatten(), err)
 			}
@@ -1458,7 +1493,7 @@ func TestSessionLoginRejectsMatchingCredentialFields(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			result, err := ts.sessionLogin().Call(context.Background(), input, nil)
+			result, err := newHTTPVerifyTool(ts).Call(context.Background(), input, nil)
 			if err != nil || !result.IsError {
 				t.Fatalf("result=%s err=%v", result.Flatten(), err)
 			}

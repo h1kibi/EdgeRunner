@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // Database is the PostgreSQL connection config. Either set DSN directly, or set
@@ -46,80 +47,274 @@ type Config struct {
 	Credentials Credentials `json:"credentials"`
 	// Defenses configures target-protection pacing and preflight caching.
 	Defenses Defenses `json:"defenses"`
-	// Cyberspace configures the passive space-search providers.
-	Cyberspace Cyberspace `json:"cyberspace"`
+	// CyberMap configures the external cyberspace mapping service.
+	CyberMap CyberMap `json:"cybermap"`
 	// Planner configures the planner projection budget. The budget is a
 	// serialization limit, not a model token count; operators can measure and
 	// lower/raise it per model and task scale.
 	Planner Planner `json:"planner"`
+	// Sandbox configures the explicit opt-in Docker sandbox for Worker Bash and
+	// python_exec. Empty mode means off (host/WSL execution unchanged).
+	Sandbox Sandbox `json:"sandbox"`
 }
 
 type Planner struct {
 	OverviewBudgetBytes int `json:"overview_budget_bytes"`
 }
 
-// Cyberspace carries the passive search provider credentials. An empty key
-// disables that provider; no request is attempted without it.
-type Cyberspace struct {
-	FOFA   CyberspaceFOFA   `json:"fofa"`
-	Shodan CyberspaceShodan `json:"shodan"`
+// Sandbox carries the Docker sandbox opt-in configuration. Mode off preserves
+// the existing host/WSL execution path.
+type Sandbox struct {
+	Mode           string  `json:"mode"`
+	Image          string  `json:"image"`
+	Network        string  `json:"network"`
+	ProxyURL       string  `json:"proxy_url"`
+	MemoryMB       int     `json:"memory_mb"`
+	PidsLimit      int     `json:"pids_limit"`
+	CPUs           float64 `json:"cpus"`
+	TmpfsMB        int     `json:"tmpfs_mb"`
+	TimeoutSeconds int     `json:"timeout_seconds"`
 }
 
-type CyberspaceFOFA struct {
+// SandboxSettings is the validated and defaulted sandbox configuration.
+type SandboxSettings struct {
+	Mode      string
+	Image     string
+	Network   string
+	ProxyURL  string
+	MemoryMB  int
+	PidsLimit int
+	CPUs      float64
+	TmpfsMB   int
+	Timeout   time.Duration
+}
+
+// Enabled reports whether Worker command execution must use the Docker sandbox.
+func (s SandboxSettings) Enabled() bool { return s.Mode == "docker" }
+
+const (
+	defaultSandboxMode           = "off"
+	defaultSandboxNetwork        = "none"
+	defaultSandboxMemoryMB       = 1024
+	defaultSandboxPidsLimit      = 256
+	defaultSandboxCPUs           = 2.0
+	defaultSandboxTmpfsMB        = 64
+	defaultSandboxTimeoutSeconds = 120
+)
+
+// SandboxSettings resolves sandbox.* with environment overrides and validates
+// it. It never checks or starts Docker.
+func (c Config) SandboxSettings() (SandboxSettings, error) {
+	mode := strings.ToLower(strings.TrimSpace(c.Sandbox.Mode))
+	if mode == "" {
+		mode = defaultSandboxMode
+	}
+	if v := strings.TrimSpace(os.Getenv("ARTEX_SANDBOX_MODE")); v != "" {
+		mode = strings.ToLower(v)
+	}
+
+	image := strings.TrimSpace(c.Sandbox.Image)
+	if v := strings.TrimSpace(os.Getenv("ARTEX_SANDBOX_IMAGE")); v != "" {
+		image = v
+	}
+
+	network := strings.TrimSpace(c.Sandbox.Network)
+	if network == "" {
+		network = defaultSandboxNetwork
+	}
+	if v := strings.TrimSpace(os.Getenv("ARTEX_SANDBOX_NETWORK")); v != "" {
+		network = v
+	}
+
+	proxyURL := strings.TrimSpace(c.Sandbox.ProxyURL)
+	if v := strings.TrimSpace(os.Getenv("ARTEX_SANDBOX_PROXY_URL")); v != "" {
+		proxyURL = v
+	}
+
+	memoryMB, err := resolveSandboxInt("ARTEX_SANDBOX_MEMORY_MB", c.Sandbox.MemoryMB, defaultSandboxMemoryMB)
+	if err != nil {
+		return SandboxSettings{}, err
+	}
+	pidsLimit, err := resolveSandboxInt("ARTEX_SANDBOX_PIDS_LIMIT", c.Sandbox.PidsLimit, defaultSandboxPidsLimit)
+	if err != nil {
+		return SandboxSettings{}, err
+	}
+	tmpfsMB, err := resolveSandboxInt("ARTEX_SANDBOX_TMPFS_MB", c.Sandbox.TmpfsMB, defaultSandboxTmpfsMB)
+	if err != nil {
+		return SandboxSettings{}, err
+	}
+	timeoutSeconds, err := resolveSandboxInt("ARTEX_SANDBOX_TIMEOUT_SECONDS", c.Sandbox.TimeoutSeconds, defaultSandboxTimeoutSeconds)
+	if err != nil {
+		return SandboxSettings{}, err
+	}
+	cpus := c.Sandbox.CPUs
+	if cpus == 0 {
+		cpus = defaultSandboxCPUs
+	}
+	if raw := strings.TrimSpace(os.Getenv("ARTEX_SANDBOX_CPUS")); raw != "" {
+		parsed, parseErr := strconv.ParseFloat(raw, 64)
+		if parseErr != nil {
+			return SandboxSettings{}, fmt.Errorf("环境变量 ARTEX_SANDBOX_CPUS 无效: %w", parseErr)
+		}
+		cpus = parsed
+	}
+
+	switch mode {
+	case "off", "docker":
+	default:
+		return SandboxSettings{}, fmt.Errorf("sandbox.mode 无效：%q（仅支持 off 或 docker）", mode)
+	}
+	if mode == "docker" && image == "" {
+		return SandboxSettings{}, fmt.Errorf("sandbox.mode=docker 需要设置 sandbox.image（不会自动拉取镜像）")
+	}
+	if image != "" {
+		if len(image) > 512 || hasSandboxControl(image) || strings.ContainsAny(image, " \t\r\n") {
+			return SandboxSettings{}, fmt.Errorf("sandbox.image 无效：包含空白、控制字符或过长")
+		}
+	}
+	if hasSandboxControl(network) || strings.ContainsAny(network, " \t\r\n") || strings.Contains(network, ":") {
+		return SandboxSettings{}, fmt.Errorf("sandbox.network 名称不合法：%q", network)
+	}
+	if strings.EqualFold(network, "host") {
+		return SandboxSettings{}, fmt.Errorf("sandbox.network 不支持 host")
+	}
+	if proxyURL != "" {
+		if hasSandboxControl(proxyURL) || strings.ContainsAny(proxyURL, " \t\r\n") {
+			return SandboxSettings{}, fmt.Errorf("sandbox.proxy_url 包含空白或控制字符")
+		}
+		u, parseErr := url.Parse(proxyURL)
+		if parseErr != nil || u.Host == "" {
+			return SandboxSettings{}, fmt.Errorf("sandbox.proxy_url 无效")
+		}
+		switch strings.ToLower(u.Scheme) {
+		case "http", "https", "socks5", "socks5h":
+		default:
+			return SandboxSettings{}, fmt.Errorf("sandbox.proxy_url 仅支持 http/https/socks5/socks5h")
+		}
+		if u.User != nil {
+			return SandboxSettings{}, fmt.Errorf("sandbox.proxy_url 不允许包含明文用户名口令")
+		}
+		if network == "none" {
+			return SandboxSettings{}, fmt.Errorf("sandbox.proxy_url 与 sandbox.network=none 冲突：none 网络下容器无法访问代理，请配置可访问代理的 network 或移除 proxy_url")
+		}
+	}
+	if memoryMB < 16 || memoryMB > 65536 {
+		return SandboxSettings{}, fmt.Errorf("sandbox.memory_mb 必须在 16-65536 之间")
+	}
+	if pidsLimit < 8 || pidsLimit > 8192 {
+		return SandboxSettings{}, fmt.Errorf("sandbox.pids_limit 必须在 8-8192 之间")
+	}
+	if cpus < 0.05 || cpus > 64 {
+		return SandboxSettings{}, fmt.Errorf("sandbox.cpus 必须在 0.05-64 之间")
+	}
+	if tmpfsMB < 1 || tmpfsMB > 4096 {
+		return SandboxSettings{}, fmt.Errorf("sandbox.tmpfs_mb 必须在 1-4096 之间")
+	}
+	if timeoutSeconds < 1 || timeoutSeconds > 7200 {
+		return SandboxSettings{}, fmt.Errorf("sandbox.timeout_seconds 必须在 1-7200 之间")
+	}
+	return SandboxSettings{
+		Mode:      mode,
+		Image:     image,
+		Network:   network,
+		ProxyURL:  proxyURL,
+		MemoryMB:  memoryMB,
+		PidsLimit: pidsLimit,
+		CPUs:      cpus,
+		TmpfsMB:   tmpfsMB,
+		Timeout:   time.Duration(timeoutSeconds) * time.Second,
+	}, nil
+}
+
+// SandboxConfig loads the config file and resolves the sandbox settings.
+func SandboxConfig() (SandboxSettings, error) {
+	return Load().SandboxSettings()
+}
+
+func hasSandboxControl(s string) bool {
+	for _, r := range s {
+		if r == 0 || unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveSandboxInt(envName string, configured, fallback int) (int, error) {
+	value := configured
+	if raw := strings.TrimSpace(os.Getenv(envName)); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil {
+			return 0, fmt.Errorf("环境变量 %s 无效: %w", envName, err)
+		}
+		value = parsed
+	}
+	if value == 0 {
+		return fallback, nil
+	}
+	if value < 0 {
+		return 0, fmt.Errorf("%s 不能为负数", sandboxFieldName(envName))
+	}
+	return value, nil
+}
+
+func sandboxFieldName(envName string) string {
+	switch envName {
+	case "ARTEX_SANDBOX_MEMORY_MB":
+		return "sandbox.memory_mb"
+	case "ARTEX_SANDBOX_PIDS_LIMIT":
+		return "sandbox.pids_limit"
+	case "ARTEX_SANDBOX_TMPFS_MB":
+		return "sandbox.tmpfs_mb"
+	case "ARTEX_SANDBOX_TIMEOUT_SECONDS":
+		return "sandbox.timeout_seconds"
+	default:
+		return envName
+	}
+}
+
+// CyberMap carries the external cyberspace mapping service settings. Both
+// base_url and token must be present for the service to be considered
+// configured; vendor keys live only in CyberMap.
+type CyberMap struct {
 	BaseURL        string `json:"base_url"`
-	Email          string `json:"email"`
-	Key            string `json:"key"`
+	Token          string `json:"token"`
 	TimeoutSeconds int    `json:"timeout_seconds"`
 }
 
-type CyberspaceShodan struct {
-	BaseURL        string `json:"base_url"`
-	Key            string `json:"key"`
-	TimeoutSeconds int    `json:"timeout_seconds"`
-}
-
-// CyberspaceSettings is the resolved provider configuration consumed by the
-// server. Key stays in memory only; callers must never serialize it.
-type CyberspaceSettings struct {
-	FOFA   CyberspaceProviderSettings
-	Shodan CyberspaceProviderSettings
-}
-
-type CyberspaceProviderSettings struct {
+// CyberMapSettings is the resolved CyberMap configuration consumed by the
+// server. Token stays in memory only; callers must never serialize it.
+type CyberMapSettings struct {
 	BaseURL string
-	Email   string
-	Key     string
+	Token   string
 	Timeout time.Duration
 }
 
-const (
-	defaultFOFABaseURL    = "https://fofa.info"
-	defaultShodanBaseURL  = "https://api.shodan.io"
-	defaultCyberspaceTime = 20 * time.Second
-)
+const defaultCyberMapTimeout = 20 * time.Second
 
-// CyberspaceSettings resolves the optional cyberspace block with defaults.
-func (c Config) CyberspaceSettings() CyberspaceSettings {
-	return CyberspaceSettings{
-		FOFA:   resolveCyberspaceProvider(c.Cyberspace.FOFA.BaseURL, defaultFOFABaseURL, c.Cyberspace.FOFA.Email, c.Cyberspace.FOFA.Key, c.Cyberspace.FOFA.TimeoutSeconds),
-		Shodan: resolveCyberspaceProvider(c.Cyberspace.Shodan.BaseURL, defaultShodanBaseURL, "", c.Cyberspace.Shodan.Key, c.Cyberspace.Shodan.TimeoutSeconds),
+// CyberMapSettings resolves the optional cybermap block with defaults. The
+// environment variables CYBERMAP_BASE_URL, CYBERMAP_SERVICE_TOKEN and
+// CYBERMAP_TIMEOUT_SECONDS take precedence over the config file.
+func (c Config) CyberMapSettings() CyberMapSettings {
+	baseURL := strings.TrimSpace(c.CyberMap.BaseURL)
+	token := strings.TrimSpace(c.CyberMap.Token)
+	timeoutSeconds := c.CyberMap.TimeoutSeconds
+	if v := strings.TrimSpace(os.Getenv("CYBERMAP_BASE_URL")); v != "" {
+		baseURL = v
 	}
-}
-
-func resolveCyberspaceProvider(baseURL, fallbackBaseURL, email, key string, timeoutSeconds int) CyberspaceProviderSettings {
-	out := CyberspaceProviderSettings{
-		BaseURL: strings.TrimSpace(baseURL),
-		Email:   strings.TrimSpace(email),
-		Key:     strings.TrimSpace(key),
-		Timeout: defaultCyberspaceTime,
+	if v := strings.TrimSpace(os.Getenv("CYBERMAP_SERVICE_TOKEN")); v != "" {
+		token = v
 	}
-	if out.BaseURL == "" {
-		out.BaseURL = fallbackBaseURL
+	if v := strings.TrimSpace(os.Getenv("CYBERMAP_TIMEOUT_SECONDS")); v != "" {
+		if parsed, err := strconv.Atoi(v); err == nil && parsed > 0 {
+			timeoutSeconds = parsed
+		}
 	}
+	timeout := defaultCyberMapTimeout
 	if timeoutSeconds > 0 {
-		out.Timeout = time.Duration(timeoutSeconds) * time.Second
+		timeout = time.Duration(timeoutSeconds) * time.Second
 	}
-	return out
+	return CyberMapSettings{BaseURL: baseURL, Token: token, Timeout: timeout}
 }
 
 // Defenses carries the WAF preflight and request-pacing policy.

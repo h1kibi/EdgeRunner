@@ -20,18 +20,20 @@ type DBFinding struct {
 	ReportEvidenceVersion int64
 	TrafficBindings       []FindingTrafficBinding // populated only for export
 
-	ID        int64
-	TaskID    *int64
-	NodeID    *int64
-	CaseID    *int64 `json:"case_id,omitempty"`
-	VulnClass string
-	Name      string // 漏洞名称(可读标题);为空时前端回退展示 VulnClass
-	Severity  string
-	Summary   string
-	Evidence  string
-	Worker    string
-	AssetIDs  []int64
-	Status    string
+	ID     int64
+	TaskID *int64
+	NodeID *int64
+	CaseID *int64 `json:"case_id,omitempty"`
+	// CaseMergeBlocked 标记人工移出根因组后的自动归并抑制；人工加入时清除。
+	CaseMergeBlocked bool `json:"case_merge_blocked,omitempty"`
+	VulnClass        string
+	Name             string // 漏洞名称(可读标题);为空时前端回退展示 VulnClass
+	Severity         string
+	Summary          string
+	Evidence         string
+	Worker           string
+	AssetIDs         []int64
+	Status           string
 	// TriageState is the Auto-Triager verdict (confirmed/verifying/rejected). It is
 	// separate from the human disposition in Status: prove_goal reads this one.
 	TriageState string
@@ -121,7 +123,8 @@ const findingSelectCols = `f.id, f.task_id, f.node_id, f.case_id, f.vulnclass, C
  (SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=f.id), COALESCE(f.triage_state, ''),
 	       COALESCE(array_to_json(f.triage_refs),'[]')::text, COALESCE(f.triage_reason, ''),
 	       COALESCE(f.reproduction, '{}'::jsonb)::text,
-	       COALESCE((SELECT en.payload->>'dimension' FROM exploration_nodes en WHERE en.id=f.node_id), '')`
+	       COALESCE((SELECT en.payload->>'dimension' FROM exploration_nodes en WHERE en.id=f.node_id), ''),
+	       COALESCE(f.case_merge_blocked, false)`
 
 // scanFindings materializes rows selected via findingSelectCols.
 func scanFindings(rows interface {
@@ -134,7 +137,7 @@ func scanFindings(rows interface {
 		f := &DBFinding{}
 		var aidsJSON, refsJSON, reproductionJSON string
 		if err := rows.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.CaseID, &f.VulnClass, &f.Name, &f.Severity,
-			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt, &f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &f.TriageState, &refsJSON, &f.TriageReason, &reproductionJSON, &f.Dimension); err != nil {
+			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt, &f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &f.TriageState, &refsJSON, &f.TriageReason, &reproductionJSON, &f.Dimension, &f.CaseMergeBlocked); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
@@ -562,7 +565,7 @@ func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) ([]*DBFinding, 
 		var aidsJSON, refsJSON, reproductionJSON string
 		if err := rows.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.CaseID, &f.VulnClass, &f.Name, &f.Severity,
 			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt,
-			&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &f.TriageState, &refsJSON, &f.TriageReason, &reproductionJSON, &f.Dimension, &f.Report); err != nil {
+			&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &f.TriageState, &refsJSON, &f.TriageReason, &reproductionJSON, &f.Dimension, &f.CaseMergeBlocked, &f.Report); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
@@ -693,7 +696,7 @@ func (d *DB) GetFinding(id int64) (*DBFinding, error) {
 		WHERE f.id = $1`, id).Scan(
 		&f.ID, &f.TaskID, &f.NodeID, &f.CaseID, &f.VulnClass, &f.Name, &f.Severity,
 		&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt,
-		&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &f.TriageState, &refsJSON, &f.TriageReason, &reproductionJSON, &f.Dimension, &f.Report)
+		&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &f.TriageState, &refsJSON, &f.TriageReason, &reproductionJSON, &f.Dimension, &f.CaseMergeBlocked, &f.Report)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}

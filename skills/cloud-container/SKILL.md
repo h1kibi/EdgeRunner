@@ -41,17 +41,17 @@ description: 发现云元数据、Kubernetes、Docker 或容器逃逸面时，�
 | `pivot_bridge` | 需经容器或节点 Web 环境建立 HTTP 桥通道时，按 `lang` 与 `mode` 生成桥接脚本文件、随机 HMAC 令牌与部署说明 | 令牌仅用于目标侧校验，不写入活动与报告；端口转发使用 `pivot_open` 的 `port_forward` 模式 |
 | `pivot_env` | 需要读取任务注入的云厂商、集群与代理配置 | 只读 |
 | `net_context` | 确认当前网段、DNS、云厂商与集群标识 | 元数据查询前必跑 |
-| `net_probe` | 确认元数据地址、API Server、kubelet 端口可达 | 单端口单次；不做网段扫描 |
+| `Bash` + `ingest_scan` | 用 nmap/naabu/httpx 等外部工具确认元数据地址、API Server、kubelet 端口可达，输出经 `ingest_scan` 摄取 | 单端口单次；不做网段扫描；外部工具缺失时才手工绑定 `net_probe` 回退 |
 | `ssh_exec` | 在节点或容器内执行只读命令 | 非交互，命令与输出完整记录 |
 | `db_inspect` | 只读确认云数据库或集群内数据库的访问级别 | 结果行数 ≤10 |
-| `session_login` | 提交云或集群凭据建立会话 | 唯一入口；先查锁定与失败策略，最多 3 组 |
+| `credential_verify` | 提交云或集群凭据做受控认证核验（HTTP/SSH/数据库/smb/winrm） | 唯一入口；先查锁定与失败策略，最多 3 组 |
 | `python_exec` | 解析元数据响应、令牌声明与挂载表 | 不用于写入集群对象 |
 | `read_output` | 读取 `cmd-output/` 与 `tasks/<id>/shared/` 下的结果文件 | 按 `offset` 与 `lines` 分页，单次 ≤500 行 |
 
 ### 选择顺序
 
 1. `net_context` 确认云厂商、集群与网段，核对元数据开关。
-2. `net_probe` 确认元数据与 API Server 可达性，再用 `ssh_exec` 读取。
+2. 用 Bash 调用 nmap/naabu/httpx 确认元数据与 API Server 可达性并经 `ingest_scan` 摄取，再用 `ssh_exec` 读取。
 3. 服务账号与挂载信息用 `python_exec` 解析，令牌只保留声明字段。
 4. 证据统一用 `read_output` 分页读取，不整文件载入。
 
@@ -62,7 +62,7 @@ description: 发现云元数据、Kubernetes、Docker 或容器逃逸面时，�
 ### 每项检查后
 
 - [ ] 用 `record_fact` 记录：云账号或集群、节点或容器、检查工具、命令摘要、结果。
-- [ ] 附工具回执：`net_probe` 的端口响应、`ssh_exec` 的命令输出、`session_login` 的会话标识。
+- [ ] 附工具回执：`Bash`/`ingest_scan` 的端口与资产摄取结果、`ssh_exec` 的命令输出、`credential_verify` 的认证结果。
 - [ ] 元数据结论给出查询地址、请求方式（IMDSv1 或 v2）与返回字段名。
 - [ ] 服务账号结论给出命名空间、账号名、绑定角色与关键声明。
 - [ ] 容器边界结论给出挂载源、能力集、命名空间与 socket 是否存在，附读取回执。

@@ -37,9 +37,9 @@ type scanFactSpec struct {
 
 func (t *ToolSet) ingestScan() actool.CoreTool {
 	return writeTool("ingest_scan",
-		"把任务目录内的扫描产物确定性登记为资产与探索事实/假设（nmap XML、nuclei JSONL、httpx JSONL、ffuf JSON、BBOT JSONL）。不会写 finding；nuclei/ffuf 命中只作为 inferred 候选。同一文件重复摄取按 dedupe key 去重。",
+		"把任务目录内的扫描产物确定性登记为资产与探索事实/假设（nmap XML、nuclei JSONL、httpx JSONL、ffuf JSON、BBOT JSONL、katana JSONL）。不会写 finding；nuclei/ffuf 命中只作为 inferred 候选，katana 端点只登记为资产与 observation 事实。同一文件重复摄取按 dedupe key 去重。存在任务或项目范围时只导入范围内目标，第三方与越界结果只计数供人工审查。",
 		obj(map[string]any{
-			"format":     map[string]any{"type": "string", "enum": []string{"nmap_xml", "nuclei_jsonl", "httpx_jsonl", "ffuf_json", "bbot_jsonl"}, "description": "扫描产物格式"},
+			"format":     map[string]any{"type": "string", "enum": []string{"nmap_xml", "nuclei_jsonl", "httpx_jsonl", "ffuf_json", "bbot_jsonl", "katana_jsonl"}, "description": "扫描产物格式"},
 			"file":       str("任务目录内相对路径，可带 artifact: 前缀"),
 			"source":     str("来源标签，默认 scan:<format>"),
 			"scope":      str("必填：扫描命令、范围与覆盖情况，写入事实 payload 供复核"),
@@ -68,9 +68,9 @@ func (t *ToolSet) ingestScan() actool.CoreTool {
 			}
 			format := strings.ToLower(strings.TrimSpace(a.Format))
 			switch format {
-			case "nmap_xml", "nuclei_jsonl", "httpx_jsonl", "ffuf_json", "bbot_jsonl":
+			case "nmap_xml", "nuclei_jsonl", "httpx_jsonl", "ffuf_json", "bbot_jsonl", "katana_jsonl":
 			default:
-				return actool.Errorf("format 必须是 nmap_xml、nuclei_jsonl、httpx_jsonl、ffuf_json 或 bbot_jsonl"), nil
+				return actool.Errorf("format 必须是 nmap_xml、nuclei_jsonl、httpx_jsonl、ffuf_json、bbot_jsonl 或 katana_jsonl"), nil
 			}
 			source := strings.TrimSpace(a.Source)
 			if source == "" {
@@ -102,6 +102,7 @@ func (t *ToolSet) ingestScan() actool.CoreTool {
 			if len(data) > 0 && parsed == 0 && len(parseErrors) > 0 {
 				return actool.Errorf("解析扫描文件失败：" + parseErrors[0]), nil
 			}
+			parseErrors = scanTrimErrors(parseErrors)
 			out := map[string]any{
 				"format": format, "source": source, "scope": scope,
 				"parsed": parsed, "imported_assets": 0, "imported_facts": 0, "deduped": 0,
@@ -119,31 +120,47 @@ func (t *ToolSet) ingestScan() actool.CoreTool {
 			}
 			out["scanned_at"] = scannedAt.Format(time.RFC3339)
 			out["scanned_at_source"] = scannedAtSource
+			plan, err := t.classifyScanSpecs(specs)
+			if err != nil {
+				return actool.Errorf("读取任务范围失败：" + err.Error()), nil
+			}
+			out["scope_summary"] = plan.counts.asMap()
+			out["skipped_samples"] = plan.skipped
+			out["scope_note"] = scanScopeNote
+			if coverage, ok := out["coverage"].(map[string]any); ok {
+				coverage["scope"] = plan.counts.asMap()
+			}
 			if a.DryRun {
 				out["dry_run"] = true
-				out["sample"] = scanSample(specs, 5)
+				out["sample"] = scanSample(specs, plan.decisions, 5)
+				return jsonResult(out)
+			}
+			if len(plan.keptSpecs) == 0 {
+				out["sample"] = scanSample(specs, plan.decisions, 5)
 				return jsonResult(out)
 			}
 			existing, err := t.ts.FactDedupeKeys(source, scanMaxLimit*10)
 			if err != nil {
 				return actool.Errorf("读取已摄取扫描事实失败：" + err.Error()), nil
 			}
-			assetIDs, assetErrors, importedAssets, err := t.ingestScanAssets(ctx, specs)
+			assetIDs, assetErrors, importedAssets, err := t.ingestScanAssets(ctx, plan.keptSpecs)
 			if err != nil {
 				return actool.Errorf("写入扫描资产失败：" + err.Error()), nil
 			}
 			out["imported_assets"] = importedAssets
 			if len(assetErrors) > 0 {
-				out["errors"] = append(parseErrors, assetErrors...)
-				out["error_count"] = len(out["errors"].([]string))
+				all := scanTrimErrors(append(append([]string{}, parseErrors...), assetErrors...))
+				out["errors"] = all
+				out["error_count"] = len(all)
 			}
 			importedFacts, deduped := 0, 0
 			factErrors := make([]string, 0, 8)
-			for index, spec := range specs {
+			for index, spec := range plan.keptSpecs {
 				if spec.Key == "" || existing[spec.Key] {
 					deduped++
 					continue
 				}
+				decision := plan.keptDecisions[index]
 				assetID := int64(0)
 				if index < len(assetIDs) {
 					assetID = assetIDs[index]
@@ -158,6 +175,7 @@ func (t *ToolSet) ingestScan() actool.CoreTool {
 					"scope": scope, "scanned_at": scannedAt.Format(time.RFC3339),
 					"scanned_at_source": scannedAtSource,
 					"dedupe_key":        spec.Key, "target": spec.Target, "scan_asset_id": assetID,
+					"scope_status": decision.Status, "scope_basis": decision.Basis,
 				}
 				nodeID, err := t.ts.AddNodeLinked(db.KindFact, payload, 5, spec.State,
 					t.worker, []int64{assetID}, t.ownerNode, db.RelYields)
@@ -172,14 +190,12 @@ func (t *ToolSet) ingestScan() actool.CoreTool {
 			out["imported_facts"] = importedFacts
 			out["deduped"] = deduped
 			if len(factErrors) > 0 {
-				all := append(out["errors"].([]string), factErrors...)
-				if len(all) > 20 {
-					all = all[:20]
-				}
+				base, _ := out["errors"].([]string)
+				all := scanTrimErrors(append(append([]string{}, base...), factErrors...))
 				out["errors"] = all
 				out["error_count"] = len(all)
 			}
-			out["sample"] = scanSample(specs, 5)
+			out["sample"] = scanSample(specs, plan.decisions, 5)
 			return jsonResult(out)
 		})
 }
@@ -260,16 +276,32 @@ func (t *ToolSet) ingestScanAssets(ctx context.Context, specs []scanFactSpec) ([
 	return ids, errs, len(parsed.Results), nil
 }
 
-func scanSample(specs []scanFactSpec, limit int) []map[string]any {
+func scanSample(specs []scanFactSpec, decisions []scanScopeDecision, limit int) []map[string]any {
 	out := make([]map[string]any, 0, limit)
-	for _, spec := range specs {
+	for index, spec := range specs {
 		if len(out) >= limit {
 			break
 		}
-		out = append(out, map[string]any{
+		if index < len(decisions) {
+			decision := decisions[index]
+			if decision.Status == scanScopeThirdParty || decision.Status == scanScopeOutOfScope {
+				// 跳过的扫描结果只返回目标与分类，不带扫描正文，避免泄露敏感值。
+				out = append(out, map[string]any{
+					"target": scanSampleTarget(spec.Target), "scope_status": decision.Status,
+					"scope_basis": decision.Basis, "reason": decision.Reason,
+				})
+				continue
+			}
+		}
+		item := map[string]any{
 			"target": spec.Target, "fact_type": spec.FactType,
 			"confidence": spec.Confidence, "summary": truncRunesValue(spec.Summary, 160),
-		})
+		}
+		if index < len(decisions) {
+			item["scope_status"] = decisions[index].Status
+			item["scope_basis"] = decisions[index].Basis
+		}
+		out = append(out, item)
 	}
 	return out
 }
@@ -289,6 +321,8 @@ func parseScanFile(format, source string, data []byte, limit int) ([]scanFactSpe
 		return parseFfufJSON(source, data, limit)
 	case "bbot_jsonl":
 		return parseBBOTJSONL(source, data, limit)
+	case "katana_jsonl":
+		return parseKatanaJSONL(source, data, limit)
 	}
 	return nil, 0, nil, fmt.Errorf("unsupported format %q", format)
 }
@@ -598,6 +632,67 @@ func parseBBOTJSONL(source string, data []byte, limit int) ([]scanFactSpec, int,
 		default:
 			errors = append(errors, "bbot 未知类型，已跳过："+kind)
 		}
+	}
+	return specs, parsed, errors, scanner.Err()
+}
+
+func parseKatanaJSONL(source string, data []byte, limit int) ([]scanFactSpec, int, []string, error) {
+	scanner := bufio.NewScanner(strings.NewReader(string(data)))
+	scanner.Buffer(make([]byte, 64<<10), 4<<20)
+	specs := make([]scanFactSpec, 0, min(limit, 64))
+	errors := make([]string, 0, 4)
+	parsed := 0
+	for scanner.Scan() {
+		if parsed >= limit {
+			break
+		}
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		var item struct {
+			URL        string `json:"url"`
+			Endpoint   string `json:"endpoint"`
+			Method     string `json:"method"`
+			StatusCode int    `json:"status_code"`
+			Request    struct {
+				Endpoint string `json:"endpoint"`
+				URL      string `json:"url"`
+				Method   string `json:"method"`
+			} `json:"request"`
+			Response struct {
+				StatusCode int `json:"status_code"`
+			} `json:"response"`
+		}
+		if err := json.Unmarshal([]byte(line), &item); err != nil {
+			errors = append(errors, "katana 行解析失败："+err.Error())
+			continue
+		}
+		parsed++
+		target := scanFirstNonEmpty(item.URL, item.Request.Endpoint, item.Endpoint, item.Request.URL)
+		if target == "" {
+			errors = append(errors, "katana 结果缺少 url/endpoint")
+			continue
+		}
+		assetTarget := target
+		if !strings.Contains(assetTarget, "://") {
+			assetTarget = "http://" + assetTarget
+		}
+		method := strings.ToUpper(scanFirstNonEmpty(item.Method, item.Request.Method))
+		if method == "" {
+			method = "GET"
+		}
+		status := item.StatusCode
+		if status == 0 {
+			status = item.Response.StatusCode
+		}
+		detail := fmt.Sprintf("method=%s status=%d", method, status)
+		specs = append(specs, scanFactSpec{
+			Asset: scanURLAsset(assetTarget), Target: target,
+			Summary: fmt.Sprintf("katana 发现端点 %s %s", method, target),
+			Detail:  detail, FactType: db.FactTypeObservation, Confidence: "observed", State: "confirmed",
+			Key: scanDedupeKey("katana", source, target, method),
+		})
 	}
 	return specs, parsed, errors, scanner.Err()
 }

@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -782,5 +783,73 @@ func TestPlannerOverviewBudgetOverrideClamps(t *testing.T) {
 	ts.SetPlannerOverviewBudget(0)
 	if got := ts.plannerOverviewLimit(); got != plannerOverviewMaxBytes {
 		t.Fatalf("reset budget = %d", got)
+	}
+}
+
+func TestGraphOverviewIncludesHostToolSummary(t *testing.T) {
+	d := testDB(t)
+	t.Cleanup(func() { d.Close() })
+	task, err := d.CreateTask("host tools", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.DeleteTask(task.ID) })
+	ts := NewToolSet(d.Exploration(task.ExplorationID), "planner")
+	ts.SetTaskID(task.ID)
+
+	if _, ok := ts.graphOverviewData()["host_tools"]; ok {
+		t.Fatal("host_tools present without a callback")
+	}
+	summary := map[string]any{
+		"checked_at":       "2026-12-15T10:00:00Z",
+		"required_missing": []string{"curl"},
+		"optional_missing": []string{"nuclei"},
+		"present_required": 13,
+		"present_total":    25,
+		"catalog_total":    42,
+		"note":             "只检测 PATH 可执行文件和版本",
+	}
+	ts.SetHostToolHealth(func() map[string]any { return summary })
+	out := ts.graphOverviewData()
+	got, ok := out["host_tools"].(map[string]any)
+	if !ok || got["catalog_total"] != 42 {
+		t.Fatalf("graphOverviewData host_tools=%#v", out["host_tools"])
+	}
+	planner := ts.plannerOverviewData()
+	block, ok := planner["host_tools"].(map[string]any)
+	if !ok || block["present_total"] != 25 {
+		t.Fatalf("plannerOverviewData host_tools=%#v", planner["host_tools"])
+	}
+	rendered := renderGraphOverview(planner)
+	if strings.Count(rendered, `"host_tools"`) != 1 {
+		t.Fatalf("host_tools folded more than once: %s", rendered)
+	}
+	raw, err := json.Marshal(planner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) > plannerOverviewMaxBytes {
+		t.Fatalf("planner overview=%d bytes, budget=%d", len(raw), plannerOverviewMaxBytes)
+	}
+}
+
+func TestTaskRuntimeServicesPassesHostToolHealth(t *testing.T) {
+	summary := map[string]any{"required_missing": []string{}, "optional_missing": []string{}}
+	calls := 0
+	ctx := WithTaskRuntime(context.Background(), TaskRuntimeServices{
+		HostToolHealth: func() map[string]any {
+			calls++
+			return summary
+		},
+	})
+	ts := NewToolSet(nil, "planner")
+	if _, ok := ts.applyTaskRuntime(ctx, 1); !ok {
+		t.Fatal("applyTaskRuntime returned false")
+	}
+	if ts.hostToolHealth == nil {
+		t.Fatal("HostToolHealth callback was not applied")
+	}
+	if got := ts.hostToolHealth(); got["optional_missing"] == nil || calls != 1 {
+		t.Fatalf("callback result=%#v calls=%d", got, calls)
 	}
 }

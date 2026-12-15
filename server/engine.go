@@ -376,6 +376,9 @@ func (e *Engine) StopTask(taskID string) {
 		rt.wg.Wait()
 	}
 	if e.m != nil {
+		if id, err := strconv.ParseInt(taskID, 10, 64); err == nil && id > 0 {
+			e.m.releaseTaskMutationLeases(id)
+		}
 		if t, ok := e.m.Task(taskID); ok && t != nil {
 			t.ShutdownRuntime(e.m.listeners)
 		}
@@ -762,7 +765,7 @@ func (e *Engine) SteerWorkFrom(intentID int64, source, msg string) error {
 // write-back, and blocking record_fact mid-pressure historically cancelled the
 // very response it asked for (274 Bash and 14 record_fact interruptions).
 var steerExemptWriteTools = map[string]bool{
-	"record_fact": true, "insert_assets": true, "report_finding": true, "TodoWrite": true,
+	"record_fact": true, "ask_operator": true, "insert_assets": true, "report_finding": true, "TodoWrite": true,
 }
 
 // steerFastLocalTools perform sub-millisecond local filesystem reads or writes

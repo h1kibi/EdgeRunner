@@ -37,6 +37,9 @@ const PAGE_SIZE = 20;
 const PROVIDERS: { value: CyberspaceSource; label: string }[] = [
   { value: "fofa", label: "FOFA" },
   { value: "shodan", label: "Shodan" },
+  { value: "hunter", label: "Hunter" },
+  { value: "daydaymap", label: "DayDayMap" },
+  { value: "censys", label: "Censys" },
 ];
 
 const STATUS_LABEL: Record<CyberspaceCandidateStatus, string> = {
@@ -84,7 +87,7 @@ function evidenceSummary(candidate: CyberspaceCandidate): string {
 }
 
 export function CyberspaceTab({ taskId }: { taskId: string }) {
-  const [providers, setProviders] = React.useState<CyberspaceProvidersStatus["providers"] | null>(null);
+  const [status, setStatus] = React.useState<CyberspaceProvidersStatus | null>(null);
   const [usage, setUsage] = React.useState<CyberspaceQueryUsage | null>(null);
   const [provider, setProvider] = React.useState<CyberspaceSource>("fofa");
   const [query, setQuery] = React.useState("");
@@ -110,11 +113,8 @@ export function CyberspaceTab({ taskId }: { taskId: string }) {
       .cyberspaceStatus(taskId)
       .then((result) => {
         if (disposed) return;
-        setProviders(result.providers);
+        setStatus(result);
         setUsage(result.usage ?? null);
-        if (!result.providers.fofa.configured && result.providers.shodan.configured) {
-          setProvider("shodan");
-        }
       })
       .catch((e) => {
         if (!disposed) setError((e as Error).message);
@@ -166,7 +166,7 @@ export function CyberspaceTab({ taskId }: { taskId: string }) {
       setPage(1);
       refresh();
     } catch (e) {
-      toast.error(`空间搜索失败：${(e as Error).message}`);
+      toast.error(`CyberMap 检索失败：${(e as Error).message}`);
     } finally {
       setSearching(false);
     }
@@ -193,7 +193,7 @@ export function CyberspaceTab({ taskId }: { taskId: string }) {
     }
   }
 
-  const configured = providers ? Object.values(providers).some((item) => item.configured) : false;
+  const configured = status?.configured ?? false;
   const total = data?.total ?? 0;
   const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE));
 
@@ -201,40 +201,41 @@ export function CyberspaceTab({ taskId }: { taskId: string }) {
     <div className="flex flex-col gap-4">
       {error ? (
         <Alert variant="destructive">
-          <AlertDescription>空间搜索候选读取失败：{error}</AlertDescription>
+          <AlertDescription>CyberMap 候选读取失败：{error}</AlertDescription>
         </Alert>
       ) : null}
 
-      {!providers ? <Skeleton className="h-24 w-full" /> : null}
-      {providers && !configured ? (
+      {!status ? <Skeleton className="h-24 w-full" /> : null}
+      {status && !configured ? (
         <Card>
           <CardHeader>
-            <CardTitle>空间搜索候选</CardTitle>
+            <CardTitle>CyberMap 测绘候选</CardTitle>
           </CardHeader>
           <CardContent className="flex flex-col gap-2 text-sm">
-            <p>未配置 FOFA 或 Shodan 密钥，不会发起搜索请求。</p>
+            <p>未配置 CyberMap 服务，不会发起检索请求。</p>
             <p className="text-muted-foreground">
               在 <code className="rounded bg-muted px-1 py-0.5">config.json</code> 填写{" "}
-              <code className="rounded bg-muted px-1 py-0.5">cyberspace.fofa.key</code> 或{" "}
-              <code className="rounded bg-muted px-1 py-0.5">cyberspace.shodan.key</code>，可同时设置{" "}
-              <code className="rounded bg-muted px-1 py-0.5">base_url</code>，重启后生效。
+              <code className="rounded bg-muted px-1 py-0.5">cybermap.base_url</code> 与{" "}
+              <code className="rounded bg-muted px-1 py-0.5">cybermap.token</code>，或设置环境变量{" "}
+              <code className="rounded bg-muted px-1 py-0.5">CYBERMAP_BASE_URL</code> 与{" "}
+              <code className="rounded bg-muted px-1 py-0.5">CYBERMAP_SERVICE_TOKEN</code>，重启后生效。
             </p>
           </CardContent>
         </Card>
       ) : null}
-      {providers && configured ? (
+      {status && configured ? (
         <Card>
           <CardHeader>
-            <CardTitle>空间搜索候选</CardTitle>
+            <CardTitle>CyberMap 测绘候选</CardTitle>
           </CardHeader>
           <CardContent className="flex flex-wrap items-center gap-2">
             <Select value={provider} onValueChange={(value) => setProvider(value as CyberspaceSource)}>
-              <SelectTrigger size="sm" className="w-28" aria-label="空间搜索引擎">
+              <SelectTrigger size="sm" className="w-32" aria-label="空间搜索引擎">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
                 {PROVIDERS.map((item) => (
-                  <SelectItem key={item.value} value={item.value} disabled={!providers[item.value].configured}>
+                  <SelectItem key={item.value} value={item.value}>
                     {item.label}
                   </SelectItem>
                 ))}
@@ -243,7 +244,11 @@ export function CyberspaceTab({ taskId }: { taskId: string }) {
             <Input
               value={query}
               onChange={(event) => setQuery(event.target.value)}
-              placeholder="留空按任务范围检索，或输入根域/查询"
+              placeholder={
+                provider === "censys"
+                  ? "输入 IP，例如 1.2.3.4；留空用任务范围内 IP"
+                  : "留空按任务范围检索，或输入根域/查询"
+              }
               className="min-w-48 flex-1"
               onKeyDown={(event) => {
                 if (event.key === "Enter" && !searching) void search();
@@ -257,8 +262,8 @@ export function CyberspaceTab({ taskId }: { taskId: string }) {
           {usage && usage.queries > 0 ? (
             <p className="px-6 pb-4 text-muted-foreground text-xs">
               累计查询 {usage.queries} 次 · 成功 {usage.success} · 失败 {usage.errors} · 超时 {usage.timeouts} · 限流{" "}
-              {usage.rate_limited} · 最近单次返回 {usage.last_result_count ?? 0} 条
-              {usage.last_duration_ms ? ` · ${usage.last_duration_ms} ms` : ""}
+              {usage.rate_limited} · 额度耗尽 {usage.quota_exhausted ?? 0} · 最近单次返回 {usage.last_result_count ?? 0}{" "}
+              条{usage.last_duration_ms ? ` · ${usage.last_duration_ms} ms` : ""}
             </p>
           ) : null}
         </Card>

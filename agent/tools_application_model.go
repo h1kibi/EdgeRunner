@@ -221,7 +221,7 @@ func businessHypothesis(group string, variables map[string]any, invariant string
 	return map[string]any{
 		"group": businessGroupLabel(group), "variables": variables, "invariant": invariant,
 		"entry_points": entryPoints, "expected": expected,
-		"evidence_required": evidence, "suggested_tools": []string{"response_diff", "http_request"},
+		"evidence_required": evidence, "suggested_tools": []string{"http_request", "business_probe"},
 	}
 }
 
@@ -335,7 +335,7 @@ func generateBusinessHypotheses(model db.ApplicationModel, kind string) []map[st
 
 func (t *ToolSet) businessHypotheses() actool.CoreTool {
 	return readTool("business_hypotheses",
-		"从业务应用模型确定性生成测试计划候选（identity/bfla/tenant/state/race），列出对照组、变量、不变量、入口、预期与所需证据。只读，不执行网络请求，不输出 finding；候选仍需 http_request/response_diff 实际验证。",
+		"从业务应用模型确定性生成测试计划候选（identity/bfla/tenant/state/race），列出对照组、变量、不变量、入口、预期与所需证据。只读，不执行网络请求，不输出 finding；候选仍需 http_request/business_probe 实际验证。",
 		obj(map[string]any{
 			"application_model": str("模型名称"),
 			"kind":              map[string]any{"type": "string", "enum": []string{"identity", "bfla", "tenant", "state", "race", "all"}, "description": "候选类别，默认 all；identity 包含对象归属、入口一致性与功能权限（bfla）"},
@@ -371,7 +371,7 @@ func (t *ToolSet) businessHypotheses() actool.CoreTool {
 			out := map[string]any{
 				"application_model": model.Name, "kind": kind,
 				"candidates": candidates, "count": len(candidates),
-				"note": "候选只是业务验证计划，不是 finding；必须在实际请求后由 http_request/response_diff 证据确认",
+				"note": "候选只是业务验证计划，不是 finding；必须在实际请求后由 http_request/business_probe 证据确认",
 			}
 			if len(candidates) == 0 {
 				out["note"] = "模型缺少对象/入口/状态迁移/不变量，未生成候选；请先补全模型"

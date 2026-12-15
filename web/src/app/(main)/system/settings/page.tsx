@@ -24,6 +24,7 @@ import { api } from "@/lib/api";
 import { CHAT_SEND_MODE_OPTIONS, type ChatSendMode, setChatSendMode, useChatSendMode } from "@/lib/chat-send-mode";
 import type { Settings } from "@/lib/types";
 
+import { ProxyPoolCard } from "./_components/proxy-pool-card";
 import { UpdateCard } from "./_components/update-card";
 
 export default function SystemSettingsPage() {
@@ -367,6 +368,8 @@ export default function SystemSettingsPage() {
         <p className="text-muted-foreground text-sm">全局运行时开关</p>
       </div>
 
+      <ProxyPoolCard />
+
       {/* 多列而非 grid：网络搜索卡片比其余高数倍，且高度随所选后端变化（brave/tavily
           的 key 输入是条件渲染）。grid 会按最高的一张撑满整行、在旁边留下大片空白，
           多列则自动按内容高度平衡填充。卡片间距靠 mb 而非 gap——多列布局下
@@ -440,7 +443,10 @@ export default function SystemSettingsPage() {
               <code>user:pass</code> 认证。留空=直连。
               <br />
               开启<b>流量捕获</b>时，它作为记录代理的<b>上游</b>（流量仍全量落库，再经此代理出网）；关闭捕获时，直接注入
-              Agent 的 Bash / http_request / WebFetch 出网。与网络搜索代理、LLM 代理相互独立。
+              Agent 的 Bash / http_request 出网。与网络搜索代理、LLM 代理相互独立。
+              <br />
+              与代理池的关系：代理池存在<b>激活条目</b>
+              时以该条目为当前出口；没有激活条目或全部条目被禁用/删除时，回退到此处的全局代理（空=直连）。
               <br />
               <b>提示</b>：socks5 在<b>关闭捕获</b>时依赖各命令行工具对 <code>ALL_PROXY</code> 的支持（curl
               可用，部分工具可能忽略）； 若主要用 socks5，建议开启流量捕获——此路径由 MITM
@@ -546,7 +552,7 @@ export default function SystemSettingsPage() {
             </CardTitle>
             <CardDescription>
               这是网络搜索的<b>总开关 + 来源配置</b>。开启后，才能在<b>每个 Agent 的配置</b>里单独选择是否启用
-              <b>web_search</b>（仅返回标题/链接/摘要，不抓取正文；抓取由 WebFetch 负责）。网络搜索<b>不走</b>
+              <b>web_search</b>（仅返回标题/链接/摘要，不抓取正文；抓取由 http_request 负责）。网络搜索<b>不走</b>
               记录代理，独立于流量捕获。
               <br />
               来源可选 <b>DuckDuckGo（ddgs）</b>（无需 Key）、<b>Brave（免费版）</b>（需填写 Brave API Key）、{" "}
@@ -605,7 +611,7 @@ export default function SystemSettingsPage() {
                 <p className="text-muted-foreground text-xs leading-relaxed">
                   与其它来源不同，搜索由 <b>DeepSeek 服务端执行</b>：每次搜索会额外消耗一次模型调用（产生 Token
                   费用），搜索请求<b>不经过上面的出口代理</b>，也<b>不计入流量留痕</b>；返回结果<b>只有标题和链接</b>
-                  （无摘要），需要正文时由 WebFetch 抓取。
+                  （无摘要），需要正文时由 http_request 抓取。
                 </p>
                 <p className="text-muted-foreground text-xs leading-relaxed">
                   是否满足上述条件由你自行确认，系统不做拦截；可用下方「测试搜索」按钮实际跑一次来验证。

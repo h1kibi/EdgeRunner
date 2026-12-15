@@ -198,6 +198,13 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 			out["guard_attributions"] = attrs
 		}
 	}
+	// Host CLI availability is situational context only: it never changes tool
+	// binding, gating or authorization. Omitted when no callback is wired.
+	if t.hostToolHealth != nil {
+		if summary := t.hostToolHealth(); len(summary) > 0 {
+			out["host_tools"] = summary
+		}
+	}
 	// Task-level protection profiles: a detected WAF or repeated block tells the
 	// planner to slow down or switch targets without expanding authorization.
 	if list := t.serviceDefenseSummaries(10); len(list) > 0 {
@@ -670,6 +677,38 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	if t.models != nil && t.taskID > 0 {
 		out["application_models"] = t.compactApplicationModels()
 	}
+	if leases := t.activeMutationLeasesForOverview(); len(leases) > 0 {
+		out["mutation_leases"] = leases
+	}
+	return out
+}
+
+// activeMutationLeasesForOverview exposes active (non-stale) host mutation
+// leases to the planner, capped and sorted by host. Omitted when none exist.
+func (t *ToolSet) activeMutationLeasesForOverview() []map[string]any {
+	if t == nil || t.mutationLeases == nil || t.taskID <= 0 {
+		return nil
+	}
+	all := t.mutationLeases.Status(t.taskID, "")
+	const cap = 20
+	out := make([]map[string]any, 0, min(len(all), cap))
+	for _, st := range all {
+		if st.Stale {
+			continue
+		}
+		if len(out) >= cap {
+			break
+		}
+		out = append(out, map[string]any{
+			"host":                       st.Host,
+			"holder_intent_id":           st.HolderIntentID,
+			"acquired_at":                st.AcquiredAt,
+			"age_seconds":                st.AgeSeconds,
+			"last_heartbeat":             st.LastHeartbeat,
+			"last_heartbeat_age_seconds": st.LastHeartbeatAgeSeconds,
+			"ttl_seconds":                st.TTLSeconds,
+		})
+	}
 	return out
 }
 
@@ -724,7 +763,7 @@ func (t *ToolSet) plannerOverviewData() map[string]any {
 		"done_intents_total", "findings_total", "facts", "facts_in_window", "facts_truncated",
 		"guard_attributions", "service_defenses", "last_blocker", "business_health",
 		"coverage_ledger", "capability_ledger", "engagement", "channels", "endgame",
-		"application_models", "unified",
+		"application_models", "unified", "mutation_leases", "host_tools",
 	} {
 		if v, ok := base[key]; ok {
 			out[key] = v
@@ -1637,7 +1676,7 @@ func trimPlannerOverviewToBudget(out map[string]any, maxBytes int) plannerTrim {
 		"information_counts", "cold_digest_ids", "related_tasks", "guard_attributions", "service_defenses", "coverage",
 		"credential_matches", "credential_matrix_pending", "credential_matrix", "target_health", "stale_open_intents",
 		"closed_targets", "engagement", "channels", "endgame", "application_models", "evidence_health",
-		"business_health",
+		"host_tools", "business_health",
 	} {
 		if fits() {
 			return trim

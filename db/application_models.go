@@ -56,12 +56,13 @@ type ApplicationInvariant struct {
 
 // ApplicationEndpoint is one entry point into the modeled application.
 type ApplicationEndpoint struct {
-	Method string `json:"method,omitempty"`
-	Path   string `json:"path"`
-	Auth   string `json:"auth,omitempty"`
-	Object string `json:"object,omitempty"`
-	Role   string `json:"role,omitempty"`
-	Tenant string `json:"tenant,omitempty"`
+	Method string   `json:"method,omitempty"`
+	Path   string   `json:"path"`
+	Auth   string   `json:"auth,omitempty"`
+	Object string   `json:"object,omitempty"`
+	Role   string   `json:"role,omitempty"`
+	Tenant string   `json:"tenant,omitempty"`
+	Params []string `json:"params,omitempty"`
 }
 
 // ApplicationModel is one task-owned business application model.

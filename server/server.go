@@ -52,9 +52,9 @@ type Server struct {
 
 	skillDir string // root directory for skill subdirectories
 	jwtKey   []byte // HS256 signing key loaded from / generated into dataDir/jwt.key
-	// cyberspace holds the passive search provider credentials resolved at
-	// startup. Keys never leave this struct.
-	cyberspace config.CyberspaceSettings
+	// cybermap holds the external CyberMap service configuration resolved at
+	// startup. The token never leaves this struct.
+	cybermap config.CyberMapSettings
 
 	// concMu serializes concurrency-cap decisions (admission + reconcile) so a
 	// scheduler tick and an HTTP settings change / task creation can't both count
@@ -130,9 +130,19 @@ type Server struct {
 	archiveWG   sync.WaitGroup
 	side        *sideQuestionState
 
+	// mcpCreateLimiter 限制单个外部 MCP 令牌创建任务的频率（内存滑动窗口）。
+	mcpCreateLimiter mcpCreateRateLimiter
+
 	// watchdog is the Fast Path + Slow Path runtime. It exists even while the
 	// setting is disabled so worker_runs and the API stay available.
 	watchdog *watchdogRuntime
+
+	// proxyPauseMu guards tasks paused specifically by the proxy pool (persisted in
+	// settings under proxy_pool_paused_tasks) so auto-resume never touches tasks
+	// the operator paused manually or other paused_by_* paths.
+	proxyPauseMu     sync.Mutex
+	proxyPausedTasks map[string]bool
+	proxyPausedReady bool
 }
 
 // provEntry is a cached provider + its config for one LLM profile id.
@@ -155,6 +165,7 @@ type triggeredRun struct {
 }
 
 func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDir string) *Server {
+	refreshHostPATH()
 	key, err := loadOrCreateJWTKey(keyDir, dataDir)
 	if err != nil {
 		log.Fatalf("[auth] JWT key: %v", err)
@@ -165,7 +176,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		profChatAgents: map[int64]*agent.ChatAgent{},
 		provByProfile:  map[int64]*provEntry{}, llmHealth: newLLMHealthRegistry(m.pg),
 		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1),
-		cyberspace: config.Load().CyberspaceSettings()}
+		cybermap: config.Load().CyberMapSettings()}
 	s.initSideQuestions()
 	// One-time upgrade from the duplicated watchdog cycle settings; must run
 	// before the runtime reads its configuration. A failed migration must not
@@ -301,6 +312,8 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		// 任务级等效成本巡检：worker 全部在忙时领取前的判定永远走不到，
 		// 由这里周期性兜底，避免任务烧过上限才被发现。
 		go s.runCostCapSweep(s.ctx)
+		// Proxy pool health probes, rotation and task pause/resume supervisor.
+		go s.runProxyPoolSupervisor(s.ctx)
 		// Fill the tool cache for any enabled MCP that has none yet (notably the
 		// seeded browser MCP on first run). Async so it never blocks startup.
 		go s.discoverEmptyMCPsOnStartup()
@@ -813,6 +826,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/tasks/{id}/cleanup", s.taskCleanup)
 	mux.HandleFunc("POST /api/tasks/{id}/channels", s.upsertTaskChannel)
 	mux.HandleFunc("POST /api/tasks/{id}/channels/state", s.setTaskChannelState)
+	mux.HandleFunc("GET /api/tasks/{id}/sessions", s.taskSessions)
+	mux.HandleFunc("POST /api/tasks/{id}/sessions", s.upsertTaskSession)
+	mux.HandleFunc("POST /api/tasks/{id}/sessions/{session}/invalidate", s.invalidateTaskSession)
 	mux.HandleFunc("GET /api/tasks/{id}/cyberspace/status", s.cyberspaceStatus)
 	mux.HandleFunc("POST /api/tasks/{id}/cyberspace/search", s.cyberspaceSearch)
 	mux.HandleFunc("GET /api/tasks/{id}/cyberspace/candidates", s.cyberspaceListCandidates)
@@ -867,6 +883,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/exploration/findings/cases", s.listFindingCases)
 	mux.HandleFunc("POST /api/exploration/findings/cases/{id}/members", s.addFindingCaseMember)
 	mux.HandleFunc("DELETE /api/exploration/findings/cases/{id}/members/{findingID}", s.removeFindingCaseMember)
+	// 根因组详情/统一报告/复核使用独立前缀，避免与 /findings/{id}/traffic 等通配路由冲突。
+	mux.HandleFunc("GET /api/finding-cases/{id}", s.getFindingCase)
+	mux.HandleFunc("PUT /api/finding-cases/{id}/report", s.updateFindingCaseReport)
+	mux.HandleFunc("POST /api/finding-cases/{id}/review", s.completeFindingCaseReview)
 	s.registerFindingTraffic(mux)
 	mux.HandleFunc("GET /api/exploration/findings/{id}", s.getFinding)
 	mux.HandleFunc("GET /api/exploration/findings/{id}/lineage", s.findingLineage)
@@ -915,6 +935,15 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/llm/records/{id}", s.pgGetLLMRecord)
 	mux.HandleFunc("GET /api/settings", s.getSettings)
 	mux.HandleFunc("PUT /api/settings", s.putSettings)
+	mux.HandleFunc("GET /api/proxy-pool", s.getProxyPool)
+	mux.HandleFunc("POST /api/proxy-pool/entries", s.createProxyPoolEntries)
+	mux.HandleFunc("PUT /api/proxy-pool/entries/{id}", s.updateProxyPoolEntry)
+	mux.HandleFunc("DELETE /api/proxy-pool/entries/{id}", s.deleteProxyPoolEntry)
+	mux.HandleFunc("POST /api/proxy-pool/entries/{id}/activate", s.activateProxyPoolEntry)
+	mux.HandleFunc("POST /api/proxy-pool/activate", s.activateProxyPoolEntryByBody)
+	mux.HandleFunc("POST /api/proxy-pool/entries/{id}/test", s.testProxyPoolEntry)
+	mux.HandleFunc("POST /api/proxy-pool/test", s.testProxyPoolURL)
+	mux.HandleFunc("PUT /api/proxy-pool/settings", s.putProxyPoolSettings)
 	// 漏洞 IM 推送。渠道是「多实例 + 各自过滤规则」的资源，因此独立成一组
 	// REST 接口，而不是塞进扁平的 /api/settings 键值里。
 	mux.HandleFunc("GET /api/notify/meta", s.notifyMeta)
@@ -985,6 +1014,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/mcp/{id}", s.pgDeleteMCP)
 	mux.HandleFunc("GET /api/mcp/{id}/tools", s.pgMCPTools)
 	mux.HandleFunc("POST /api/mcp/{id}/refresh", s.pgRefreshMCP)
+	// 外部 MCP 服务端：管理 API 走现有管理员 JWT，/mcp 由 handler 校验 Bearer API Token。
+	mux.HandleFunc("GET /api/mcp-tokens", s.mcpTokenList)
+	mux.HandleFunc("POST /api/mcp-tokens", s.mcpTokenCreate)
+	mux.HandleFunc("DELETE /api/mcp-tokens/{id}", s.mcpTokenRevoke)
+	mux.HandleFunc("POST /api/mcp-tokens/{id}/revoke", s.mcpTokenRevoke)
+	mux.HandleFunc("POST /mcp", s.mcpEndpoint)
+	mux.HandleFunc("GET /mcp", s.mcpGetUnsupported)
 	// 资产同步 — ScopeSentry 数据源
 	mux.HandleFunc("GET /api/sync/scopesentry/status", s.syncSSStatus)
 	mux.HandleFunc("POST /api/sync/scopesentry/datasource", s.syncSSDatasource)
@@ -1055,6 +1091,7 @@ func (s *Server) Handler() http.Handler {
 	api := cors(s.requireAuth(mux))
 	root := http.NewServeMux()
 	root.Handle("/api/", api)
+	root.Handle("/mcp", api)
 	root.Handle("/", s.webuiHandler())
 	return root
 }
@@ -1719,6 +1756,16 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "bad json: "+err.Error())
 		return
 	}
+	t, code, msg := s.createTaskFromReq(req)
+	if msg != "" {
+		writeErr(w, code, msg)
+		return
+	}
+	writeJSON(w, 201, taskDTO(t, s.resolvedTaskStatus(t)))
+}
+
+// createTaskFromReq 是 HTTP 创建任务与外部 MCP create_task 共用的校验、入库与启动路径。
+func (s *Server) createTaskFromReq(req createTaskReq) (*Task, int, string) {
 	if strings.TrimSpace(req.Description) == "" {
 		req.Description = "未命名任务"
 	}
@@ -1726,62 +1773,52 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		req.LLMProfileIDs = []int64{*req.LLMProfileID}
 	}
 	if err := s.validateTaskProfileIDs(req.LLMProfileIDs); err != nil {
-		writeErr(w, 400, err.Error())
-		return
+		return nil, 400, err.Error()
 	}
 	if req.TimeoutSeconds < 0 {
 		req.TimeoutSeconds = 0
 	}
 	if len(req.SourceTaskIDs) > db.MaxTaskSourceCount {
-		writeErr(w, 400, fmt.Sprintf("关联任务最多选择 %d 个", db.MaxTaskSourceCount))
-		return
+		return nil, 400, fmt.Sprintf("关联任务最多选择 %d 个", db.MaxTaskSourceCount)
 	}
 	sourceIDs := make([]int64, 0, len(req.SourceTaskIDs))
 	seenSources := map[int64]bool{}
 	for _, raw := range req.SourceTaskIDs {
 		id, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
 		if err != nil || id <= 0 || seenSources[id] {
-			writeErr(w, 400, "关联任务 id 无效或重复")
-			return
+			return nil, 400, "关联任务 id 无效或重复"
 		}
 		if _, ok := s.m.Task(strconv.FormatInt(id, 10)); !ok {
-			writeErr(w, 400, fmt.Sprintf("关联任务 #%d 不存在", id))
-			return
+			return nil, 400, fmt.Sprintf("关联任务 #%d 不存在", id)
 		}
 		seenSources[id] = true
 		sourceIDs = append(sourceIDs, id)
 	}
 	companyIDs, err := db.NormalizeTaskCompanyIDs(req.CompanyIDs)
 	if err != nil {
-		writeErr(w, 400, fmt.Sprintf("关联企业无效：最多选择 %d 个有效企业", db.MaxTaskCompanyCount))
-		return
+		return nil, 400, fmt.Sprintf("关联企业无效：最多选择 %d 个有效企业", db.MaxTaskCompanyCount)
 	}
 	req.CompanyIDs = companyIDs
 	interceptRules, err := buildTaskInterceptRules(req.InterceptRules)
 	if err != nil {
-		writeErr(w, 400, "任务级拦截规则无效："+err.Error())
-		return
+		return nil, 400, "任务级拦截规则无效：" + err.Error()
 	}
 	authorizedCIDRs, err := db.NormalizeAuthorizedCIDRs(req.AuthorizedCIDRs)
 	if err != nil {
-		writeErr(w, 400, "预授权内网范围无效："+err.Error())
-		return
+		return nil, 400, "预授权内网范围无效：" + err.Error()
 	}
 	if strings.TrimSpace(string(req.EngagementType)) == "" {
-		writeErr(w, 400, "必须明确选择任务类型 engagement_type；省略不会默认按 benchmark 授权")
-		return
+		return nil, 400, "必须明确选择任务类型 engagement_type；省略不会默认按 benchmark 授权"
 	}
 	engagementType, err := db.NormalizeEngagementType(string(req.EngagementType))
 	if err != nil {
-		writeErr(w, 400, "任务类型无效："+err.Error())
-		return
+		return nil, 400, "任务类型无效：" + err.Error()
 	}
 	programProfile := req.ProgramProfile
 	if engagementType != db.EngagementBenchmark || !programProfile.IsEmpty() {
 		programProfile, err = db.ValidateProgramProfile(programProfile)
 		if err != nil {
-			writeErr(w, 400, "项目配置无效："+err.Error())
-			return
+			return nil, 400, "项目配置无效：" + err.Error()
 		}
 	}
 	t, err := s.m.CreateTaskWithOptions(req.Description, req.Goal, db.TaskCreateOptions{
@@ -1797,20 +1834,16 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		if errors.Is(err, db.ErrTaskCategoryInvalid) || errors.Is(err, db.ErrTaskCategoryNotFound) {
-			writeErr(w, 400, "任务分类不存在或无效")
-			return
+			return nil, 400, "任务分类不存在或无效"
 		}
 		if errors.Is(err, db.ErrTaskCompanyIDsInvalid) || errors.Is(err, db.ErrTaskCompanyNotFound) {
-			writeErr(w, 400, "关联企业不存在或无效")
-			return
+			return nil, 400, "关联企业不存在或无效"
 		}
-		writeErr(w, 500, err.Error())
-		return
+		return nil, 500, err.Error()
 	}
 	if req.PivotCloudMetadata != nil {
 		if updated, perr := s.m.UpdateTaskPivotSettings(t.ID, nil, req.PivotCloudMetadata); perr != nil {
-			writeErr(w, 500, perr.Error())
-			return
+			return nil, 500, perr.Error()
 		} else if updated != nil {
 			t = updated
 		}
@@ -1819,7 +1852,7 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	// 建后流程(seed + 种子意图 + 后台目标分解 + engine.Run)。
 	// launchTask 内部异步,不阻塞 UI —— 目标分解在后台可见地进行。
 	s.launchTask(t, t.Description+" "+t.Goal, req.SeedFirstIntent != nil && *req.SeedFirstIntent)
-	writeJSON(w, 201, taskDTO(t, s.resolvedTaskStatus(t)))
+	return t, 201, ""
 }
 
 func (s *Server) validateTaskProfileIDs(ids []int64) error {
@@ -3738,7 +3771,7 @@ func (s *Server) settingsPayload() map[string]any {
 		"brave_key_set":            strings.TrimSpace(braveKey) != "",
 		"tavily_key_set":           strings.TrimSpace(tavilyKey) != "",
 		"web_search_proxy":         proxy,                       // 独立出口代理(http/https/socks5)，空=直连
-		"global_proxy":             s.m.GlobalProxy(),           // 全局出口代理(http/https/socks5)，所有目标流量走它，空=直连
+		"global_proxy":             s.m.ConfiguredGlobalProxy(), // 全局出口回退代理(http/https/socks5)，空=直连；有激活代理池条目时由条目优先
 		"python_interpreter":       strings.TrimSpace(pyStored), // 用户/自动设的值(空=用运行时检测)
 		"workers":                  s.m.Workers(),               // 并发工作 agent 数(默认3)；对之后启动的任务生效
 		"task_concurrency_enabled": concOn,                      // 任务并发上限开关(默认关)
@@ -4467,7 +4500,7 @@ func cors(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type,Authorization,Mcp-Session-Id,MCP-Protocol-Version")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(204)
 			return

@@ -31,7 +31,7 @@ func (s *Server) seedNetworkZoneToolSchema() {
 		log.Printf("[credential] network_zone schema: %v", err)
 		return
 	}
-	for _, key := range []string{"credential_verify", "session_login", "ssh_exec", "db_inspect"} {
+	for _, key := range []string{"credential_verify", "ssh_exec", "db_inspect"} {
 		if _, err := s.m.pg.Exec(`UPDATE tools
 SET schema=jsonb_set(schema,ARRAY['properties','network_zone'],$1::jsonb,true), updated_at=now()
 WHERE key=$2 AND system`,

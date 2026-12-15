@@ -2,6 +2,7 @@ package db
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -154,6 +155,99 @@ func TestTaskCyberspaceScopeUsesTaskCompanyAndAssets(t *testing.T) {
 	}
 	if !has(scope.Domains, "linked.example.test") {
 		t.Fatalf("linked asset domain missing: %v", scope.Domains)
+	}
+}
+
+func TestTaskCyberspaceEngineConstraintMigration(t *testing.T) {
+	d, _, _ := testSetup(t)
+	defer d.Close()
+	ctx := t.Context()
+	conn, err := d.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, `DELETE FROM task_cyberspace_candidates WHERE source NOT IN ('fofa','shodan')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `DELETE FROM task_cyberspace_queries WHERE provider NOT IN ('fofa','shodan')`); err != nil {
+		t.Fatal(err)
+	}
+	// Restore the legacy CHECK constraints an older deployment still has.
+	for _, stmt := range []string{
+		`ALTER TABLE task_cyberspace_candidates DROP CONSTRAINT IF EXISTS task_cyberspace_candidates_source_check`,
+		`ALTER TABLE task_cyberspace_queries DROP CONSTRAINT IF EXISTS task_cyberspace_queries_provider_check`,
+		`ALTER TABLE task_cyberspace_candidates ADD CONSTRAINT task_cyberspace_candidates_source_check CHECK (source IN ('fofa','shodan'))`,
+		`ALTER TABLE task_cyberspace_queries ADD CONSTRAINT task_cyberspace_queries_provider_check CHECK (provider IN ('fofa','shodan'))`,
+		`ALTER TABLE task_cyberspace_queries DROP CONSTRAINT IF EXISTS task_cyberspace_queries_status_check`,
+		`ALTER TABLE task_cyberspace_queries ADD CONSTRAINT task_cyberspace_queries_status_check CHECK (status IN ('success','error','timeout','rate_limited'))`,
+	} {
+		if _, err := conn.ExecContext(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct{ table, column string }{
+		{"task_cyberspace_candidates", "source"},
+		{"task_cyberspace_queries", "provider"},
+	} {
+		var def string
+		err := d.QueryRow(`SELECT pg_get_constraintdef(c.oid)
+FROM pg_constraint c
+WHERE c.conrelid = to_regclass($1) AND c.conname=$2`, tc.table, tc.table+"_"+tc.column+"_check").Scan(&def)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(def, "'hunter'") {
+			t.Fatalf("%s constraint was already widened before migration: %s", tc.table, def)
+		}
+	}
+	if err := migrateCyberspaceEngineConstraints(ctx, conn); err != nil {
+		t.Fatalf("migration: %v", err)
+	}
+	// Idempotent on a second run.
+	if err := migrateCyberspaceEngineConstraints(ctx, conn); err != nil {
+		t.Fatalf("second migration: %v", err)
+	}
+	for _, tc := range []struct{ table, column string }{
+		{"task_cyberspace_candidates", "source"},
+		{"task_cyberspace_queries", "provider"},
+	} {
+		var def string
+		if err := d.QueryRow(`SELECT pg_get_constraintdef(c.oid)
+FROM pg_constraint c
+WHERE c.conrelid = to_regclass($1) AND c.conname=$2`, tc.table, tc.table+"_"+tc.column+"_check").Scan(&def); err != nil {
+			t.Fatal(err)
+		}
+		for _, engine := range []string{"'fofa'", "'shodan'", "'hunter'", "'daydaymap'", "'censys'"} {
+			if !strings.Contains(def, engine) {
+				t.Fatalf("%s constraint missing %s: %s", tc.table, engine, def)
+			}
+		}
+	}
+	var statusDef string
+	if err := d.QueryRow(`SELECT pg_get_constraintdef(c.oid)
+FROM pg_constraint c
+WHERE c.conrelid = to_regclass('task_cyberspace_queries') AND c.conname='task_cyberspace_queries_status_check'`).Scan(&statusDef); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(statusDef, "'quota_exhausted'") {
+		t.Fatalf("query status constraint was not widened: %s", statusDef)
+	}
+	task, err := d.CreateTask("cyberspace migration", "scope", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(task.ID)
+	if _, err := d.UpsertTaskCyberspaceCandidate(TaskCyberspaceCandidateInput{
+		TaskID: task.ID, Source: "hunter", Target: "app.example.test", Kind: "subdomain",
+		Status: "pending", Reason: "test",
+	}); err != nil {
+		t.Fatalf("hunter candidate rejected after migration: %v", err)
+	}
+	if err := d.RecordTaskCyberspaceQuery(ctx, TaskCyberspaceQuery{
+		TaskID: task.ID, Provider: "censys", Query: `ip="203.0.113.7"`, Page: 1, PageSize: 20, Status: "success",
+	}); err != nil {
+		t.Fatalf("censys history rejected after migration: %v", err)
 	}
 }
 

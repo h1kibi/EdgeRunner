@@ -54,7 +54,7 @@ func builtinToolsByAgent() map[string][]actool.CoreTool {
 		"auto": {ts.addFinding(), ts.insertAssets(), ts.addCompanyScope(), ts.listAssets(), ts.listCompanies()},
 		// pentest（独立渗透 agent）默认绑：查资产 / 插资产 / 报漏洞 / 查漏洞 / 查企业。
 		// 新库由此 seed 写入；老库由 seedPentestDefaultBindings 迁移。
-		"pentest": {ts.listAssets(), ts.insertAssets(), ts.addFinding(), ts.listFindings(), ts.listCompanies(), WrapUntrustedTool(ts.httpRequest(), "http_request"), WrapUntrustedTool(ts.pythonExec(), "python_exec"), ts.readOutput(), ts.pivotOpen(), ts.pivotList(), ts.pivotClose(), ts.pivotEnv(), ts.netContext(), WrapUntrustedTool(ts.netProbe(), "net_probe"), WrapUntrustedTool(ts.webRecon(), "web_recon"), WrapUntrustedTool(ts.sshExec(), "ssh_exec"), WrapUntrustedTool(ts.dbInspect(), "db_inspect"), WrapUntrustedTool(ts.tcpSend(), "tcp_send"), ts.listenerStart(), WrapUntrustedTool(ts.listenerSessions(), "listener_sessions"), ts.listenerStop(), ts.credentialList(), ts.credentialAdd(), ts.sessionLogin(), ts.credentialVerify(), ts.ssrfEncode(), ts.uploadProbe(), ts.injectionProbe()},
+		"pentest": {ts.listAssets(), ts.insertAssets(), ts.addFinding(), ts.listFindings(), ts.listCompanies(), WrapUntrustedTool(ts.httpRequest(), "http_request"), WrapUntrustedTool(ts.pythonExec(), "python_exec"), ts.readOutput(), ts.pivotOpen(), ts.pivotList(), ts.pivotClose(), ts.pivotEnv(), ts.netContext(), WrapUntrustedTool(ts.sshExec(), "ssh_exec"), WrapUntrustedTool(ts.dbInspect(), "db_inspect"), WrapUntrustedTool(ts.tcpSend(), "tcp_send"), ts.listenerStart(), WrapUntrustedTool(ts.listenerSessions(), "listener_sessions"), ts.listenerStop(), ts.credentialList(), ts.credentialAdd(), ts.credentialVerify()},
 	}
 }
 
@@ -65,7 +65,13 @@ func builtinToolsByAgent() map[string][]actool.CoreTool {
 //
 // goal_met：绕过逐个 prove_goal、直接从全局宣布【整个任务完成】,权重大且有误判风险,又与
 // 「prove_goal 标记最后一个目标 → 自动收官」重复,故默认不给任何 agent,需要时再手动绑。
-var defaultUnbound = map[string]bool{"goal_met": true}
+var defaultUnbound = map[string]bool{
+	"goal_met":       true,
+	"ssh_file_write": true,
+	"ssh_process":    true,
+	"net_probe":      true,
+	"web_recon":      true,
+}
 
 // BuiltinToolSeeds 把各 agent 的内置工具集去重合并成 seed 列表：同名工具（如 list_assets
 // 多个 agent 都有）合成一条，Agents 取并集；defaultUnbound 里的工具则强制绑定为空。

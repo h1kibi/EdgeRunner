@@ -81,7 +81,7 @@ type redactionPolicy struct {
 func RedactAuditInput(toolName string, raw []byte) []byte {
 	policy := redactionPolicy{credentialCandidates: true}
 	switch toolName {
-	case "credential_add", "session_login", "ssh_exec", "db_inspect":
+	case "credential_add", "credential_verify", "ssh_exec", "db_inspect":
 		policy.credentialFields = true
 	}
 	return redactArguments(raw, policy)

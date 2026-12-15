@@ -1212,6 +1212,8 @@ CREATE TABLE IF NOT EXISTS findings (
     status      TEXT NOT NULL DEFAULT 'pending',
     -- 漏洞详细报告(Markdown)；默认空,仅详情页读取/展示,不进列表接口以免 payload 膨胀。
     report      TEXT NOT NULL DEFAULT '',
+    -- 人工移出根因组后置为 true，阻止自动归并与历史回填再次归组；人工加入时恢复 false。
+    case_merge_blocked BOOLEAN NOT NULL DEFAULT false,
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'pending';
@@ -1238,8 +1240,24 @@ CREATE TABLE IF NOT EXISTS finding_cases (
     UNIQUE(task_id, root_cause_key)
 );
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS case_id BIGINT REFERENCES finding_cases(id) ON DELETE SET NULL;
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS case_merge_blocked BOOLEAN NOT NULL DEFAULT false;
 CREATE INDEX IF NOT EXISTS idx_findings_case ON findings(case_id);
 CREATE INDEX IF NOT EXISTS idx_finding_cases_task ON finding_cases(task_id, updated_at DESC);
+
+-- 根因组统一报告与复核状态；与成员原始 finding 的报告、证据分开保存。
+CREATE TABLE IF NOT EXISTS finding_case_reports (
+    case_id     BIGINT PRIMARY KEY REFERENCES finding_cases(id) ON DELETE CASCADE,
+    task_id     BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    report      TEXT NOT NULL DEFAULT '',
+    version     BIGINT NOT NULL DEFAULT 1,
+    status      TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','in_review','completed')),
+    conclusion  TEXT NOT NULL DEFAULT '',
+    operator    TEXT NOT NULL DEFAULT 'console',
+    reason      TEXT NOT NULL DEFAULT '',
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_finding_case_reports_task ON finding_case_reports(task_id, updated_at DESC);
 
 
 -- 手动复测属于独立会话；结论与原漏洞处置状态分开保存。
@@ -2038,7 +2056,7 @@ CREATE TABLE IF NOT EXISTS task_emergency_stops (
 CREATE TABLE IF NOT EXISTS task_cyberspace_candidates (
     id                 BIGSERIAL PRIMARY KEY,
     task_id            BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-    source             TEXT NOT NULL CHECK (source IN ('fofa','shodan')),
+    source             TEXT NOT NULL CHECK (source IN ('fofa','shodan','hunter','daydaymap','censys')),
     target             TEXT NOT NULL,
     kind               TEXT NOT NULL CHECK (kind IN ('subdomain','ip','service','related_ip')),
     root_domain        TEXT NOT NULL DEFAULT '',
@@ -2052,8 +2070,12 @@ CREATE TABLE IF NOT EXISTS task_cyberspace_candidates (
     status             TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','auto_accepted','approved','rejected')),
     reason             TEXT NOT NULL DEFAULT '',
     created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at         TIMESTAMPTZ NOT NULL DEFAULT now()
+    updated_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+    query_id           BIGINT,
+    provider_job_id    TEXT NOT NULL DEFAULT ''
 );
+ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS query_id BIGINT;
+ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS provider_job_id TEXT NOT NULL DEFAULT '';
 CREATE UNIQUE INDEX IF NOT EXISTS uq_task_cyberspace_candidate
     ON task_cyberspace_candidates(task_id, source, target, COALESCE(port,0));
 CREATE INDEX IF NOT EXISTS idx_task_cyberspace_candidates_status
@@ -2064,16 +2086,20 @@ CREATE INDEX IF NOT EXISTS idx_task_cyberspace_candidates_status
 CREATE TABLE IF NOT EXISTS task_cyberspace_queries (
     id           BIGSERIAL PRIMARY KEY,
     task_id      BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-    provider     TEXT NOT NULL CHECK (provider IN ('fofa','shodan')),
+    provider     TEXT NOT NULL CHECK (provider IN ('fofa','shodan','hunter','daydaymap','censys')),
     query        TEXT NOT NULL DEFAULT '',
     page         INTEGER NOT NULL DEFAULT 1,
     page_size    INTEGER NOT NULL DEFAULT 0,
-    status       TEXT NOT NULL DEFAULT 'success' CHECK (status IN ('success','error','timeout','rate_limited')),
+    status       TEXT NOT NULL DEFAULT 'success' CHECK (status IN ('success','error','timeout','rate_limited','quota_exhausted')),
     result_count INTEGER NOT NULL DEFAULT 0,
     duration_ms  BIGINT NOT NULL DEFAULT 0,
     error        TEXT NOT NULL DEFAULT '',
-    created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    provider_job_id     TEXT NOT NULL DEFAULT '',
+    provider_request_id TEXT NOT NULL DEFAULT ''
 );
+ALTER TABLE task_cyberspace_queries ADD COLUMN IF NOT EXISTS provider_job_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_cyberspace_queries ADD COLUMN IF NOT EXISTS provider_request_id TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_task_cyberspace_queries_task
     ON task_cyberspace_queries(task_id, created_at DESC);
 
@@ -2235,6 +2261,33 @@ CREATE INDEX IF NOT EXISTS idx_task_channels_expires ON task_channels(task_id, e
 CREATE TRIGGER trg_task_channels_upd BEFORE UPDATE ON task_channels
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 
+-- 操作者注入的登录会话台账：只保存元数据与 Cookie 文件相对路径，Cookie 内容
+-- 继续写入任务目录 cookies/<session>.cookies，供 http_request/curl 复用。
+CREATE TABLE IF NOT EXISTS task_sessions (
+    id            BIGSERIAL PRIMARY KEY,
+    task_id       BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    name          TEXT NOT NULL,
+    role          TEXT NOT NULL DEFAULT '',
+    tenant        TEXT NOT NULL DEFAULT '',
+    credential_id BIGINT REFERENCES task_credentials(id) ON DELETE SET NULL,
+    expires_at    TIMESTAMPTZ,
+    state         TEXT NOT NULL DEFAULT 'active'
+                  CHECK (state IN ('active','invalidated')),
+    cookie_file   TEXT NOT NULL DEFAULT '',
+    operator      TEXT NOT NULL DEFAULT '',
+    reason        TEXT NOT NULL DEFAULT '',
+    last_used_at  TIMESTAMPTZ,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (task_id, name)
+);
+ALTER TABLE task_sessions ADD COLUMN IF NOT EXISTS last_used_at TIMESTAMPTZ;
+CREATE INDEX IF NOT EXISTS idx_task_sessions_task ON task_sessions(task_id, id);
+CREATE INDEX IF NOT EXISTS idx_task_sessions_state ON task_sessions(task_id, state);
+DROP TRIGGER IF EXISTS trg_task_sessions_upd ON task_sessions;
+CREATE TRIGGER trg_task_sessions_upd BEFORE UPDATE ON task_sessions
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
 -- 业务健康信号：任务方指定的低影响检查基线，以及每次复查的原始观测。
 -- anomaly 只表示需要复核，probe_failed 表示检查本身失败，两者都不证明目标
 -- 退化或测试动作造成影响；不在这里写因果结论。
@@ -2289,3 +2342,111 @@ CREATE TRIGGER trg_application_models_upd BEFORE UPDATE ON application_models
 UPDATE exploration_nodes
 SET payload = jsonb_set(payload, '{dimension}', '"unknown"'::jsonb, true)
 WHERE kind = 'intent' AND NOT (payload ? 'dimension');
+
+-- =====================================================================
+-- O. 任务身份图（C1）
+--
+-- AD/ADCS 采集产物的任务级身份与权限关系图。实体与关系只保存安全元数据，
+-- 不保存密码、hash、ticket 密文或原始凭据；所有读写按 task_id 隔离。
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS task_identity_entities (
+    id            BIGSERIAL PRIMARY KEY,
+    task_id       BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    kind          TEXT NOT NULL CHECK (kind IN (
+                      'domain','user','group','computer','ou','gpo',
+                      'certificate_authority','certificate_template',
+                      'session','ticket','trust','unknown'
+                  )),
+    name          TEXT NOT NULL,
+    domain        TEXT NOT NULL DEFAULT '',
+    object_id     TEXT NOT NULL DEFAULT '',
+    attributes    JSONB NOT NULL DEFAULT '{}'::jsonb,
+    source        TEXT NOT NULL DEFAULT '',
+    confidence    TEXT NOT NULL DEFAULT 'observed'
+                  CHECK (confidence IN ('observed','inferred')),
+    evidence_refs JSONB NOT NULL DEFAULT '[]'::jsonb,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_task_identity_entities_identity
+    ON task_identity_entities(task_id, kind,
+        (COALESCE(NULLIF(object_id, ''), domain || E'\x1f' || lower(name))));
+CREATE INDEX IF NOT EXISTS idx_task_identity_entities_task_kind
+    ON task_identity_entities(task_id, kind, id);
+CREATE INDEX IF NOT EXISTS idx_task_identity_entities_task_domain
+    ON task_identity_entities(task_id, domain);
+CREATE INDEX IF NOT EXISTS idx_task_identity_entities_task_name
+    ON task_identity_entities(task_id, lower(name));
+DROP TRIGGER IF EXISTS trg_task_identity_entities_upd ON task_identity_entities;
+CREATE TRIGGER trg_task_identity_entities_upd BEFORE UPDATE ON task_identity_entities
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+CREATE TABLE IF NOT EXISTS task_identity_relations (
+    id              BIGSERIAL PRIMARY KEY,
+    task_id         BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    from_entity_id  BIGINT NOT NULL REFERENCES task_identity_entities(id) ON DELETE CASCADE,
+    to_entity_id    BIGINT NOT NULL REFERENCES task_identity_entities(id) ON DELETE CASCADE,
+    relation        TEXT NOT NULL,
+    attributes      JSONB NOT NULL DEFAULT '{}'::jsonb,
+    source          TEXT NOT NULL DEFAULT '',
+    confidence      TEXT NOT NULL DEFAULT 'observed'
+                    CHECK (confidence IN ('observed','inferred')),
+    evidence_refs   JSONB NOT NULL DEFAULT '[]'::jsonb,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (task_id, from_entity_id, to_entity_id, relation)
+);
+CREATE INDEX IF NOT EXISTS idx_task_identity_relations_task
+    ON task_identity_relations(task_id, relation, id);
+CREATE INDEX IF NOT EXISTS idx_task_identity_relations_from
+    ON task_identity_relations(task_id, from_entity_id, id);
+CREATE INDEX IF NOT EXISTS idx_task_identity_relations_to
+    ON task_identity_relations(task_id, to_entity_id, id);
+DROP TRIGGER IF EXISTS trg_task_identity_relations_upd ON task_identity_relations;
+CREATE TRIGGER trg_task_identity_relations_upd BEFORE UPDATE ON task_identity_relations
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+-- =====================================================================
+-- P. 外部 MCP 服务端：API Token 与调用审计
+--
+-- 只保存令牌的 SHA-256 十六进制摘要，明文仅在创建响应返回一次。
+-- scopes 至少包含 read/task_control/task_create；allowed_task_ids 与
+-- allowed_cidrs 为空表示不限制对应维度。调用审计只记录脱敏后的参数摘要。
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS mcp_tokens (
+    id               BIGSERIAL PRIMARY KEY,
+    name             TEXT NOT NULL CHECK (char_length(name) BETWEEN 1 AND 100),
+    token_hash       TEXT NOT NULL UNIQUE,
+    scopes           JSONB NOT NULL DEFAULT '[]'::jsonb,
+    allowed_task_ids BIGINT[] NOT NULL DEFAULT '{}',
+    allowed_cidrs    TEXT[] NOT NULL DEFAULT '{}',
+    expires_at       TIMESTAMPTZ,
+    revoked_at       TIMESTAMPTZ,
+    last_used_at     TIMESTAMPTZ,
+    created_by       TEXT NOT NULL DEFAULT '',
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_mcp_tokens_created ON mcp_tokens(created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_mcp_tokens_active ON mcp_tokens(id) WHERE revoked_at IS NULL;
+DROP TRIGGER IF EXISTS trg_mcp_tokens_upd ON mcp_tokens;
+CREATE TRIGGER trg_mcp_tokens_upd BEFORE UPDATE ON mcp_tokens
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+CREATE TABLE IF NOT EXISTS mcp_call_audit (
+    id          BIGSERIAL PRIMARY KEY,
+    token_id    BIGINT,
+    token_name  TEXT NOT NULL DEFAULT '',
+    tool        TEXT NOT NULL DEFAULT '',
+    task_id     BIGINT,
+    arguments   JSONB NOT NULL DEFAULT '{}'::jsonb,
+    allowed     BOOLEAN NOT NULL DEFAULT false,
+    status      TEXT NOT NULL DEFAULT '',
+    error       TEXT NOT NULL DEFAULT '',
+    duration_ms BIGINT NOT NULL DEFAULT 0,
+    source_ip   TEXT NOT NULL DEFAULT '',
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_mcp_call_audit_created ON mcp_call_audit(created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_mcp_call_audit_token ON mcp_call_audit(token_id, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_mcp_call_audit_task ON mcp_call_audit(task_id, created_at DESC) WHERE task_id IS NOT NULL;

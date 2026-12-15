@@ -93,6 +93,113 @@ WHERE c.conrelid = to_regclass('side_question_sessions')
 	return err
 }
 
+// migrateCyberspaceEngineConstraints widens the cyberspace engine CHECK
+// constraints on existing databases. CREATE TABLE IF NOT EXISTS in schema.sql
+// cannot update a constraint that was created by an older version, so the five
+// engines added with the CyberMap integration must be migrated in Go.
+func migrateCyberspaceEngineConstraints(ctx context.Context, conn *sql.Conn) error {
+	if err := migrateCyberspaceEngineConstraint(ctx, conn, "task_cyberspace_candidates", "source"); err != nil {
+		return err
+	}
+	if err := migrateCyberspaceEngineConstraint(ctx, conn, "task_cyberspace_queries", "provider"); err != nil {
+		return err
+	}
+	return migrateCyberspaceQueryStatusConstraint(ctx, conn)
+}
+
+func migrateCyberspaceQueryStatusConstraint(ctx context.Context, conn *sql.Conn) error {
+	rows, err := conn.QueryContext(ctx, `SELECT c.conname, pg_get_constraintdef(c.oid)
+FROM pg_constraint c
+WHERE c.conrelid = to_regclass('task_cyberspace_queries') AND c.contype = 'c'`)
+	if err != nil {
+		return err
+	}
+	var legacy []string
+	widened := false
+	for rows.Next() {
+		var name, def string
+		if err := rows.Scan(&name, &def); err != nil {
+			rows.Close()
+			return err
+		}
+		if !strings.Contains(def, "status") || !strings.Contains(def, "'success'") || !strings.Contains(def, "'error'") {
+			continue
+		}
+		if strings.Contains(def, "'quota_exhausted'") {
+			widened = true
+			continue
+		}
+		legacy = append(legacy, name)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	for _, name := range legacy {
+		if _, err := conn.ExecContext(ctx, fmt.Sprintf(`ALTER TABLE task_cyberspace_queries DROP CONSTRAINT %s`, quoteIdent(name))); err != nil {
+			return err
+		}
+	}
+	if widened || len(legacy) == 0 {
+		return nil
+	}
+	_, err = conn.ExecContext(ctx, `ALTER TABLE task_cyberspace_queries
+ADD CONSTRAINT task_cyberspace_queries_status_check
+CHECK (status IN ('success','error','timeout','rate_limited','quota_exhausted'))`)
+	return err
+}
+
+func migrateCyberspaceEngineConstraint(ctx context.Context, conn *sql.Conn, table, column string) error {
+	rows, err := conn.QueryContext(ctx, `SELECT c.conname, pg_get_constraintdef(c.oid)
+FROM pg_constraint c
+WHERE c.conrelid = to_regclass($1) AND c.contype = 'c'`, table)
+	if err != nil {
+		return err
+	}
+	var legacy []string
+	widened := false
+	for rows.Next() {
+		var name, def string
+		if err := rows.Scan(&name, &def); err != nil {
+			rows.Close()
+			return err
+		}
+		if !strings.Contains(def, column) || !strings.Contains(def, "'fofa'") || !strings.Contains(def, "'shodan'") {
+			continue
+		}
+		if strings.Contains(def, "'hunter'") && strings.Contains(def, "'daydaymap'") && strings.Contains(def, "'censys'") {
+			widened = true
+			continue
+		}
+		legacy = append(legacy, name)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	if len(legacy) == 0 {
+		return nil
+	}
+	for _, name := range legacy {
+		if _, err := conn.ExecContext(ctx, fmt.Sprintf(`ALTER TABLE %s DROP CONSTRAINT %s`, table, quoteIdent(name))); err != nil {
+			return err
+		}
+	}
+	if widened {
+		return nil
+	}
+	_, err = conn.ExecContext(ctx, fmt.Sprintf(
+		`ALTER TABLE %s ADD CONSTRAINT %s CHECK (%s IN ('fofa','shodan','hunter','daydaymap','censys'))`,
+		table, quoteIdent(table+"_"+column+"_check"), column))
+	return err
+}
+
+func quoteIdent(value string) string {
+	return `"` + strings.ReplaceAll(value, `"`, `""`) + `"`
+}
+
 // withSchemaMigrationLock pins the session-level lock to one checked-out
 // connection. Running pg_advisory_lock through *sql.DB is incorrect because a
 // later schema or unlock call may use a different pooled PostgreSQL session.
@@ -213,6 +320,9 @@ func Open(dsn string) (*DB, error) {
 		}
 		if err := migrateSideSessionConstraint(context.Background(), conn); err != nil {
 			return fmt.Errorf("migrate side question sessions: %w", err)
+		}
+		if err := migrateCyberspaceEngineConstraints(context.Background(), conn); err != nil {
+			return fmt.Errorf("migrate cyberspace engine constraints: %w", err)
 		}
 		if err := d.seedBuiltins(); err != nil {
 			return fmt.Errorf("seed builtins: %w", err)

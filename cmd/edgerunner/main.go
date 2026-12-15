@@ -89,6 +89,9 @@ func run() int {
 	} else {
 		log.Printf("[config] 配置文件: %s (不存在 — 将仅尝试环境变量 ARTEX_PG_DSN)", cfgPath)
 	}
+	if _, err := config.SandboxConfig(); err != nil {
+		log.Fatalf("[sandbox] 配置非法: %v", err)
+	}
 
 	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

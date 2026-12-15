@@ -15,14 +15,25 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Separator } from "@/components/ui/separator";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Switch } from "@/components/ui/switch";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
-import type { Agent, Tool } from "@/lib/types";
+import type { Agent, ExternalToolHealth, Tool, ToolHealth } from "@/lib/types";
 
 // Traffic tools are host tools gated by the global 流量捕获 switch: bindable, but
 // only usable when capture is on. Keep in sync with traffic.SeedToolMetas.
 const TRAFFIC_TOOL_KEYS = new Set(["traffic_search", "traffic_get"]);
+
+// 已从代码 catalog 下线的工具。后端为兼容旧绑定保留 tools 行，但它们不在
+// Runtime 注册表中,不能调用;UI 不应再把它们当成可用工具展示或允许编辑。
+const RETIRED_TOOL_KEYS = new Set([
+  "injection_probe",
+  "upload_probe",
+  "ssrf_encode",
+  "response_diff",
+  "session_login",
+]);
 
 // paramRows flattens schema.properties into an ordered row list for editing.
 // name/type/required are read-only (welded to the Go handler); description/default
@@ -342,6 +353,153 @@ function ToolGridCard({ tool, onClick }: { tool: Tool; onClick: () => void }) {
   );
 }
 
+const EXTERNAL_CATEGORY_LABELS: Record<string, string> = {
+  base: "基础",
+  network: "网络",
+  web: "Web",
+  ad: "AD",
+  tunnel: "隧道",
+  offline: "离线",
+  whitebox: "白盒",
+  aux: "辅助",
+};
+
+const EXTERNAL_PHASE_LABELS: Record<string, string> = {
+  first: "第一阶段",
+  second: "第二阶段",
+  third: "第三阶段",
+};
+
+function ExternalToolHealthCard() {
+  const [health, setHealth] = React.useState<ToolHealth | null>(null);
+  const [loading, setLoading] = React.useState(false);
+  const [error, setError] = React.useState<string | null>(null);
+  const [refreshedAt, setRefreshedAt] = React.useState<number | null>(null);
+  const [changed, setChanged] = React.useState<string[]>([]);
+  const requestRef = React.useRef(0);
+
+  const load = React.useCallback(() => {
+    const requestID = ++requestRef.current;
+    setLoading(true);
+    setError(null);
+    api
+      .toolHealth()
+      .then((next) => {
+        if (requestID !== requestRef.current) return;
+        setHealth((prev) => {
+          if (prev) {
+            const before = new Map(prev.external_tools.map((t) => [t.name, t.present]));
+            const newly = (next.external_tools ?? [])
+              .filter((t) => t.present && before.get(t.name) === false)
+              .map((t) => t.name);
+            setChanged(newly);
+          }
+          return next;
+        });
+        setRefreshedAt(Date.now());
+      })
+      .catch((e: Error) => {
+        if (requestID !== requestRef.current) return;
+        setError(e.message);
+      })
+      .finally(() => {
+        if (requestID === requestRef.current) setLoading(false);
+      });
+  }, []);
+
+  React.useEffect(() => load(), [load]);
+
+  const tools: ExternalToolHealth[] = React.useMemo(
+    () => [...(health?.external_tools ?? [])].sort((a, b) => Number(a.present) - Number(b.present)),
+    [health],
+  );
+  const present = tools.filter((t) => t.present).length;
+  const missing = tools.length - present;
+
+  let content: React.ReactNode;
+  if (error) {
+    content = <p className="py-6 text-center text-destructive text-sm">体检失败：{error}</p>;
+  } else if (tools.length === 0) {
+    content = (
+      <p className="py-6 text-center text-muted-foreground text-sm">{loading ? "正在检查…" : "暂无外部工具清单"}</p>
+    );
+  } else {
+    content = (
+      <Table>
+        <TableHeader>
+          <TableRow>
+            <TableHead>工具</TableHead>
+            <TableHead>类别 / 阶段</TableHead>
+            <TableHead>状态</TableHead>
+            <TableHead>路径 / 版本</TableHead>
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {tools.map((tool) => (
+            <TableRow key={tool.name}>
+              <TableCell>
+                <div className="flex items-center gap-2">
+                  <span className="font-mono text-sm">{tool.name}</span>
+                  {tool.required && (
+                    <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
+                      必需
+                    </Badge>
+                  )}
+                </div>
+              </TableCell>
+              <TableCell className="text-muted-foreground text-xs">
+                {EXTERNAL_CATEGORY_LABELS[tool.category] ?? tool.category} ·{" "}
+                {EXTERNAL_PHASE_LABELS[tool.phase] ?? tool.phase}
+              </TableCell>
+              <TableCell>
+                <Badge variant={tool.present ? "secondary" : "destructive"} className="px-1.5 py-0 text-[10px]">
+                  {tool.present ? "可用" : "缺失"}
+                </Badge>
+              </TableCell>
+              <TableCell className="text-xs">
+                {tool.present ? (
+                  <div className="grid gap-0.5">
+                    <span className="break-all font-mono text-[11px]">{tool.path}</span>
+                    {tool.version && <span className="text-muted-foreground">{tool.version}</span>}
+                  </div>
+                ) : (
+                  <span className="text-muted-foreground">{tool.note || "未找到可执行文件"}</span>
+                )}
+              </TableCell>
+            </TableRow>
+          ))}
+        </TableBody>
+      </Table>
+    );
+  }
+
+  return (
+    <Card>
+      <CardHeader>
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <CardTitle>外部工具体检</CardTitle>
+            <CardDescription>
+              {health ? `宿主可执行文件只读探测：${present} / ${tools.length} 可用${missing ? `，${missing} 缺失` : ""}${refreshedAt ? ` · ${new Date(refreshedAt).toLocaleTimeString()}` : ""}` : "宿主可执行文件只读探测"}
+            </CardDescription>
+          </div>
+          <Button size="sm" variant="outline" onClick={load} disabled={loading}>
+            <RotateCcwIcon className={loading ? "animate-spin" : undefined} /> {loading ? "检查中…" : "刷新"}
+          </Button>
+        </div>
+      </CardHeader>
+      <CardContent>
+        {changed.length > 0 && (
+          <p className="mb-3 rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-emerald-700 text-xs dark:text-emerald-300">
+            刷新后新发现可用工具：{changed.join("、")}
+          </p>
+        )}
+        {content}
+      </CardContent>
+    </Card>
+  );
+}
+
 export default function ToolsPage() {
   const [tools, setTools] = React.useState<Tool[]>([]);
   const [agents, setAgents] = React.useState<Agent[]>([]);
@@ -382,10 +540,13 @@ export default function ToolsPage() {
     },
     [query],
   );
-  const systemTools = tools.filter((t) => t.system && matchTool(t));
-  const customTools = tools.filter((t) => !t.system && matchTool(t));
-  const allSystemCount = tools.filter((t) => t.system).length;
-  const allCustomCount = tools.filter((t) => !t.system).length;
+  // 已停用的内置工具不在默认工具网格中出现。旧数据库会保留 row 以便恢复/审计,
+  // 但它们不能绑定、不能调用,摆在网格里只会与运行时能力不一致。
+  const activeTools = tools.filter((t) => t.enabled && !RETIRED_TOOL_KEYS.has(t.key));
+  const systemTools = activeTools.filter((t) => t.system && matchTool(t));
+  const customTools = activeTools.filter((t) => !t.system && matchTool(t));
+  const allSystemCount = activeTools.filter((t) => t.system).length;
+  const allCustomCount = activeTools.filter((t) => !t.system).length;
   // clicking a built-in tool opens the binding drawer; a custom tool opens its full editor.
   const openTool = (t: Tool) => (t.system ? setSelectedKey(t.key) : setCustomEdit(t));
 
@@ -472,6 +633,8 @@ export default function ToolsPage() {
           </Card>
         </TabsContent>
       </Tabs>
+
+      <ExternalToolHealthCard />
 
       <Sheet open={!!selected} onOpenChange={(o) => !o && setSelectedKey(null)}>
         <SheetContent side="right" className="gap-0 p-0 data-[side=right]:w-[30vw] data-[side=right]:sm:max-w-[30vw]">

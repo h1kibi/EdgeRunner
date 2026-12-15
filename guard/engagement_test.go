@@ -39,7 +39,7 @@ func TestEngagementReadOnlyBlocksStateChangingTools(t *testing.T) {
 
 	blockedTools := []string{
 		"Bash", "shell_open", "shell_send", "shell_close", "python_exec",
-		"ssh_exec", "db_inspect", "tcp_send", "session_login", "credential_verify",
+		"ssh_exec", "db_inspect", "tcp_send", "credential_verify",
 		"pivot_open", "pivot_bridge", "listener_start", "listener_send", "listener_stop", "nuclei",
 	}
 	for _, tool := range blockedTools {
@@ -68,6 +68,7 @@ func TestEngagementReadOnlyBlocksStateChangingTools(t *testing.T) {
 	for _, tool := range []string{
 		"WebFetch", "net_probe", "ffuf", "wafw00f", "credential_list",
 		"list_assets", "list_coverage", "list_capabilities", "graph_overview", "record_coverage",
+		"lease_status", "wait_for_lease",
 	} {
 		if blocked, message := block(tool, map[string]any{"url": "https://app.example/x"}); blocked {
 			t.Fatalf("%s should stay available under read-only policy: %s", tool, message)
@@ -106,6 +107,12 @@ func TestProgramActionPolicyBlocksAndApproves(t *testing.T) {
 	}
 	if blocked, _ := block("Bash", map[string]any{"command": "id"}); !blocked {
 		t.Fatal("Bash was allowed by an allowlist without script")
+	}
+	if blocked, message := block("lease_status", map[string]any{"host": "app.example"}); blocked {
+		t.Fatalf("lease_status blocked by read-only action allowlist: %s", message)
+	}
+	if blocked, message := block("wait_for_lease", map[string]any{"host": "app.example"}); blocked {
+		t.Fatalf("wait_for_lease blocked by read-only action allowlist: %s", message)
 	}
 
 	approval := New()

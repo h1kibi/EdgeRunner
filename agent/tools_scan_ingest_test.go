@@ -96,6 +96,55 @@ func TestIngestScanRejectsUnsafePathAndUnknownFormat(t *testing.T) {
 	}
 }
 
+func TestIngestScanKatanaJSONLCreatesAssetsAndCandidateFacts(t *testing.T) {
+	d := testDB(t)
+	defer d.Close()
+	task, err := d.CreateTask("katana ingest", "fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(task.ID)
+	ts, _ := newChannelTestToolSet(t, d, task)
+	root := ts.taskRoot()
+	lines := `{"url":"https://app.example.test/api/users","method":"GET","status_code":200,"request":{"endpoint":"https://app.example.test/api/users","method":"GET"},"response":{"status_code":200}}` + "\n" +
+		`{"endpoint":"https://app.example.test/login","request":{"url":"https://app.example.test/login","method":"POST"},"response":{"status_code":302}}` + "\n" +
+		`not-json` + "\n"
+	if err := os.WriteFile(filepath.Join(root, "katana.jsonl"), []byte(lines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	call := func() map[string]any {
+		raw, _ := json.Marshal(map[string]any{
+			"format": "katana_jsonl", "file": "katana.jsonl",
+			"source": "fixture-katana", "scope": "https://app.example.test/ katana -jsonl",
+		})
+		res, err := ts.ingestScan().Call(context.Background(), raw, nil)
+		if err != nil || res.IsError {
+			t.Fatalf("ingest_scan failed: %v %s", err, res.Flatten())
+		}
+		var out map[string]any
+		if err := json.Unmarshal([]byte(res.Flatten()), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	first := call()
+	if first["parsed"].(float64) != 2 || first["imported_assets"].(float64) != 2 ||
+		first["imported_facts"].(float64) != 2 || first["error_count"].(float64) != 1 {
+		t.Fatalf("katana ingest = %#v", first)
+	}
+	var findingCount int
+	if err := d.QueryRow(`SELECT COUNT(*) FROM findings WHERE task_id=$1`, task.ID).Scan(&findingCount); err != nil {
+		t.Fatal(err)
+	}
+	if findingCount != 0 {
+		t.Fatalf("katana ingest created %d findings", findingCount)
+	}
+	second := call()
+	if second["imported_facts"].(float64) != 0 || second["deduped"].(float64) != 2 {
+		t.Fatalf("second katana ingest = %#v", second)
+	}
+}
+
 func TestReadScanArtifactConfinesPathAndSize(t *testing.T) {
 	workspace := t.TempDir()
 	root := filepath.Join(workspace, "task")

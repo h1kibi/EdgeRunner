@@ -29,18 +29,24 @@ func TestTaskCyberspaceUsageRecordsSuccessAndFailure(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if err := d.RecordTaskCyberspaceQuery(context.Background(), TaskCyberspaceQuery{
+		TaskID: task.ID, Provider: "hunter", Query: "domain=example.test", Page: 1, PageSize: 20,
+		Status: "quota_exhausted", Error: "CyberMap 额度已耗尽（quota_exhausted）",
+	}); err != nil {
+		t.Fatal(err)
+	}
 	usage, err := d.TaskCyberspaceUsage(task.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if usage.Queries != 2 || usage.Success != 1 || usage.Timeouts != 1 || usage.Results != 7 {
+	if usage.Queries != 3 || usage.Success != 1 || usage.Timeouts != 1 || usage.Errors != 0 || usage.QuotaExhausted != 1 || usage.Results != 7 {
 		t.Fatalf("usage = %+v", usage)
 	}
-	if usage.LastStatus != "timeout" || usage.LastResultNum != 0 {
+	if usage.LastStatus != "quota_exhausted" || usage.LastResultNum != 0 {
 		t.Fatalf("last usage = %+v", usage)
 	}
 	rows, err := d.ListTaskCyberspaceQueries(task.ID, 10)
-	if err != nil || len(rows) != 2 {
+	if err != nil || len(rows) != 3 {
 		t.Fatalf("rows=%d err=%v", len(rows), err)
 	}
 }

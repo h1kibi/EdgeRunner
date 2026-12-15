@@ -524,7 +524,7 @@ func innerCall(tool string, input json.RawMessage) (string, json.RawMessage, boo
 // including any name not listed here — is treated as outbound, because an unknown
 // name is exactly where a bypass would hide.
 var localOnlyTools = map[string]bool{
-	"record_fact": true, "TodoWrite": true, "insert_assets": true, "report_finding": true,
+	"record_fact": true, "ask_operator": true, "TodoWrite": true, "insert_assets": true, "report_finding": true,
 	"update_finding_report": true, "bind_finding_traffic": true, "get_finding_traffic": true,
 	"Read": true, "Write": true, "Edit": true, "MultiEdit": true, "LS": true, "Glob": true,
 	"Grep": true, "TodoRead": true, "list_findings": true, "node_detail": true,
@@ -537,6 +537,17 @@ var localOnlyTools = map[string]bool{
 	"oast_generate": true, "oast_poll": true, "slot_poll": true, "slot_watch": true,
 	"foothold_report": true, "pivot_list": true, "pivot_close": true, "pivot_env": true,
 	"credential_list": true, "credential_add": true, "read_output": true, "net_context": true,
+	"lease_status": true, "wait_for_lease": true,
+	// CyberMap is the platform's external passive service, not a task target:
+	// its query text may contain scope indicators but the tool never contacts them.
+	"cybermap_search": true,
+	// 应用模型抽取只读取本地已录制流量并可选写入本任务模型，不联系目标。
+	"application_model_from_traffic": true,
+	// 身份图摄取/查询只读取任务目录产物并读写本地任务身份图，不联系目标。
+	"identity_ingest": true, "identity_query": true,
+	// 发现根因组整理只读写本地数据库，不访问目标网络。
+	"get_finding_case": true, "search_finding_duplicates": true, "merge_finding_records": true,
+	"update_finding_case_report": true, "complete_finding_case_review": true,
 }
 
 // IsLocalOnlyTool reports whether the tool is classified as local bookkeeping.

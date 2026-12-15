@@ -11,9 +11,11 @@ import {
   CircleXIcon,
   ClockIcon,
   HistoryIcon,
+  KeyRoundIcon,
   Loader2Icon,
   PaperclipIcon,
   PauseIcon,
+  PencilIcon,
   PlusIcon,
   RadioIcon,
   RotateCwIcon,
@@ -44,8 +46,11 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { InputGroup, InputGroupAddon, InputGroupButton } from "@/components/ui/input-group";
+import { Label } from "@/components/ui/label";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
@@ -66,6 +71,8 @@ import type {
   TaskLLMResolution,
   TaskLLMResolutions,
   TaskNode,
+  TaskSession,
+  TaskSessionInput,
   TokenTotal,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -487,6 +494,443 @@ function WorkerAssetBadge({ assets }: { assets: IntentAsset[] }) {
         </div>
       </TooltipContent>
     </Tooltip>
+  );
+}
+
+const OPERATOR_SESSION_STATE_LABEL: Record<string, string> = {
+  active: "有效",
+  expired: "已过期",
+  invalidated: "已失效",
+};
+
+function operatorSessionStateClass(state: string): string {
+  if (state === "active") return "border-emerald-500/40 text-emerald-600 dark:text-emerald-400";
+  if (state === "expired") return "border-amber-500/40 text-amber-600 dark:text-amber-400";
+  return "border-destructive/40 text-destructive";
+}
+
+function formatOperatorSessionTime(value?: string | null): string {
+  if (!value) return "无";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  return date.toLocaleString("zh-CN", { hour12: false });
+}
+
+function OperatorSessionsSection({ taskId }: { taskId: string }) {
+  const [sessions, setSessions] = React.useState<TaskSession[]>([]);
+  const [loading, setLoading] = React.useState(false);
+  const [sheetOpen, setSheetOpen] = React.useState(false);
+  const [editingName, setEditingName] = React.useState<string | null>(null);
+  const [name, setName] = React.useState("");
+  const [role, setRole] = React.useState("");
+  const [tenant, setTenant] = React.useState("");
+  const [credentialId, setCredentialId] = React.useState("");
+  const [expiresAt, setExpiresAt] = React.useState("");
+  const [operator, setOperator] = React.useState("");
+  const [reason, setReason] = React.useState("");
+  const [inputMode, setInputMode] = React.useState<"header" | "netscape">("header");
+  const [cookieHeader, setCookieHeader] = React.useState("");
+  const [domain, setDomain] = React.useState("");
+  const [cookiesText, setCookiesText] = React.useState("");
+  const [saving, setSaving] = React.useState(false);
+  const [invalidating, setInvalidating] = React.useState<TaskSession | null>(null);
+  const [invalidateOperator, setInvalidateOperator] = React.useState("");
+  const [invalidateReason, setInvalidateReason] = React.useState("");
+  const [invalidatingBusy, setInvalidatingBusy] = React.useState(false);
+
+  const load = React.useCallback(async () => {
+    if (MOCK) return;
+    setLoading(true);
+    try {
+      const result = await api.taskSessions(taskId);
+      setSessions(result.sessions);
+    } catch (error) {
+      toast.error(`加载操作者会话失败：${String((error as Error)?.message ?? error)}`);
+    } finally {
+      setLoading(false);
+    }
+  }, [taskId]);
+
+  React.useEffect(() => {
+    void load();
+  }, [load]);
+
+  const openCreate = () => {
+    setEditingName(null);
+    setName("");
+    setRole("");
+    setTenant("");
+    setCredentialId("");
+    setExpiresAt("");
+    setOperator("");
+    setReason("");
+    setInputMode("header");
+    setCookieHeader("");
+    setDomain("");
+    setCookiesText("");
+    setSheetOpen(true);
+  };
+
+  const openEdit = (session: TaskSession) => {
+    setEditingName(session.name);
+    setName(session.name);
+    setRole(session.role);
+    setTenant(session.tenant);
+    setCredentialId(session.credential_id == null ? "" : String(session.credential_id));
+    setExpiresAt(session.expires_at ?? "");
+    setOperator("");
+    setReason("");
+    setInputMode("header");
+    setCookieHeader("");
+    setDomain("");
+    setCookiesText("");
+    setSheetOpen(true);
+  };
+
+  const save = async () => {
+    const trimmedName = name.trim();
+    if (!trimmedName) {
+      toast.error("会话名称必填");
+      return;
+    }
+    const body: TaskSessionInput = {
+      name: trimmedName,
+      role: role.trim(),
+      tenant: tenant.trim(),
+      credential_id: null,
+      expires_at: null,
+      operator: operator.trim() || undefined,
+      reason: reason.trim(),
+    };
+    if (credentialId.trim()) {
+      const parsed = Number(credentialId.trim());
+      if (!Number.isInteger(parsed) || parsed <= 0) {
+        toast.error("凭据 ID 必须是正整数");
+        return;
+      }
+      body.credential_id = parsed;
+    }
+    if (expiresAt.trim()) {
+      const parsed = new Date(expiresAt.trim());
+      if (Number.isNaN(parsed.getTime())) {
+        toast.error("有效期必须使用 RFC3339 格式");
+        return;
+      }
+      body.expires_at = parsed.toISOString();
+    }
+    if (inputMode === "header" && cookieHeader.trim()) {
+      if (!domain.trim()) {
+        toast.error("填写 Cookie 头时必须填写 domain");
+        return;
+      }
+      body.cookie = cookieHeader.trim();
+      body.domain = domain.trim();
+    } else if (inputMode === "netscape" && cookiesText.trim()) {
+      body.cookies = cookiesText;
+    }
+    setSaving(true);
+    try {
+      await api.upsertTaskSession(taskId, body);
+      toast.success(editingName ? "操作者会话已更新" : "操作者会话已创建");
+      setSheetOpen(false);
+      await load();
+    } catch (error) {
+      toast.error(`保存会话失败：${String((error as Error)?.message ?? error)}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const confirmInvalidate = async () => {
+    if (!invalidating) return;
+    setInvalidatingBusy(true);
+    try {
+      await api.invalidateTaskSession(taskId, invalidating.name, {
+        operator: invalidateOperator.trim() || undefined,
+        reason: invalidateReason.trim(),
+      });
+      toast.success(`会话 ${invalidating.name} 已失效`);
+      setInvalidating(null);
+      await load();
+    } catch (error) {
+      toast.error(`失效会话失败：${String((error as Error)?.message ?? error)}`);
+    } finally {
+      setInvalidatingBusy(false);
+    }
+  };
+
+  let sessionListBody: React.ReactNode;
+  if (loading && sessions.length === 0) {
+    sessionListBody = <div className="px-2 py-1 text-muted-foreground text-xs">加载中…</div>;
+  } else if (sessions.length === 0) {
+    sessionListBody = <div className="px-2 py-1 text-muted-foreground text-xs">暂无操作者会话。</div>;
+  } else {
+    sessionListBody = (
+      <div className="flex flex-col gap-1">
+        {sessions.map((session) => (
+          <div key={session.id} className="rounded-md border px-2 py-1.5 text-xs">
+            <div className="flex items-center gap-1.5">
+              <span className="min-w-0 flex-1 truncate font-medium font-mono" title={session.name}>
+                {session.name}
+              </span>
+              <Badge variant="outline" className={cn("h-4 px-1 text-[10px]", operatorSessionStateClass(session.state))}>
+                {OPERATOR_SESSION_STATE_LABEL[session.state] ?? session.state}
+              </Badge>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                onClick={() => openEdit(session)}
+                title="编辑会话元数据或更新 Cookie"
+                aria-label="编辑会话"
+              >
+                <PencilIcon />
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                onClick={() => {
+                  setInvalidating(session);
+                  setInvalidateOperator("");
+                  setInvalidateReason("");
+                }}
+                disabled={session.state === "invalidated"}
+                title="使会话失效并删除 Cookie 文件"
+                aria-label="使会话失效"
+                className="text-destructive hover:text-destructive"
+              >
+                <CircleSlashIcon />
+              </Button>
+            </div>
+            <div className="mt-1 flex flex-wrap gap-x-2 gap-y-0.5 text-muted-foreground">
+              {session.role && <span>角色：{session.role}</span>}
+              {session.tenant && <span>租户：{session.tenant}</span>}
+              {session.credential_id != null && <span>凭据：#{session.credential_id}</span>}
+              <span>有效期：{formatOperatorSessionTime(session.expires_at)}</span>
+              <span>Cookie：{session.cookie_present ? "已注入" : "无文件"}</span>
+            </div>
+            {(session.operator || session.reason) && (
+              <div
+                className="mt-0.5 truncate text-muted-foreground"
+                title={[session.operator, session.reason].filter(Boolean).join(" · ")}
+              >
+                {[session.operator, session.reason].filter(Boolean).join(" · ")}
+              </div>
+            )}
+          </div>
+        ))}
+      </div>
+    );
+  }
+
+  return (
+    <>
+      <section className="border-b">
+        <div className="flex items-center justify-between gap-2 px-3 py-2">
+          <div className="flex min-w-0 items-center gap-1.5 font-medium text-muted-foreground text-xs">
+            <KeyRoundIcon className="size-3.5 shrink-0" />
+            <span>操作者会话</span>
+            {sessions.length > 0 && <span className="tabular-nums">{sessions.length}</span>}
+          </div>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-xs"
+            onClick={openCreate}
+            title="注入登录会话"
+            aria-label="注入登录会话"
+          >
+            <PlusIcon />
+          </Button>
+        </div>
+        <div className="max-h-52 overflow-y-auto px-2 pb-2">{sessionListBody}</div>
+      </section>
+
+      <Sheet open={sheetOpen} onOpenChange={setSheetOpen}>
+        <SheetContent className="w-full sm:max-w-xl">
+          <SheetHeader>
+            <SheetTitle>{editingName ? `更新操作者会话：${editingName}` : "注入操作者会话"}</SheetTitle>
+            <SheetDescription>
+              Cookie 写入任务目录 cookies/&lt;name&gt;.cookies，列表只返回元数据与文件是否存在。
+            </SheetDescription>
+          </SheetHeader>
+          <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-4">
+            <div className="grid gap-1.5">
+              <Label htmlFor="operator-session-name">会话名称</Label>
+              <Input
+                id="operator-session-name"
+                value={name}
+                onChange={(event) => setName(event.target.value)}
+                disabled={editingName !== null}
+                placeholder="例如 admin 或 tenant-a"
+              />
+            </div>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="grid gap-1.5">
+                <Label htmlFor="operator-session-role">角色</Label>
+                <Input
+                  id="operator-session-role"
+                  value={role}
+                  onChange={(event) => setRole(event.target.value)}
+                  placeholder="例如 ordinary / admin"
+                />
+              </div>
+              <div className="grid gap-1.5">
+                <Label htmlFor="operator-session-tenant">租户</Label>
+                <Input
+                  id="operator-session-tenant"
+                  value={tenant}
+                  onChange={(event) => setTenant(event.target.value)}
+                  placeholder="例如 tenant-a"
+                />
+              </div>
+              <div className="grid gap-1.5">
+                <Label htmlFor="operator-session-credential">凭据 ID</Label>
+                <Input
+                  id="operator-session-credential"
+                  value={credentialId}
+                  onChange={(event) => setCredentialId(event.target.value)}
+                  inputMode="numeric"
+                  placeholder="可选"
+                />
+              </div>
+              <div className="grid gap-1.5">
+                <Label htmlFor="operator-session-expires">有效期</Label>
+                <Input
+                  id="operator-session-expires"
+                  value={expiresAt}
+                  onChange={(event) => setExpiresAt(event.target.value)}
+                  placeholder="RFC3339，如 2026-12-31T23:59:59+08:00"
+                />
+              </div>
+              <div className="grid gap-1.5">
+                <Label htmlFor="operator-session-operator">操作者</Label>
+                <Input
+                  id="operator-session-operator"
+                  value={operator}
+                  onChange={(event) => setOperator(event.target.value)}
+                  placeholder="默认当前登录账号"
+                />
+              </div>
+              <div className="grid gap-1.5">
+                <Label htmlFor="operator-session-reason">原因</Label>
+                <Input
+                  id="operator-session-reason"
+                  value={reason}
+                  onChange={(event) => setReason(event.target.value)}
+                  placeholder="记录注入或失效原因"
+                />
+              </div>
+            </div>
+            <div className="grid gap-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <Label>Cookie 输入</Label>
+                <div className="flex gap-1">
+                  <button
+                    type="button"
+                    onClick={() => setInputMode("header")}
+                    className={cn(
+                      "rounded-md border px-2 py-1 text-xs transition-colors",
+                      inputMode === "header" ? "border-primary bg-primary/5" : "hover:bg-accent",
+                    )}
+                  >
+                    Cookie 头
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setInputMode("netscape")}
+                    className={cn(
+                      "rounded-md border px-2 py-1 text-xs transition-colors",
+                      inputMode === "netscape" ? "border-primary bg-primary/5" : "hover:bg-accent",
+                    )}
+                  >
+                    Netscape cookies.txt
+                  </button>
+                </div>
+              </div>
+              {inputMode === "header" ? (
+                <>
+                  <Textarea
+                    aria-label="Cookie 头"
+                    value={cookieHeader}
+                    onChange={(event) => setCookieHeader(event.target.value)}
+                    placeholder="sid=...; theme=dark（留空则保留原 Cookie 文件）"
+                    rows={3}
+                  />
+                  <Input
+                    aria-label="Cookie domain"
+                    value={domain}
+                    onChange={(event) => setDomain(event.target.value)}
+                    placeholder="domain 主机名，例如 example.com"
+                  />
+                </>
+              ) : (
+                <Textarea
+                  aria-label="Netscape cookies.txt"
+                  value={cookiesText}
+                  onChange={(event) => setCookiesText(event.target.value)}
+                  placeholder={"# Netscape HTTP Cookie File\n.example.com\tTRUE\t/\tFALSE\t0\tsid\t..."}
+                  rows={5}
+                />
+              )}
+            </div>
+          </div>
+          <SheetFooter>
+            <Button variant="outline" onClick={() => setSheetOpen(false)} disabled={saving}>
+              取消
+            </Button>
+            <Button onClick={() => void save()} disabled={saving || !name.trim()}>
+              {saving ? <Spinner data-icon="inline-start" /> : null}
+              {editingName ? "更新会话" : "创建会话"}
+            </Button>
+          </SheetFooter>
+        </SheetContent>
+      </Sheet>
+
+      <AlertDialog open={invalidating !== null} onOpenChange={(open) => !open && setInvalidating(null)}>
+        <AlertDialogContent className="max-w-[min(32rem,calc(100vw-2rem))]">
+          <AlertDialogHeader>
+            <AlertDialogTitle>使会话 {invalidating?.name} 失效？</AlertDialogTitle>
+            <AlertDialogDescription>
+              会话将标记为已失效，任务目录中的 Cookie 文件会被删除，后续 http_request/curl 不再复用该登录态。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <div className="grid gap-3">
+            <div className="grid gap-1.5">
+              <Label htmlFor="operator-session-invalidate-operator">操作者</Label>
+              <Input
+                id="operator-session-invalidate-operator"
+                value={invalidateOperator}
+                onChange={(event) => setInvalidateOperator(event.target.value)}
+                placeholder="默认当前登录账号"
+              />
+            </div>
+            <div className="grid gap-1.5">
+              <Label htmlFor="operator-session-invalidate-reason">原因</Label>
+              <Textarea
+                id="operator-session-invalidate-reason"
+                value={invalidateReason}
+                onChange={(event) => setInvalidateReason(event.target.value)}
+                placeholder="记录会话失效原因"
+                rows={2}
+              />
+            </div>
+          </div>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={invalidatingBusy}>取消</AlertDialogCancel>
+            <AlertDialogAction
+              variant="destructive"
+              disabled={invalidatingBusy}
+              onClick={() => void confirmInvalidate()}
+            >
+              {invalidatingBusy ? <Loader2Icon className="animate-spin" /> : <CircleSlashIcon />}
+              确认失效
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </>
   );
 }
 
@@ -1674,6 +2118,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
               </Tooltip>
             )}
           </div>
+          <OperatorSessionsSection taskId={taskId} />
           <ScrollArea
             id="session-list-panel"
             type="auto"

@@ -37,16 +37,22 @@ func TestBuiltinToolSeeds(t *testing.T) {
 	if ts, ok := byKey["add_task_scope"]; !ok || len(ts.Agents) == 0 {
 		t.Errorf("add_task_scope not seeded / has no agent binding: %v", ts.Agents)
 	}
-	if defaultUnbound["ssrf_encode"] {
-		t.Errorf("ssrf_encode must be bound by default now that a real handler exists")
+	if req, ok := byKey["http_request"]; !ok || !containsString(req.Agents, "planner") {
+		t.Errorf("http_request agents = %v, want planner binding", req.Agents)
 	}
-	if se, ok := byKey["ssrf_encode"]; !ok || len(se.Agents) == 0 || se.Agents[0] != "worker" {
-		t.Errorf("ssrf_encode agents = %v, want worker default binding", se.Agents)
+	for _, key := range []string{"injection_probe", "upload_probe", "ssrf_encode", "response_diff", "session_login"} {
+		if _, ok := byKey[key]; ok {
+			t.Errorf("retired tool %s must not be seeded", key)
+		}
 	}
-	for _, key := range []string{"upload_probe", "injection_probe"} {
+	for _, key := range []string{"ssh_file_write", "ssh_process", "net_probe", "web_recon"} {
 		seed, ok := byKey[key]
-		if !ok || len(seed.Agents) == 0 || seed.Desc == "" {
-			t.Errorf("%s seed = %+v, want a worker binding and a description", key, seed)
+		if !ok || seed.Desc == "" {
+			t.Errorf("%s must stay in the catalog as an opt-in fallback: %+v", key, seed)
+			continue
+		}
+		if len(seed.Agents) != 0 {
+			t.Errorf("%s default bindings = %v, want none", key, seed.Agents)
 		}
 	}
 	// SDK generic tools (incl. sleep, now part of DefaultTools) are deliberately NOT

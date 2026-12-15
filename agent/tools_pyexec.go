@@ -10,13 +10,16 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	"github.com/Autumn-27/artex/internal/sandbox"
 	"github.com/Autumn-27/artex/internal/toolguard"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -28,6 +31,34 @@ const (
 	pythonExecMaxTimeout      = 300000
 	pythonExecMinTimeout      = 1000
 )
+
+// SandboxExecutor runs one constrained container command. Production uses
+// *sandbox.Runner; tests inject a fake without requiring Docker.
+type SandboxExecutor interface {
+	Run(ctx context.Context, cfg sandbox.Config) (string, error)
+}
+
+// SandboxOptions carries the resolved Docker sandbox template for a tool set.
+// Err non-nil means the operator configured sandbox.mode=docker but the
+// configuration is invalid; python_exec must report it instead of running on
+// the host.
+type SandboxOptions struct {
+	Base              sandbox.Config
+	Runner            SandboxExecutor
+	PythonInterpreter string
+	Err               error
+}
+
+type pythonExecInput struct {
+	Code      string            `json:"code"`
+	File      string            `json:"file"`
+	Args      []string          `json:"args"`
+	Stdin     string            `json:"stdin"`
+	TimeoutMS int               `json:"timeout_ms"`
+	Cwd       string            `json:"cwd"`
+	Pivot     string            `json:"pivot"`
+	Env       map[string]string `json:"env"`
+}
 
 // taskRoot returns the task-level working directory set by the engine. Worker
 // runs register the intent directory first and the task directory last; planner
@@ -73,18 +104,12 @@ func (t *ToolSet) pythonExec() actool.CoreTool {
 			"env":        map[string]any{"type": "object", "description": "额外的环境变量（可选）"},
 		}),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
-			var a struct {
-				Code      string            `json:"code"`
-				File      string            `json:"file"`
-				Args      []string          `json:"args"`
-				Stdin     string            `json:"stdin"`
-				TimeoutMS int               `json:"timeout_ms"`
-				Cwd       string            `json:"cwd"`
-				Pivot     string            `json:"pivot"`
-				Env       map[string]string `json:"env"`
-			}
+			var a pythonExecInput
 			if err := json.Unmarshal(in, &a); err != nil {
 				return actool.Errorf("python_exec 参数不是合法 JSON：" + err.Error()), nil
+			}
+			if t.sandbox != nil && t.sandbox.Err != nil {
+				return actool.Errorf("python_exec Docker 沙箱配置非法：" + t.sandbox.Err.Error()), nil
 			}
 			root := t.taskRoot()
 			if root == "" {
@@ -100,6 +125,9 @@ func (t *ToolSet) pythonExec() actool.CoreTool {
 			}
 			if timeout < pythonExecMinTimeout || timeout > pythonExecMaxTimeout {
 				return actool.Errorf(fmt.Sprintf("timeout_ms 取值范围为 %d-%d 毫秒", pythonExecMinTimeout, pythonExecMaxTimeout)), nil
+			}
+			if t.sandbox != nil && strings.TrimSpace(a.Pivot) != "" {
+				return actool.Errorf("python_exec 沙箱模式不支持 pivot：Docker 沙箱的网络由 sandbox.network/proxy_url 控制，不能在单次调用中切换跳板"), nil
 			}
 
 			script, cleanupScript, err := pythonScriptPath(root, a.Code, a.File)
@@ -121,6 +149,9 @@ func (t *ToolSet) pythonExec() actool.CoreTool {
 				if statErr != nil || !fi.IsDir() {
 					return actool.Errorf("cwd 必须是任务目录内已存在的子目录：" + a.Cwd), nil
 				}
+			}
+			if t.sandbox != nil {
+				return t.pythonExecSandbox(ctx, a, root, script, cwd, timeout, t.sandbox)
 			}
 
 			interpreter, interpArgs, err := findPythonInterpreter()
@@ -204,6 +235,97 @@ func (t *ToolSet) pythonExec() actool.CoreTool {
 func isExitError(err error) bool {
 	var exitErr *exec.ExitError
 	return errors.As(err, &exitErr)
+}
+
+// pythonExecSandbox runs python_exec inside the configured Docker sandbox.
+// Host Python lookup, host environment inheritance and pivot routing are not
+// used here; a missing Docker or failed container is reported as an error and
+// never falls back to host execution.
+func (t *ToolSet) pythonExecSandbox(ctx context.Context, a pythonExecInput, root, script, cwd string, timeoutMS int, opts *SandboxOptions) (actool.Result, error) {
+	scriptRel, err := filepath.Rel(root, script)
+	if err != nil || scriptRel == "." || scriptRel == ".." ||
+		strings.HasPrefix(scriptRel, ".."+string(filepath.Separator)) || filepath.IsAbs(scriptRel) {
+		return actool.Errorf("python_exec 脚本路径不在任务目录内，沙箱模式拒绝执行"), nil
+	}
+	containerScript := path.Join(sandbox.DefaultContainerWorkDir, filepath.ToSlash(scriptRel))
+	if strings.TrimSpace(a.Code) != "" {
+		// The container runs as a non-root user; make the host-written inline
+		// script readable across the bind mount. Named user scripts keep their
+		// existing permissions.
+		if chmodErr := os.Chmod(script, 0o644); chmodErr != nil {
+			return actool.Errorf("设置 python_exec 临时脚本权限失败：" + chmodErr.Error()), nil
+		}
+	}
+
+	cwdRel := ""
+	if rel, relErr := filepath.Rel(root, cwd); relErr != nil || rel == ".." ||
+		strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return actool.Errorf("python_exec cwd 不在任务目录内，沙箱模式拒绝执行"), nil
+	} else if rel != "." {
+		cwdRel = filepath.ToSlash(rel)
+	}
+
+	interpreter := strings.TrimSpace(opts.PythonInterpreter)
+	if interpreter == "" {
+		interpreter = "python3"
+	}
+	timeout := time.Duration(timeoutMS) * time.Millisecond
+	if opts.Base.Timeout > 0 && timeout > opts.Base.Timeout {
+		timeout = opts.Base.Timeout
+	}
+	if timeout < time.Second {
+		return actool.Errorf("python_exec 沙箱超时不能小于 1 秒"), nil
+	}
+
+	cfg := opts.Base
+	cfg.Name = ""
+	cfg.TaskID = pythonExecSandboxTaskID(ctx, root)
+	cfg.WorkspaceDir = root
+	cfg.ContainerWorkDir = sandbox.DefaultContainerWorkDir
+	cfg.WorkSubdir = cwdRel
+	cfg.Stdin = a.Stdin
+	cfg.Timeout = timeout
+	cfg.Command = append([]string{interpreter, containerScript}, a.Args...)
+	env := map[string]string{
+		"PYTHONUTF8":       "1",
+		"PYTHONIOENCODING": "utf-8",
+	}
+	for k, v := range a.Env {
+		env[k] = v
+	}
+	cfg.Env = env
+
+	runner := opts.Runner
+	if runner == nil {
+		runner = &sandbox.Runner{}
+	}
+	output, runErr := runner.Run(ctx, cfg)
+	timedOut := errors.Is(runErr, sandbox.ErrTimeout)
+	var exitErr *exec.ExitError
+	isExit := runErr != nil && errors.As(runErr, &exitErr)
+	text := formatPythonExecResult(interpreter, containerScript, int(timeout/time.Millisecond), timedOut, runErr, output, root)
+	text = "sandbox: docker\n" + text
+	if timedOut || (runErr != nil && !isExit) {
+		return actool.Errorf(text), nil
+	}
+	return actool.Text(text), nil
+}
+
+// pythonExecSandboxTaskID resolves the owning task from the run context first
+// and falls back to the standard <data>/tasks/<taskID> task directory layout.
+func pythonExecSandboxTaskID(ctx context.Context, root string) int64 {
+	if ri := RunInfoFrom(ctx); ri.TaskID > 0 {
+		return ri.TaskID
+	}
+	clean := filepath.Clean(root)
+	if filepath.Base(filepath.Dir(clean)) != "tasks" {
+		return 0
+	}
+	id, err := strconv.ParseInt(filepath.Base(clean), 10, 64)
+	if err != nil || id <= 0 {
+		return 0
+	}
+	return id
 }
 
 // ensureSharedDirs creates the fixed shared layout used by scripts, executions,

@@ -91,15 +91,16 @@ type Task struct {
 
 	// bgMu is a leaf lock guarding bgTasks. Holding it must never acquire m.mu,
 	// lifecycleMu or steerMu, because task cleanup runs outside those locks.
-	bgMu        sync.Mutex           `json:"-"`
-	bgTasks     *actool.Manager      `json:"-"`
-	pivotMu     sync.Mutex           `json:"-"`
-	pivots      *pivot.Manager       `json:"-"`
-	pivotCfgFn  func() pivot.Config  `json:"-"`
-	wakeMu      sync.Mutex           `json:"-"`
-	wakeRelease func()               `json:"-"`
-	bridgeMu    sync.Mutex           `json:"-"`
-	tagBridges  []*traffic.TagBridge `json:"-"`
+	bgMu                 sync.Mutex           `json:"-"`
+	bgTasks              *actool.Manager      `json:"-"`
+	pivotMu              sync.Mutex           `json:"-"`
+	pivots               *pivot.Manager       `json:"-"`
+	pivotCfgFn           func() pivot.Config  `json:"-"`
+	mutationLeaseRelease func()               `json:"-"`
+	wakeMu               sync.Mutex           `json:"-"`
+	wakeRelease          func()               `json:"-"`
+	bridgeMu             sync.Mutex           `json:"-"`
+	tagBridges           []*traffic.TagBridge `json:"-"`
 
 	// pendingTriggers accumulates the concrete changes (worker done / finding) that
 	// fired planning rounds since the last one consumed them. The debounce coalesces
@@ -332,6 +333,9 @@ func (t *Task) SuspendRuntime(listeners *agent.ListenerManager) {
 	t.ReleaseWakeLock()
 	t.CleanupTaskManager()
 	t.cleanupSharedExec()
+	if t.mutationLeaseRelease != nil {
+		t.mutationLeaseRelease()
+	}
 }
 
 // ShutdownRuntime permanently tears down all task-owned runtime resources on
@@ -349,6 +353,9 @@ func (t *Task) ShutdownRuntime(listeners *agent.ListenerManager) {
 	t.ReleaseWakeLock()
 	t.CleanupTaskManager()
 	t.cleanupSharedExec()
+	if t.mutationLeaseRelease != nil {
+		t.mutationLeaseRelease()
+	}
 
 }
 
@@ -553,6 +560,9 @@ type Manager struct {
 	// capture is on it becomes the MITM's upstream; when capture is off it is
 	// injected into agent bash env / WebFetch directly. See ProxyAddr.
 	globalProxy string
+	// proxyPool holds the controlled proxy entries; an active entry takes
+	// precedence over the global_proxy fallback.
+	proxyPool *proxyPool
 	// oast is the built-in out-of-band callback listener (nil = disabled). Its two
 	// agent tools are host tools, so every agent that is bound to them sees them.
 	oast             *oast.Server
@@ -562,6 +572,8 @@ type Manager struct {
 	credentialPolicy pgdb.CredentialPolicy
 	serviceDefenses  *agent.ServiceDefenses
 	listeners        *agent.ListenerManager
+	leaseMu          sync.Mutex
+	mutationLeases   map[int64]*agent.MutationLeaseManager
 	pivotHostKeys    *pivot.HostKeyStore
 	degradedMu       sync.RWMutex
 	onPivotDegraded  func(taskID int64, sess pivot.Session)
@@ -734,11 +746,13 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		credentialPolicy:   credentialPolicyFromConfig(config.Load().CredentialPolicy()),
 		serviceDefenses:    agent.NewServiceDefenses(pg, defensePolicyFromConfig(config.Load().DefensePolicy())),
 		listeners:          agent.NewListenerManager(),
+		mutationLeases:     map[int64]*agent.MutationLeaseManager{},
 		pivotHostKeys:      pivot.NewHostKeyStore(filepath.Join(dir, "_system", "pivot_known_hosts")),
 		knownSecrets:       make(map[int64]map[int64]string),
 		secretsLoaded:      make(map[int64]bool),
 		descriptionSecrets: make(map[int64][]string),
 	}
+	m.proxyPool = newProxyPool(pg, v)
 	m.egressGuard = egress.NewTaskGuard(m.taskForwardRules, 8787, 8788, pgPort, proxyPort)
 	m.egressGuard.SetAuthorizedCIDRsLoader(pg.ListTaskAuthorizedCIDRs)
 	m.egressGuard.SetFootholdCIDRsLoader(m.verifiedFootholdCIDRs)
@@ -860,13 +874,12 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	}
 	// Global egress proxy (default: direct). When capture is on, feed it to the
 	// MITM as its upstream so recorded traffic exits through it; when capture is
-	// off, ProxyAddr hands it to agents directly (bash env / WebFetch).
-	if v, ok, _ := pg.GetSetting(settingGlobalProxy); ok {
-		m.globalProxy = strings.TrimSpace(v)
-	}
+	// off, ProxyAddr hands it to agents directly (bash env / WebFetch). An active
+	// proxy-pool entry overrides this fallback.
+	m.globalProxy = m.resolveEffectiveProxy()
 	if m.traffic != nil {
 		if err := m.traffic.SetUpstreamProxy(m.globalProxy); err != nil {
-			log.Printf("[proxy] 全局代理 %q 无效，已忽略: %v", m.globalProxy, err)
+			log.Printf("[proxy] 全局代理 %q 无效，已忽略: %v", MaskProxyURL(m.globalProxy), sanitizeProxyError(err, m.globalProxy))
 		}
 	}
 	// 浏览器 MCP 的 --proxy-server 是全局配置，但进程按任务复用一个池。出口闸门
@@ -1228,7 +1241,7 @@ func (m *Manager) syncBrowserMCPProxy() {
 	// next use replays the new ones instead of browsing through a stale proxy.
 	closeMCPForServer(srv.ID)
 	if proxy != "" {
-		log.Printf("[mcp] browser MCP 已挂捕获代理 %s (CA %s)", proxy, cert)
+		log.Printf("[mcp] browser MCP 已挂捕获代理 %s (CA %s)", MaskProxyURL(proxy), cert)
 	} else {
 		log.Printf("[mcp] browser MCP 已移除捕获代理配置")
 	}
@@ -1348,11 +1361,26 @@ func (m *Manager) ProxyCACert() string {
 	return m.traffic.CACertPath()
 }
 
-// GlobalProxy returns the configured global egress proxy URL (empty = direct).
+// GlobalProxy returns the effective upstream proxy URL (empty = direct).
 func (m *Manager) GlobalProxy() string {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.globalProxy
+}
+
+// ConfiguredGlobalProxy returns the persisted global_proxy fallback, without
+// substituting an active proxy-pool entry. Settings callers use it so saving
+// their form cannot overwrite the fallback with the effective pool URL.
+func (m *Manager) ConfiguredGlobalProxy() string {
+	if m == nil {
+		return ""
+	}
+	if m.pg != nil {
+		if v, _, err := m.pg.GetSetting(settingGlobalProxy); err == nil {
+			return strings.TrimSpace(v)
+		}
+	}
+	return m.GlobalProxy()
 }
 
 // SetGlobalProxy validates, persists and applies the global egress proxy
@@ -1363,22 +1391,17 @@ func (m *Manager) SetGlobalProxy(raw string) error {
 	raw = strings.TrimSpace(raw)
 	if raw != "" {
 		if _, err := traffic.ValidateProxyURL(raw); err != nil {
-			return err
+			return errors.New(sanitizeProxyError(err, raw))
 		}
 	}
 	if err := m.pg.SetSetting(settingGlobalProxy, raw); err != nil {
 		return err
 	}
-	m.mu.Lock()
-	m.globalProxy = raw
-	m.mu.Unlock()
-	if m.traffic != nil {
-		if err := m.traffic.SetUpstreamProxy(raw); err != nil {
-			return err
-		}
+	// The setting is the fallback when no pool entry is active. With an active
+	// entry the effective upstream stays on that entry until it is removed/disabled.
+	if err := m.applyEffectiveProxy(); err != nil {
+		return err
 	}
-	// Keep the browser MCP's egress in sync with the new global proxy too.
-	m.syncBrowserMCPProxy()
 	return nil
 }
 
@@ -2706,6 +2729,7 @@ func (m *Manager) DeleteTask(id string, opts DeleteTaskOptions) (DeleteTaskResul
 	if liveTask != nil {
 		liveTask.ShutdownRuntime(m.listeners)
 	}
+	m.releaseTaskMutationLeases(n)
 
 	var fileStage *taskFileDeleteStage
 	if opts.DeleteFiles {
@@ -2816,6 +2840,7 @@ func (m *Manager) forgetTask(id string, numericID int64) {
 	}
 	m.mu.Unlock()
 	m.forgetTaskSecrets(numericID)
+	m.forgetTaskMutationLeases(numericID)
 	if victim != nil {
 		victim.ShutdownRuntime(m.listeners)
 	}

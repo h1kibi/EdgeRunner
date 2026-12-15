@@ -87,6 +87,9 @@ WHERE relation.source_task_id=$1 LIMIT 1`, taskID).Scan(&dependent)
 	if _, err := tx.Exec(`DELETE FROM findings WHERE task_id=$1`, taskID); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(`DELETE FROM finding_case_reports WHERE task_id=$1`, taskID); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(`DELETE FROM finding_cases WHERE task_id=$1`, taskID); err != nil {
 		return err
 	}
@@ -110,10 +113,13 @@ WHERE relation.source_task_id=$1 LIMIT 1`, taskID).Scan(&dependent)
 		{`DELETE FROM coverage_ledger WHERE task_id=$1`, []any{taskID}},
 		{`DELETE FROM capability_ledger WHERE task_id=$1`, []any{taskID}},
 		{`DELETE FROM task_channels WHERE task_id=$1`, []any{taskID}},
+		{`DELETE FROM task_sessions WHERE task_id=$1`, []any{taskID}},
 		{`DELETE FROM application_models WHERE task_id=$1`, []any{taskID}},
 		{`DELETE FROM credential_attempt_reservations WHERE task_id=$1`, []any{taskID}},
 		{`DELETE FROM credential_attempts WHERE task_id=$1`, []any{taskID}},
 		{`DELETE FROM task_credentials WHERE task_id=$1`, []any{taskID}},
+		{`DELETE FROM task_identity_relations WHERE task_id=$1`, []any{taskID}},
+		{`DELETE FROM task_identity_entities WHERE task_id=$1`, []any{taskID}},
 		{`DELETE FROM task_constraints WHERE exploration_id=$1`, []any{expID}},
 		{`DELETE FROM activity WHERE exploration_id=$1`, []any{expID}},
 		{`DELETE FROM exploration_nodes WHERE exploration_id=$1`, []any{expID}},
@@ -312,7 +318,7 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 	} else {
 		warnings = append(warnings, warning...)
 	}
-	for _, table := range []string{"task_asset_links", "task_asset_dimensions", "task_footholds", "target_closures", "task_authorized_cidrs", "task_policy_changes", "task_cyberspace_candidates", "task_cyberspace_queries", "task_service_defenses", "task_business_health", "coverage_ledger", "capability_ledger", "task_credentials", "credential_attempts", "credential_attempt_reservations", "task_channels", "application_models", "finding_cases", "findings"} {
+	for _, table := range []string{"task_asset_links", "task_asset_dimensions", "task_footholds", "target_closures", "task_authorized_cidrs", "task_policy_changes", "task_cyberspace_candidates", "task_cyberspace_queries", "task_service_defenses", "task_business_health", "coverage_ledger", "capability_ledger", "task_credentials", "task_identity_entities", "task_identity_relations", "task_sessions", "credential_attempts", "credential_attempt_reservations", "task_channels", "application_models", "finding_cases", "finding_case_reports", "findings"} {
 		if err := insertArchiveRows(tx, table, remappedTables[table]); err != nil {
 			return nil, fmt.Errorf("restore %s: %w", table, err)
 		}
@@ -617,6 +623,56 @@ func insertArchiveRows(tx *sql.Tx, table string, raw json.RawMessage) error {
 			return err
 		}
 	}
+	if (table == "task_cyberspace_candidates" || table == "task_cyberspace_queries") && len(raw) > 0 {
+		// provider_job_id / provider_request_id were added after the first
+		// cyberspace archive format. json_populate_recordset writes NULL for absent
+		// columns and bypasses their NOT NULL defaults, so backfill released archives.
+		var rows []map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &rows); err != nil {
+			return err
+		}
+		fields := []string{"provider_job_id"}
+		if table == "task_cyberspace_queries" {
+			fields = append(fields, "provider_request_id")
+		}
+		for _, row := range rows {
+			for _, field := range fields {
+				if len(row[field]) == 0 || string(row[field]) == "null" {
+					row[field] = json.RawMessage(`""`)
+				}
+			}
+		}
+		var err error
+		raw, err = json.Marshal(rows)
+		if err != nil {
+			return err
+		}
+	}
+	if (table == "task_identity_entities" || table == "task_identity_relations") && len(raw) > 0 {
+		var rows []map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &rows); err != nil {
+			return err
+		}
+		for _, row := range rows {
+			defaults := map[string]string{
+				"attributes": `{}`, "source": `""`, "confidence": `"observed"`, "evidence_refs": `[]`,
+			}
+			if table == "task_identity_entities" {
+				defaults["domain"] = `""`
+				defaults["object_id"] = `""`
+			}
+			for field, value := range defaults {
+				if len(row[field]) == 0 || string(row[field]) == "null" {
+					row[field] = json.RawMessage(value)
+				}
+			}
+		}
+		var err error
+		raw, err = json.Marshal(rows)
+		if err != nil {
+			return err
+		}
+	}
 	if (table == "side_question_sessions" || table == "side_question_requests") && len(raw) > 0 {
 		var rows []map[string]json.RawMessage
 		if err := json.Unmarshal(raw, &rows); err != nil {
@@ -639,10 +695,10 @@ func insertArchiveRows(tx *sql.Tx, table string, raw json.RawMessage) error {
 	}
 	allowed := map[string]bool{
 		"exploration_nodes": true, "exploration_edges": true, "exploration_anchors": true,
-		"task_constraints": true, "activity": true, "task_asset_links": true, "task_asset_dimensions": true, "finding_cases": true, "findings": true, "finding_retests": true,
+		"task_constraints": true, "activity": true, "task_asset_links": true, "task_asset_dimensions": true, "finding_cases": true, "finding_case_reports": true, "findings": true, "finding_retests": true,
 		"llm_records": true, "llm_usage": true, "skill_usage": true, "tool_usage": true,
 		"side_question_sessions": true, "side_question_requests": true,
-		"task_footholds": true, "target_closures": true, "task_authorized_cidrs": true, "task_policy_changes": true, "task_cyberspace_candidates": true, "task_cyberspace_queries": true, "task_service_defenses": true, "task_business_health": true, "coverage_ledger": true, "capability_ledger": true, "task_channels": true, "application_models": true, "task_credentials": true,
+		"task_footholds": true, "target_closures": true, "task_authorized_cidrs": true, "task_policy_changes": true, "task_cyberspace_candidates": true, "task_cyberspace_queries": true, "task_service_defenses": true, "task_business_health": true, "coverage_ledger": true, "capability_ledger": true, "task_channels": true, "task_sessions": true, "application_models": true, "task_credentials": true, "task_identity_entities": true, "task_identity_relations": true,
 		"credential_attempts": true, "credential_attempt_reservations": true,
 		"finding_followups": true,
 	}

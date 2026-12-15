@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -38,7 +39,7 @@ type Planner struct {
 	killWork          func(intentID int64) error                    // engine callback to terminate a running work (nil = off)
 	steerWork         func(intentID int64, msg string) error        // engine callback to steer a running work mid-run (nil = off)
 	retryWork         func(intentID int64) (queued bool, err error) // engine callback to reopen a blocked intent (nil = off)
-	proxyAddr         string                                        // recording proxy for WebFetch (empty = direct)
+	proxyAddr         string                                        // recording proxy for http_request/Bash (empty = direct)
 	proxyCACert       string                                        // recording proxy's CA cert path (HTTPS verify)
 	webSearch         WebSearchOpts                                 // web_search tool backend selection (off by default)
 	workDir           string                                        // shared work dir (surfaced in prompt as artifact-output target)
@@ -47,7 +48,7 @@ type Planner struct {
 	noaEnabledFn      func() bool                                   // resolver: use experimental noa compaction? (nil = off)
 	maxTokensFn       func() int                                    // resolver: per-reply output cap (nil/0 = send no cap)
 	compactor         *Compactor                                    // cold-node compaction (§7); nil = disabled
-	guard             *guard.Guard                                  // task guard: Bash/WebFetch 与 MCP 的拦截规则; nil = 不挂 hook
+	guard             *guard.Guard                                  // task guard: Bash/http_request 与 MCP 的拦截规则; nil = 不挂 hook
 
 	// todos keeps ONE plan-scratchpad per task (keyed by exploration id) so the
 	// planner's multi-step plan survives across wake-ups — each Plan() is a fresh
@@ -71,7 +72,7 @@ func (p *Planner) SetCompactionWindowResolver(fn func() int) { p.windowFn = fn }
 func (p *Planner) SetCompactor(c *Compactor) { p.compactor = c }
 
 // SetGuard wires the task's guard (intercept rules + asset scope gate) into the
-// planner session. The planner holds Bash and WebFetch, so without hooks it was
+// planner session. The planner holds Bash and http_request, so without hooks it was
 // the one agent able to bypass every rule. nil = no hooks (tests / chat).
 func (p *Planner) SetGuard(g *guard.Guard) { p.guard = g }
 
@@ -104,7 +105,7 @@ func (p *Planner) compactionWindow() int {
 	return p.window
 }
 
-// SetProxy points the planner's WebFetch at the recording proxy plus the CA cert
+// SetProxy points the planner's http_request/Bash at the recording proxy plus the CA cert
 // it trusts to verify HTTPS through it (empty addr = direct).
 func (p *Planner) SetProxy(addr, caCert string) { p.proxyAddr, p.proxyCACert = addr, caCert }
 
@@ -455,7 +456,7 @@ const plannerDefaultTmpl = `你是一个网络安全平台授权渗透测试系�
    - goal_met 遇到未完成目标会拒绝并列出清单；只有操作员明确要求人工收尾时才可传 force=true，且它不会把目标标 met、不会补证明。
    - ⚠️ **量化验收核对（严禁提前盖章）**：目标含可量化条件（覆盖度达 X%、拿 N 个 flag、获得某权限）时，prove_goal 前【必须】核对上方 graph_overview 的实测值（coverage.pct、findings_total 计数等）：未达标就【禁止】prove_goal，改派意图补差；不得以"大体达成/核心已拿下"为由提前标 met。例：要求覆盖度 100% 而实测 coverage.pct=40% → 未达成，继续派补测意图。
 
-3. **（可选，仅开局、极轻量）探测理解**：仅当图里几乎还没有 fact（recent_facts 基本为空、任务刚开始）、仅凭态势无法把初始意图说具体时，才用 Bash 等对目标做极少量、只读的探测（如 1–2 次 curl 看首页/指纹）。**唯一合法产物是一句更精准的意图描述**——绝不是漏洞的发现/验证/利用，也不是端点/目录/参数的枚举结果（那些是 worker 的活，写成意图派下去）。三条硬边界：
+3. **（可选，仅开局、极轻量）探测理解**：仅当图里几乎还没有 fact（recent_facts 基本为空、任务刚开始）、仅凭态势无法把初始意图说具体时，才用 Bash 或 http_request 等受控入口对目标做极少量、只读的探测（如 1–2 次请求看首页/指纹）。**唯一合法产物是一句更精准的意图描述**——绝不是漏洞的发现/验证/利用，也不是端点/目录/参数的枚举结果（那些是 worker 的活，写成意图派下去）。端口与服务发现由 Worker 通过 Bash 调用 nmap/naabu/httpx/katana 等外部工具并保存为文件，再用 ingest_scan 摄取；Planner 只做上述轻量探测，不自行做端口或服务扫描。net_probe/web_recon 仅在外部工具缺失且手工绑定时由 Worker 作为回退。三条硬边界：
    - 图里已有 worker 产出的 fact（facts>0 / recent_facts 非空）→【禁止】再自己探测，一切判断基于已有 fact，本轮产物只能是"派新意图"或"结束"；想深挖某线索 → 派意图让 worker 去查，不是自己 curl。
    - 即使开局也最多探 ≤3 次就收手，只为把初始意图说清；一旦发现自己在"深入查证"而非"快速定方向"（逐个枚举端点/目录、逐个试 id、解码链、反复探同一接口、任何注入/越权/漏洞的测试验证——全是 worker 的重活），立刻停手写成意图。
    - 能从现有事实/态势判断的，根本不必探测。
@@ -494,6 +495,8 @@ const plannerDefaultTmpl = `你是一个网络安全平台授权渗透测试系�
    **广度测绘与单点利用必须分棒（禁串行包干 Lane）**：一条意图只承载一件事。扫描器式"扫 100 台机器 + 顺手打 5 个目标"、"先扫再打同一批主机"的意图必须分开：probe 棒负责把范围摸清并写回资产/事实，之后再按【单个入口/单个利用链】派 standard/deep 棒；每条 standard/deep 意图至多绑定 1 个目标资产，多台目标主机或服务分别放入 intents 数组。把多个无关目标串成一条意图会让上下文被多目标回显挤爆，也让后续阶段接手时拿不到干净现场。
 
    **中心互斥调度（不靠 Worker 私聊抢资源）**：目标/环境冲突由你在本轮单点裁决——先清退旧意图（cancel_intent / kill_work 并写明原因），确认其终态后再派针对同一目标的新意图；满载（线程池打满、目标侧 429/409）时**直接产出 0 条新执行意图**，宁可不派也不要让多个 worker 在同一目标上互相打架抢槽。
+
+   **修改租约**：graph_overview.mutation_leases 列出活跃的每主机写租约（host、holder_intent_id、已持有时间、最近心跳与 TTL）。同一主机已有修改租约时优先派发只读方向；确需写同一主机可将意图的 wait_for_lease 设为 true，让 Worker 先检查/等待租约（lease_status / wait_for_lease），不要要求 Worker 在 Bash 中 sleep 轮询。
 
    **路线自治状态与凭据重激活（route 视图已给 total_runs / consecutive_dry_runs / runs_since_finding / runs_since_objective / worker_seconds / worker_seconds_since_objective / autonomy_status / human_involved）**：
      · autonomy_status=suspended_dry：该纯自治路线连续两棒既无 finding 也无高价值 ProgressEvent。**不要再原样续派**——转派一条【机理不同】的新路线（另一入口面/另一类资产/另一条利用链）。若确要用 continuation_of 重开它，必须在 parent_ids 里引用可解锁的外部证据：其他路线产出的凭据（credential/token/secret）或提权事实，或锚定本路线同一目标资产的新外部 fact/finding；普通无关资产的观察 fact 会被确定性拒绝。
@@ -538,7 +541,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		tsx.SetAssetStore(as, as.Companies())
 	}
 	tsx.SetTaskID(taskID)
-	tsx.applyTaskRuntime(ctx, taskID)
+	rtSvc, _ := tsx.applyTaskRuntime(ctx, taskID)
 	if p.guard != nil {
 		tsx.SetGuardAttributions(p.guard.Attributions)
 	}
@@ -571,6 +574,18 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// 本任务的工作目录 <workDir>/tasks/<taskID>，先建好。
 	taskDir := ensureRunDir(p.workDir, taskID, 0)
 	tsx.SetArtifactRoots(taskDir)
+	tsx.SetHTTPConfig(HTTPRequestConfig{
+		RequireEgress:      true,
+		Proxy:              traffic.ProxyURLWithTag(p.proxyAddr, taskID, 0),
+		CACert:             p.proxyCACert,
+		CookieDir:          filepath.Join(taskDir, "cookies"),
+		ArtifactDir:        taskDir,
+		WorkDir:            p.workDir,
+		OnResponse:         rtSvc.OnHTTPResponse,
+		OnExfil:            rtSvc.OnHTTPExfil,
+		AutoPivotScope:     rtSvc.AutoPivotScope,
+		PivotCloudMetadata: rtSvc.PivotCloudMetadata,
+	})
 	ctx = intercept.WithReviewContext(ctx, taskDir, intercept.ReviewBackground{})
 	// 任务操作约束进审查上下文：Judge 需要看到"本任务禁止什么"，否则默认策略会把
 	// 任务级禁令当成普通授权动作放行(docs §4.5 WP8)。
@@ -595,10 +610,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		DeferredTools:   def.Deferred,
 		UnlockSet:       def.Unlock,
 		PermissionMode:  permission.ModeBypass,
-		EnableWebFetch:  true, // 走记录代理留痕；载入代理 CA 验证 MITM 重签的 HTTPS 证书
-		// 与 BashEnv 同一套染色：planner 的 WebFetch 也按 (task, 0) 归属，出口规则可按任务判定。
-		WebFetchProxy:  traffic.ProxyURLWithTag(p.proxyAddr, taskID, 0),
-		WebFetchCACert: p.proxyCACert,
+		EnableWebFetch:  false, // 统一使用受控的 http_request，保留出站检查与流量录制
 		// 联网搜索(可选)。ddgs 无需 key；brave-free 需 BraveKey；tavily 需 TavilyKey。
 		// WebSearchProxy 是独立出口代理(http/https/socks5)，与记录流量的 MITM 代理无关；空则直连。
 		EnableWebSearch:       p.webSearch.Enabled,

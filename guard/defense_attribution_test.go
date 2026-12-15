@@ -27,21 +27,6 @@ func TestHTTPRequestDefenseAttribution(t *testing.T) {
 	}
 }
 
-func TestResponseDiffDefenseAttribution(t *testing.T) {
-	g := New()
-	hooks := g.Hooks()
-	hooks.PostToolUse(context.Background(), "response_diff", json.RawMessage(`{"a":{"source":"https://x/"},"b":{"source":"https://x/"}}`),
-		[]byte(`{"status_diff":{"a":429,"b":200,"changed":true},"note":""}`), false)
-	if got := g.Attributions(); got["rate_limited"] != 1 {
-		t.Fatalf("rate_limited=%d want 1 (%v)", got["rate_limited"], got)
-	}
-	hooks.PostToolUse(context.Background(), "response_diff", json.RawMessage(`{"a":{},"b":{}}`),
-		[]byte(`{"status_diff":{"a":200,"b":403,"changed":true},"note":""}`), false)
-	if got := g.Attributions(); got["blocked"] != 1 || got["waf"] != 1 {
-		t.Fatalf("blocked/waf=%d/%d want 1/1 (%v)", got["blocked"], got["waf"], got)
-	}
-}
-
 func TestHTTPPlatformBlockNotAttributedToTarget(t *testing.T) {
 	g := New()
 	hooks := g.Hooks()

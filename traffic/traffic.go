@@ -2814,36 +2814,17 @@ func (t *Traffic) query(f queryFilter, page, limit int) ([]ExchangeMeta, error) 
 		args = append(args, f.IntentID)
 	}
 	if host != "" {
-		hostName, port, err := normalizeSearchHost(host)
+		var path string
+		var err error
+		q, args, path, err = applyHostFilter(q, args, host)
 		if err != nil {
 			return nil, err
 		}
 		// Agents paste whole URLs ("https://example.com:443/api"); the path is part
 		// of what they asked for, so it narrows the search like `contains` instead
 		// of being silently dropped.
-		if p := urlPathOf(host); p != "" && contains == "" {
-			contains = p
-		}
-		q += ` AND host=?`
-		args = append(args, hostName)
-		if port != "" {
-			// Recorded rows historically store URL.Hostname() (without the port),
-			// so constrain the original URL authority as a compatibility fallback.
-			// New and old captures therefore share the same search contract.
-			authority := net.JoinHostPort(hostName, port)
-			alts := []string{"%://" + authority + "/%", "%://" + authority + "?%", "%://" + authority}
-			// A default port is usually omitted from the recorded URL
-			// (https://example.com/api, not https://example.com:443/api), so a
-			// search naming :443/:80 must also accept the bare authority. Without
-			// this the most natural query an agent writes matches nothing.
-			if isDefaultPort(hostName, port) {
-				bare := "%://" + hostName + "/%"
-				alts = append(alts, bare, "%://"+hostName+"?%", "%://"+hostName)
-			}
-			q += ` AND (` + strings.Repeat(`url LIKE ? OR `, len(alts)-1) + `url LIKE ?)`
-			for _, a := range alts {
-				args = append(args, a)
-			}
+		if path != "" && contains == "" {
+			contains = path
 		}
 	}
 	if contains != "" {

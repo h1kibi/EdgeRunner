@@ -11,14 +11,16 @@ import (
 // bucket (CaseID == nil), which keeps legacy rows visible without inventing a
 // case id.
 type FindingCaseGroup struct {
-	CaseID    *int64
-	VulnClass string
-	Count     int
-	Critical  int
-	High      int
-	Medium    int
-	Low       int
-	Items     []*DBFinding
+	CaseID        *int64
+	VulnClass     string
+	Count         int
+	Critical      int
+	High          int
+	Medium        int
+	Low           int
+	ReportVersion int64
+	ReportStatus  string
+	Items         []*DBFinding
 }
 
 // ListFindingCaseGroups pages root-cause buckets under the same filter as the
@@ -131,6 +133,33 @@ LIMIT $` + strconv.Itoa(len(args)+1) + ` OFFSET $` + strconv.Itoa(len(args)+2)
 		}
 		index[key] = len(groups)
 		groups = append(groups, group)
+	}
+	caseKeys := make([]int64, 0, len(keys))
+	for _, key := range keys {
+		if key > 0 {
+			caseKeys = append(caseKeys, key)
+		}
+	}
+	if len(caseKeys) > 0 {
+		reportRows, err := tx.Query(`SELECT case_id, version, status FROM finding_case_reports WHERE case_id = ANY($1)`, caseKeys)
+		if err != nil {
+			return nil, 0, 0, err
+		}
+		for reportRows.Next() {
+			var caseID, version int64
+			var status string
+			if err := reportRows.Scan(&caseID, &version, &status); err != nil {
+				reportRows.Close()
+				return nil, 0, 0, err
+			}
+			if position, ok := index[caseID]; ok {
+				groups[position].ReportVersion = version
+				groups[position].ReportStatus = status
+			}
+		}
+		if err := reportRows.Close(); err != nil {
+			return nil, 0, 0, err
+		}
 	}
 
 	memberScope := " WHERE "

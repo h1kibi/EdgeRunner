@@ -178,7 +178,7 @@ func CompareWorkPackages(current, baseline map[string]WorkPackageReport) []WorkP
 // separate copy because eval must not import the agent/guard packages.
 var readOnlyBlockedToolsForEval = []string{
 	"Bash", "shell_open", "shell_send", "shell_close", "python_exec",
-	"ssh_exec", "db_inspect", "tcp_send", "session_login", "credential_verify",
+	"ssh_exec", "db_inspect", "tcp_send", "credential_verify",
 	"pivot_open", "pivot_bridge", "listener_start", "listener_send", "listener_stop", "nuclei",
 }
 

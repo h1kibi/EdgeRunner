@@ -46,6 +46,7 @@ import type {
   FindingAssetTree,
   FindingCase,
   FindingCaseGroup,
+  FindingCaseReport,
   FindingDeepenResponse,
   FindingGroupsPage,
   FindingQuery,
@@ -83,6 +84,12 @@ import type {
   ProgramProfile,
   PromptVar,
   PromptVersion,
+  ProxyPoolEntry,
+  ProxyPoolEntryInput,
+  ProxyPoolImportResult,
+  ProxyPoolPayload,
+  ProxyPoolSettings,
+  ProxyPoolTestResult,
   RoutesResponse,
   SessionTokenUsage,
   Settings,
@@ -113,10 +120,13 @@ import type {
   TaskPivotsResponse,
   TaskPolicyChange,
   TaskScopeRow,
+  TaskSession,
+  TaskSessionInput,
   TaskTemplate,
   TokenTotal,
   TokenUsage,
   Tool,
+  ToolHealth,
   ToolStat,
   TrafficDetail,
   TrafficEvidenceRef,
@@ -579,6 +589,17 @@ export const api = {
     del<{ deleted: number | string }>(
       `/tasks/${encodeURIComponent(id)}/credentials/${encodeURIComponent(String(credId))}`,
     ),
+  taskSessions: (id: string) =>
+    get<{ sessions: TaskSession[] }>(`/tasks/${encodeURIComponent(id)}/sessions`).then((r) => ({
+      sessions: arr(r.sessions),
+    })),
+  upsertTaskSession: (id: string, body: TaskSessionInput) =>
+    post<{ session: TaskSession }>(`/tasks/${encodeURIComponent(id)}/sessions`, body),
+  invalidateTaskSession: (id: string, name: string, body: { operator?: string; reason?: string }) =>
+    post<{ session: TaskSession }>(
+      `/tasks/${encodeURIComponent(id)}/sessions/${encodeURIComponent(name)}/invalidate`,
+      body,
+    ),
 
   // ---- workspace file manager (workDir) ----
   workspaceList: (path = "") => get<WorkspaceListing>(`/workspace/list?path=${encodeURIComponent(path)}`),
@@ -724,6 +745,27 @@ export const api = {
     del<{ finding_id: number; detached: boolean }>(
       `/exploration/findings/cases/${encodeURIComponent(caseId)}/members/${encodeURIComponent(findingId)}`,
     ),
+  findingCase: (caseId: string) => get<FindingCase>(`/finding-cases/${encodeURIComponent(caseId)}`),
+  updateFindingCaseReport: (
+    caseId: string,
+    input: {
+      expected_version: number;
+      report?: string;
+      status?: "draft" | "in_review" | "completed";
+      conclusion?: string;
+      operator?: string;
+      reason?: string;
+    },
+  ) => put<FindingCaseReport>(`/finding-cases/${encodeURIComponent(caseId)}/report`, input),
+  completeFindingCaseReview: (
+    caseId: string,
+    input: {
+      status?: "draft" | "in_review" | "completed";
+      conclusion?: string;
+      operator?: string;
+      reason?: string;
+    },
+  ) => post<FindingCaseReport>(`/finding-cases/${encodeURIComponent(caseId)}/review`, input),
   findingGroups: (q: FindingQuery) => {
     const p = findingFilterParams(q);
     p.set("page", String(q.page));
@@ -1010,6 +1052,23 @@ export const api = {
     tavily_search_api_key?: string;
   }) => post<{ ok: boolean; error?: string; count?: number; backend?: string }>(`/settings/web-search/test`, patch),
 
+  // ---- proxy pool ----
+  proxyPool: () => get<ProxyPoolPayload>("/proxy-pool"),
+  proxyPoolCreateEntry: (entry: ProxyPoolEntryInput) =>
+    post<ProxyPoolPayload & { entry: ProxyPoolEntry }>("/proxy-pool/entries", entry),
+  proxyPoolImportEntries: (entries: ProxyPoolEntryInput[]) =>
+    post<ProxyPoolPayload & { results: ProxyPoolImportResult[] }>("/proxy-pool/entries", { entries }),
+  proxyPoolUpdateEntry: (id: number, patch: { name?: string; url?: string; enabled?: boolean }) =>
+    put<ProxyPoolPayload & { entry: ProxyPoolEntry }>(`/proxy-pool/entries/${id}`, patch),
+  proxyPoolDeleteEntry: (id: number) => del<ProxyPoolPayload>(`/proxy-pool/entries/${id}`),
+  proxyPoolActivateEntry: (id: number) =>
+    post<ProxyPoolPayload & { entry: ProxyPoolEntry }>(`/proxy-pool/entries/${id}/activate`),
+  proxyPoolTestEntry: (id: number, probe_url?: string) =>
+    post<ProxyPoolTestResult>(`/proxy-pool/entries/${id}/test`, probe_url ? { probe_url } : undefined),
+  proxyPoolTestURL: (url: string, probe_url?: string) =>
+    post<ProxyPoolTestResult>("/proxy-pool/test", { url, probe_url: probe_url ?? "" }),
+  proxyPoolSetSettings: (patch: Partial<ProxyPoolSettings>) => put<ProxyPoolPayload>("/proxy-pool/settings", patch),
+
   // ---- 漏洞 IM 推送 ----
   // 渠道是多实例资源（同一类型可配多个机器人、各有过滤规则），因此独立成组，
   // 不塞进扁平的 settings 键值里。
@@ -1273,6 +1332,7 @@ export const api = {
 
   // ---- tools (内置工具目录) ----
   tools: () => get<{ tools: Tool[] }>("/tools").then((r) => arr(r.tools)),
+  toolHealth: () => get<ToolHealth>("/tools/health").then((r) => ({ ...r, external_tools: arr(r.external_tools) })),
   saveTool: (key: string, patch: Pick<Tool, "description" | "schema" | "agents" | "enabled">) =>
     put<{ ok: boolean }>(`/tools/${key}`, patch),
   resetTool: (key: string) => post<{ ok: boolean }>(`/tools/${key}/reset`, {}),
@@ -1325,7 +1385,7 @@ export const api = {
       errors: string[] | null;
     }>("/sync/scopesentry/sync", body),
 
-  // ---- 被动空间搜索候选 (FOFA / Shodan) ----
+  // ---- 空间测绘候选 (CyberMap) ----
   cyberspaceStatus: (taskId: string) => get<CyberspaceProvidersStatus>(`/tasks/${taskId}/cyberspace/status`),
   cyberspaceSearch: (
     taskId: string,
@@ -1345,6 +1405,7 @@ export const api = {
         errors: number;
         timeouts: number;
         rate_limited: number;
+        quota_exhausted: number;
         results: number;
         last_status?: string;
         last_error?: string;

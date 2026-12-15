@@ -39,22 +39,21 @@ const mssqlReadOnlyUnsupported = "SQL Server没有只读事务，未声明 allow
 
 func (t *ToolSet) dbInspect() actool.CoreTool {
 	return writeTool("db_inspect",
-		"纯 Go直连 mysql / postgres / mssql / redis，验证连通与认证，列出库表摘要，定位口令、哈希、令牌与连接串线索，或执行受控 SQL查询。query模式下 PostgreSQL在 BEGIN READ ONLY、MySQL在 START TRANSACTION READ ONLY强制的只读事务内执行，声明 allow_write=true也不放宽；SQL Server没有只读事务，query模式默认拒绝，必须显式传 allow_write=true，该调用按写动作进入许可与审批，所有 query仍经过只读 SQL关键字检查。单次最多200行、单字段2KB，敏感采样包在有界子查询内；文本结果做 UTF-8/GB18030/Latin1乱码修复后再匹配证据。secrets模式把命中值加密登记为凭据，并同时登记可复用的 host:port endpoint与 protocol，只返回列名、用户名、`credential_id`与掩码提示，不回显明文；query模式按请求返回只读查询结果，未登记秘密不做猜测性脱敏。redis只允许 PING/INFO/DBSIZE/SCAN/TYPE/GETRANGE/HSCAN有界读取，禁止 HGETALL。smb与 winrm只做 ping模式的认证握手探测：smb完成 SMB2 NEGOTIATE + SESSION_SETUP的 NTLMv2认证，winrm完成 /wsman的 Negotiate/NTLMv2握手；不执行 SMB文件/管道操作，不执行 WinRM命令，Kerberos、证书与哈希传递不支持；要求额外 SPNEGO认证轮次（如 mechListMIC）的服务端会返回认证未确认而不是成功。返回结构化引用 db:<id>。",
+		"纯 Go直连 mysql / postgres / mssql / redis，验证连通与认证，列出库表摘要，定位口令、哈希、令牌与连接串线索，或执行受控 SQL查询。query模式下 PostgreSQL在 BEGIN READ ONLY、MySQL在 START TRANSACTION READ ONLY强制的只读事务内执行，声明 allow_write=true也不放宽；SQL Server没有只读事务，query模式默认拒绝，必须显式传 allow_write=true，该调用按写动作进入许可与审批，所有 query仍经过只读 SQL关键字检查。单次最多200行、单字段2KB，敏感采样包在有界子查询内；文本结果做 UTF-8/GB18030/Latin1乱码修复后再匹配证据。secrets模式把命中值加密登记为凭据，并同时登记可复用的 host:port endpoint与 protocol，只返回列名、用户名、`credential_id`与掩码提示，不回显明文；query模式按请求返回只读查询结果，未登记秘密不做猜测性脱敏。redis只允许 PING/INFO/DBSIZE/SCAN/TYPE/GETRANGE/HSCAN有界读取，禁止 HGETALL。Windows 认证（smb/winrm）统一由 credential_verify 处理。返回结构化引用 db:<id>。",
 		obj(map[string]any{
-			"kind":          map[string]any{"type": "string", "enum": []string{"mysql", "postgres", "mssql", "redis", "smb", "winrm"}, "description": "协议：mysql/postgres/mssql/redis数据库，smb/winrm只做 Windows认证握手"},
-			"host":          str("数据库主机或 Windows主机"),
-			"port":          intp("端口；缺省按类型3306/5432/1433/6379/445/5985"),
-			"database":      str("数据库名（redis用数字 DB序号，缺省0；smb/winrm忽略）"),
-			"username":      str("用户名；Windows域账号可写 DOMAIN\\user或 user@domain"),
+			"kind":          map[string]any{"type": "string", "enum": []string{"mysql", "postgres", "mssql", "redis"}, "description": "协议：mysql/postgres/mssql/redis数据库"},
+			"host":          str("数据库主机"),
+			"port":          intp("端口；缺省按类型3306/5432/1433/6379"),
+			"database":      str("数据库名（redis用数字 DB序号，缺省0）"),
+			"username":      str("数据库用户名"),
 			"credential_id": idp("任务账本凭据 id"),
 			"network_zone":  str("可选：本次认证记录使用的网络区（取 graph_overview/credential_matrix 的 network_zone）；认证预算合并同一目标的所有网络区"),
 			"password":      str("密码（可选，优先 credential_id；明文参数仅用于兼容且会被脱敏）"),
 			"pivot":         str("跳板名称（可选）"),
-			"mode":          map[string]any{"type": "string", "enum": []string{"ping", "schema", "secrets", "query"}, "description": "操作模式，默认 ping；smb/winrm只支持 ping"},
+			"mode":          map[string]any{"type": "string", "enum": []string{"ping", "schema", "secrets", "query"}, "description": "操作模式，默认 ping"},
 			"query":         str("只读 SQL（mode=query）或 redis单条读取命令"),
 			"allow_write":   boolp("SQL Server query模式的显式声明，默认 false时拒绝执行；声明后该调用按写动作审批，SQL仍只接受只读语句。PostgreSQL/MySQL的只读事务不受此参数影响"),
 			"limit":         intp("返回行数上限，默认20，最大200"),
-			"insecure_tls":  boolp("winrm5986是否跳过 TLS证书校验，默认 false"),
 		}, "kind", "host"),
 		func(ctx context.Context, in json.RawMessage) (result actool.Result, resultErr error) {
 			var a struct {
@@ -71,7 +70,6 @@ func (t *ToolSet) dbInspect() actool.CoreTool {
 				Query        string `json:"query"`
 				AllowWrite   bool   `json:"allow_write"`
 				Limit        int    `json:"limit"`
-				InsecureTLS  bool   `json:"insecure_tls"`
 			}
 			if err := json.Unmarshal(in, &a); err != nil {
 				return actool.Errorf("db_inspect参数不是合法 JSON：" + err.Error()), nil
@@ -84,10 +82,9 @@ func (t *ToolSet) dbInspect() actool.CoreTool {
 			kind := strings.ToLower(strings.TrimSpace(a.Kind))
 			defaultPort := map[string]int{
 				"mysql": 3306, "postgres": 5432, "mssql": 1433, "redis": 6379,
-				"smb": 445, "winrm": 5985,
 			}[kind]
 			if defaultPort == 0 {
-				return actool.Errorf("kind必须是 mysql、postgres、mssql、redis、smb或 winrm"), nil
+				return actool.Errorf("kind必须是 mysql、postgres、mssql 或 redis"), nil
 			}
 			host, port, err := hostPort(a.Host, a.Port, defaultPort)
 			if err != nil {
@@ -125,9 +122,6 @@ func (t *ToolSet) dbInspect() actool.CoreTool {
 				}
 				if username == "" {
 					username = strings.TrimSpace(cred.Username)
-				}
-				if (kind == "smb" || kind == "winrm") && strings.EqualFold(strings.TrimSpace(cred.Kind), "hash") {
-					return actool.Errorf("smb/winrm认证握手只支持明文口令；该凭据是哈希，哈希传递（pass-the-hash）不在本能力边界内"), nil
 				}
 			}
 			pivotName := strings.TrimSpace(a.Pivot)
@@ -176,14 +170,6 @@ func (t *ToolSet) dbInspect() actool.CoreTool {
 				out, runErr = t.dbInspectMSSQL(runCtx, dial, host, port, a.Database, username, password, mode, a.Query, a.AllowWrite, limit, ref)
 			case "redis":
 				out, runErr = t.dbInspectRedis(runCtx, dial, host, port, a.Database, username, password, mode, a.Query, limit, ref)
-			case "smb", "winrm":
-				out, runErr = t.dbInspectWindows(runCtx, dial, host, port, kind, username, password, a.InsecureTLS)
-			}
-			// SMB/WinRM认证成功只证明凭据被接受，不等同数据库访问能力；控制点
-			//按实际协议登记，能力账本不为未知 kind凭空生成能力。
-			controlKind, controlNote := "db_exec", "数据库认证成功"
-			if kind == "smb" || kind == "winrm" {
-				controlKind, controlNote = kind, kind+"认证成功"
 			}
 			if runErr != nil {
 				if serr := settleDBAttempt(budget, runErr); serr != nil {
@@ -208,11 +194,11 @@ func (t *ToolSet) dbInspect() actool.CoreTool {
 			// Register before recording success so the auth_ok fact anchors to the
 			// control-point asset instead of an empty host match.
 			reg, regErr := t.registerControlPoint(controlPoint{
-				Kind: controlKind, Host: host, Port: port, Service: kind,
+				Kind: "db_exec", Host: host, Port: port, Service: kind,
 				Username: username, Privilege: "user",
 				Pivot: pivotName, PivotEpoch: pivotEpoch,
 				Fingerprint: dbEntryFingerprint(kind, username, host, port),
-				Note:        controlNote, CredentialID: a.CredentialID,
+				Note:        "数据库认证成功", CredentialID: a.CredentialID,
 			})
 			if regErr != nil {
 				log.Printf("[db_inspect] 登记数据库控制点失败 task_id=%d pivot=%q host=%s port=%d: %v",
@@ -250,12 +236,6 @@ func dbInspectRef(kind, host string, port int, database string) string {
 // allowWrite is the explicit MSSQL declaration; it never reaches PostgreSQL or
 // MySQL, whose read-only transactions stay mandatory.
 func validateDBInspectRequest(kind, mode, query string, allowWrite bool) error {
-	if kind == "smb" || kind == "winrm" {
-		if mode != "ping" {
-			return fmt.Errorf("%s只支持 mode=ping：本能力只做认证握手，不读取文件、管道或执行远程命令", kind)
-		}
-		return nil
-	}
 	switch mode {
 	case "ping", "schema", "secrets":
 		return nil
@@ -1208,23 +1188,6 @@ func localDBError(err error) error {
 		return nil
 	}
 	return &dbLocalError{err: err}
-}
-
-func (t *ToolSet) dbInspectWindows(ctx context.Context, dial func(context.Context, string, string) (net.Conn, error), host string, port int, kind, username, password string, insecureTLS bool) (map[string]any, error) {
-	if strings.TrimSpace(username) == "" {
-		return nil, localDBError(fmt.Errorf("%s认证需要 username（域账号可写 DOMAIN\\user或 user@domain）", kind))
-	}
-	if strings.TrimSpace(password) == "" {
-		return nil, localDBError(fmt.Errorf("%s认证需要口令；哈希与证书凭据不支持", kind))
-	}
-	out, err := windowsAuthenticate(ctx, dial, host, port, kind, username, password, insecureTLS)
-	if err != nil {
-		return nil, err
-	}
-	out["kind"] = kind
-	out["mode"] = "ping"
-	out["connected"] = true
-	return out, nil
 }
 
 // classifyDBAttempt maps one database run failure onto the authentication

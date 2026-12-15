@@ -599,6 +599,39 @@ export interface TaskCredentialInput {
   protocol: string;
 }
 
+export type TaskSessionState = "active" | "expired" | "invalidated";
+
+export interface TaskSession {
+  id: number;
+  task_id: number;
+  name: string;
+  role: string;
+  tenant: string;
+  credential_id: number | null;
+  expires_at: string | null;
+  state: TaskSessionState | string;
+  cookie_file: string;
+  cookie_present: boolean;
+  operator: string;
+  reason: string;
+  last_used_at?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TaskSessionInput {
+  name: string;
+  role?: string;
+  tenant?: string;
+  credential_id?: number | null;
+  expires_at?: string | null;
+  operator?: string;
+  reason?: string;
+  cookie?: string;
+  domain?: string;
+  cookies?: string;
+}
+
 // ---- Workspace file manager (workDir) ----
 export interface WorkspaceEntry {
   name: string;
@@ -885,6 +918,7 @@ export interface Finding {
   id: string;
   finding_id?: string; // 独立 findings 表的行 id,状态更新的句柄(任务内旧节点可能缺失)
   case_id?: string; // 同根因归组 id;缺省=历史/未归组
+  case_merge_blocked?: boolean; // 人工移出根因后阻止自动归并
   vulnclass: string;
   name?: string; // 漏洞名称;为空时展示回退到 vulnclass
   severity: Severity;
@@ -990,7 +1024,23 @@ export interface FindingCaseGroup {
   high: number;
   medium: number;
   low: number;
+  report_version?: number;
+  report_status?: string;
   items: Finding[];
+}
+
+// FindingCaseReport 是根因组的统一报告与复核状态，和成员原始 finding 报告分开保存。
+export interface FindingCaseReport {
+  case_id: number;
+  task_id: number;
+  report: string;
+  version: number;
+  status: "draft" | "in_review" | "completed" | string;
+  conclusion: string;
+  operator: string;
+  reason: string;
+  created_at: string;
+  updated_at: string;
 }
 
 // FindingCase 是一个任务的根因归并记录。成员发现仍保留各自的行、证据与复现，
@@ -1002,6 +1052,8 @@ export interface FindingCase {
   vulnclass: string;
   created_at: string;
   updated_at: string;
+  findings?: Finding[];
+  report?: FindingCaseReport | null;
 }
 
 // ---- Findings by asset (资产视图) ----
@@ -1524,6 +1576,83 @@ export interface Settings {
   worker_run_seconds?: number; // 只读回显：Worker Agent 的 run_seconds（唯一周期来源）
 }
 
+// ---- 代理池 ----
+export type ProxyPoolHealth = "healthy" | "unhealthy-cooling" | "unknown";
+
+export interface ProxyPoolEntry {
+  id: number;
+  name: string;
+  url: string; // 掩码后的地址
+  enabled: boolean;
+  health: ProxyPoolHealth;
+  last_checked_at: number;
+  latency_ms: number;
+  exit_ip: string;
+  consecutive_failures: number;
+  last_error: string;
+  cooldown_until?: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface ProxyPoolSettings {
+  probe_url: string;
+  rotate_timed_enabled: boolean;
+  rotate_interval_seconds: number;
+  rotate_on_failure: boolean;
+  rotate_strategy: "sequential" | "random";
+  health_fail_threshold: number;
+  health_cooldown_seconds: number;
+  health_check_interval_seconds: number;
+}
+
+export interface ProxyPoolSwitch {
+  at: number;
+  reason: string;
+  from_id?: number;
+  from_name?: string;
+  to_id?: number;
+  to_name?: string;
+  to_url?: string;
+  detail?: string;
+}
+
+export interface ProxyPoolPayload {
+  entries: ProxyPoolEntry[];
+  active_id: number;
+  settings: ProxyPoolSettings;
+  switches: ProxyPoolSwitch[];
+  effective_proxy: string;
+  fallback_proxy: string;
+  global_proxy: string;
+  status: string;
+  available_count: number;
+  paused_task_ids: string[];
+}
+
+export interface ProxyPoolImportResult {
+  index: number;
+  name?: string;
+  ok: boolean;
+  id?: number;
+  error?: string;
+}
+
+export interface ProxyPoolTestResult {
+  ok: boolean;
+  latency_ms: number;
+  exit_ip: string;
+  error?: string;
+  health?: ProxyPoolHealth;
+  entry?: ProxyPoolEntry;
+}
+
+export interface ProxyPoolEntryInput {
+  name?: string;
+  url: string;
+  enabled?: boolean;
+}
+
 // ---- 漏洞 IM 推送 ----
 
 // NotificationFilter 是渠道的过滤条件，字段全部可选，缺省即不过滤。
@@ -1814,6 +1943,29 @@ export interface Tool {
   calls?: number; // persistent runtime invocation count (older APIs may omit it)
 }
 
+// 宿主外部工具只读体检（GET /api/tools/health 的 external_tools 项）。
+export interface ExternalToolHealth {
+  name: string;
+  category: string;
+  phase: string;
+  required: boolean;
+  present: boolean;
+  path?: string;
+  version?: string;
+  note?: string;
+}
+
+export interface ToolHealth {
+  runtime_tools: number;
+  catalog_tools: number;
+  missing_runtime: string[];
+  unseeded_runtime: string[];
+  tool_error_kinds: Record<string, number>;
+  tool_error_legacy_kinds: Record<string, number>;
+  error_kind_note: string;
+  external_tools: ExternalToolHealth[];
+}
+
 // ---- Stats ----
 export interface Stats {
   assets: number;
@@ -1954,8 +2106,8 @@ export interface SSTask {
   endTime?: string;
 }
 
-// ── 被动空间搜索候选 (FOFA / Shodan) ─────────────────────────────────────────
-export type CyberspaceSource = "fofa" | "shodan";
+// ── 空间测绘候选 (CyberMap: FOFA / Shodan / Hunter / DayDayMap / Censys) ──────
+export type CyberspaceSource = "fofa" | "shodan" | "hunter" | "daydaymap" | "censys";
 export type CyberspaceCandidateKind = "subdomain" | "ip" | "service" | "related_ip";
 export type CyberspaceCandidateStatus = "pending" | "auto_accepted" | "approved" | "rejected";
 
@@ -1977,6 +2129,8 @@ export interface CyberspaceCandidate {
   reason: string;
   created_at: string;
   updated_at: string;
+  query_id?: number | null;
+  provider_job_id?: string;
 }
 
 export interface CyberspaceCandidatePage {
@@ -1992,6 +2146,7 @@ export interface CyberspaceQueryUsage {
   errors: number;
   timeouts: number;
   rate_limited: number;
+  quota_exhausted: number;
   results: number;
   last_status?: string;
   last_error?: string;
@@ -2007,14 +2162,18 @@ export interface CyberspaceQueryAttempt {
   query: string;
   page: number;
   page_size: number;
-  status: "success" | "error" | "timeout" | "rate_limited";
+  status: "success" | "error" | "timeout" | "rate_limited" | "quota_exhausted";
   result_count: number;
   duration_ms: number;
   error: string;
   created_at: string;
+  provider_job_id?: string;
+  provider_request_id?: string;
 }
 
 export interface CyberspaceProvidersStatus {
+  configured: boolean;
+  base_url: string;
   providers: Record<CyberspaceSource, { configured: boolean; base_url: string }>;
   usage?: CyberspaceQueryUsage;
   recent_queries?: CyberspaceQueryAttempt[];

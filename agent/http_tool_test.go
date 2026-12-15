@@ -881,3 +881,207 @@ func TestHTTPRequestRequiresEgressWhenConfigured(t *testing.T) {
 		t.Fatalf("nil egress was not rejected: %v", err)
 	}
 }
+
+func TestHTTPRequestMultipartFieldsAndFile(t *testing.T) {
+	var gotMethod, gotContentType, fieldValue, fileName, fileType, fileContent string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod = r.Method
+		gotContentType = r.Header.Get("Content-Type")
+		if err := r.ParseMultipartForm(1 << 20); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		fieldValue = r.FormValue("title")
+		file, header, err := r.FormFile("upload")
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		defer file.Close()
+		fileName = header.Filename
+		fileType = header.Header.Get("Content-Type")
+		data, _ := io.ReadAll(file)
+		fileContent = string(data)
+		io.WriteString(w, "uploaded")
+	}))
+	defer srv.Close()
+
+	input, _ := json.Marshal(map[string]any{
+		"url": srv.URL + "/upload",
+		"multipart": map[string]any{
+			"fields": map[string]any{"title": "demo"},
+			"files": []map[string]any{{
+				"field": "upload", "filename": "note.txt",
+				"content": "hello multipart", "content_type": "text/plain",
+			}},
+		},
+	})
+	text, isErr, err := callHTTPTool(t, HTTPRequestConfig{}, string(input))
+	if err != nil || isErr {
+		t.Fatalf("multipart call failed: err=%v isErr=%v text=%s", err, isErr, text)
+	}
+	if gotMethod != http.MethodPost {
+		t.Fatalf("default multipart method = %q, want POST", gotMethod)
+	}
+	if !strings.HasPrefix(gotContentType, "multipart/form-data; boundary=") {
+		t.Fatalf("content type = %q", gotContentType)
+	}
+	if fieldValue != "demo" || fileName != "note.txt" || fileType != "text/plain" || fileContent != "hello multipart" {
+		t.Fatalf("received field=%q file=%q type=%q content=%q", fieldValue, fileName, fileType, fileContent)
+	}
+}
+
+func TestHTTPRequestMultipartDecoratedMethodDefaultsToPost(t *testing.T) {
+	var gotMethod string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod = r.Method
+		_, _ = io.Copy(io.Discard, r.Body)
+		io.WriteString(w, "ok")
+	}))
+	defer srv.Close()
+	ts := NewToolSet(nil, "")
+	rawTool := ts.httpRequest()
+	decorated := DecorateTool(rawTool, rawTool.Description(), rawTool.InputSchema())
+	input, _ := json.Marshal(map[string]any{
+		"url":       srv.URL + "/upload",
+		"multipart": map[string]any{"fields": map[string]any{"title": "demo"}},
+	})
+	res, err := decorated.Call(context.Background(), input, nil)
+	if err != nil || res.IsError {
+		t.Fatalf("decorated multipart call failed: err=%v result=%s", err, res.Flatten())
+	}
+	if gotMethod != http.MethodPost {
+		t.Fatalf("decorated multipart method = %q, want POST", gotMethod)
+	}
+}
+
+func TestHTTPRequestMultipartPathRequiresTaskContext(t *testing.T) {
+	workDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(workDir, "outside.txt"), []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	input, _ := json.Marshal(map[string]any{
+		"url": "http://127.0.0.1:1/upload",
+		"multipart": map[string]any{
+			"files": []map[string]any{{"field": "upload", "path": "outside.txt"}},
+		},
+	})
+	text, isErr, err := callHTTPTool(t, HTTPRequestConfig{WorkDir: workDir}, string(input))
+	if err != nil || !isErr || !strings.Contains(text, "任务上下文") {
+		t.Fatalf("taskless path upload accepted or wrong error: err=%v isErr=%v text=%s", err, isErr, text)
+	}
+
+	ts := NewToolSet(nil, "")
+	ts.SetHTTPConfig(HTTPRequestConfig{WorkDir: workDir})
+	ctx := WithRunInfo(context.Background(), RunInfo{TaskID: 7})
+	if cfg := ts.resolvedHTTPConfig(ctx); cfg.TaskID != 7 {
+		t.Fatalf("resolved HTTP config TaskID = %d, want 7", cfg.TaskID)
+	}
+}
+
+func TestHTTPRequestMultipartLocalPathIsConfined(t *testing.T) {
+	var fileContent string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		file, _, err := r.FormFile("upload")
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		defer file.Close()
+		data, _ := io.ReadAll(file)
+		fileContent = string(data)
+		io.WriteString(w, "ok")
+	}))
+	defer srv.Close()
+
+	workDir := t.TempDir()
+	taskDir := filepath.Join(workDir, "tasks", "5")
+	if err := os.MkdirAll(taskDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(taskDir, "payload.bin"), []byte("local-file-bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(workDir, "outside.txt")
+	if err := os.WriteFile(outside, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := HTTPRequestConfig{TaskID: 5, WorkDir: workDir}
+
+	okInput, _ := json.Marshal(map[string]any{
+		"url": srv.URL + "/upload",
+		"multipart": map[string]any{
+			"files": []map[string]any{{"field": "upload", "path": "payload.bin"}},
+		},
+	})
+	text, isErr, err := callHTTPTool(t, cfg, string(okInput))
+	if err != nil || isErr || fileContent != "local-file-bytes" {
+		t.Fatalf("path upload = %q isErr=%v err=%v content=%q", text, isErr, err, fileContent)
+	}
+	for _, badPath := range []string{"../outside.txt", outside, "C:\\Windows\\win.ini", "a:b"} {
+		badInput, _ := json.Marshal(map[string]any{
+			"url": srv.URL + "/upload",
+			"multipart": map[string]any{
+				"files": []map[string]any{{"field": "upload", "path": badPath}},
+			},
+		})
+		if text, isErr, err := callHTTPTool(t, cfg, string(badInput)); err != nil || !isErr {
+			t.Fatalf("unsafe path %q accepted: text=%s isErr=%v err=%v", badPath, text, isErr, err)
+		}
+	}
+}
+
+func TestHTTPRequestMultipartValidation(t *testing.T) {
+	cases := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{
+			name:  "body mutual exclusion",
+			input: `{"url":"http://127.0.0.1:1/x","body":"raw","multipart":{"fields":{"a":"b"}}}`,
+			want:  "互斥",
+		},
+		{
+			name:  "json mutual exclusion",
+			input: `{"url":"http://127.0.0.1:1/x","json":{"a":1},"multipart":{"fields":{"a":"b"}}}`,
+			want:  "互斥",
+		},
+		{
+			name:  "empty multipart",
+			input: `{"url":"http://127.0.0.1:1/x","multipart":{}}`,
+			want:  "至少需要",
+		},
+		{
+			name:  "missing file field",
+			input: `{"url":"http://127.0.0.1:1/x","multipart":{"files":[{"content":"x"}]}}`,
+			want:  "field 必填",
+		},
+		{
+			name:  "content and path both",
+			input: `{"url":"http://127.0.0.1:1/x","multipart":{"files":[{"field":"f","content":"x","path":"a.txt"}]}}`,
+			want:  "只能提供",
+		},
+		{
+			name:  "neither content nor path",
+			input: `{"url":"http://127.0.0.1:1/x","multipart":{"files":[{"field":"f"}]}}`,
+			want:  "只能提供",
+		},
+		{
+			name:  "invalid content type",
+			input: `{"url":"http://127.0.0.1:1/x","multipart":{"files":[{"field":"f","content":"x","content_type":"bad type"}]}}`,
+			want:  "content_type",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			text, isErr, err := callHTTPTool(t, HTTPRequestConfig{}, tc.input)
+			if err != nil {
+				t.Fatalf("transport error: %v", err)
+			}
+			if !isErr || !strings.Contains(text, tc.want) {
+				t.Fatalf("text=%q isErr=%v, want %q", text, isErr, tc.want)
+			}
+		})
+	}
+}

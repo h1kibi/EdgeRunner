@@ -262,6 +262,10 @@ CGO_ENABLED=0 go build -tags embedui -o edgerunner ./cmd/edgerunner
 
 **跳板与认证矩阵**：`pivot.idle_timeout_seconds` 控制无活动连接跳板的回收时间（默认 1800 秒）；`credentials.lockout_threshold`、`credentials.cooldown_seconds`、`credentials.max_attempts_per_target` 控制凭据熔断阈值、冷却时长与单凭据×单目标尝试上限（默认 2 次 / 1800 秒 / 5 次）。
 
+**空间测绘（CyberMap）**：网络空间测绘由外部 CyberMap 服务提供，在 `config.json` 配置 `cybermap.base_url`、`cybermap.token`、`cybermap.timeout_seconds`（默认 20），或设置环境变量 `CYBERMAP_BASE_URL`、`CYBERMAP_SERVICE_TOKEN`、`CYBERMAP_TIMEOUT_SECONDS`。FOFA、Shodan、Hunter、DayDayMap、Censys 的供应商密钥只保存在 CyberMap 服务侧；未配置时任务详情只展示提示，不发起检索。查询审计与候选会保存 CyberMap 返回的 provider job 标识和关联查询记录编号；Planner 与 MainAgent 默认可用原生薄工具 `cybermap_search` 发起被动查询，结果只进入候选列表，不自动加入任务范围或授权，也不创建资产、意图或漏洞。
+
+**代理池与外部工具**：系统设置页支持多条上游代理、健康探测、按失败或定时轮换及任务暂停/恢复；存在激活条目时优先于全局代理，代理凭据加密保存并在 API 中掩码返回。任务内同一主机写操作使用修改租约，默认 TTL 900 秒，可由 `ARTEX_STATEFUL_LEASE_TTL_S` 调整。系统工具页的「外部工具体检」只读检查基础环境、网络/Web、内网/AD/隧道、白盒与辅助 CLI 是否可用，不安装或修改 PATH；规划者 `graph_overview` 以 60 秒缓存的 `host_tools` 精简摘要展示缺失与可用计数，仅作态势提示。
+
 ### 反向代理部署（HTTPS / 只开放 443）
 
 前端和 API/SSE 都由同一个后端端口（默认 `:8787`）提供，实时活动流默认走**同源**地址，因此**无需配置 `NEXT_PUBLIC_SSE_BASE`**，公网只开放 443、把 8787 留在内网即可。
@@ -366,7 +370,7 @@ flowchart TB
   PL --> DB
   WK --> DB
   MA --> DB
-  WK -->|"Bash / http_request / WebFetch"| PROXY
+  WK -->|"Bash / http_request"| PROXY
   WK --> OAST
   WK --> GUARD
   WK --> TRIAGE

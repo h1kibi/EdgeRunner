@@ -478,9 +478,10 @@ func pivotSessionCapabilities(sess *pivot.Session) pivot.DriverCapabilities {
 // pivotEntry carries the coordinates the session was opened from. asset_id is
 // optional: when absent the entry asset is resolved from host or bridge_url.
 type pivotEntry struct {
-	Host      string
-	Port      int
-	BridgeURL string
+	Host         string
+	Port         int
+	BridgeURL    string
+	ChiselServer string
 }
 
 // pivotFootholdOutcome reports whether an entry was bound to the ledger. An
@@ -545,7 +546,7 @@ func (t *ToolSet) ensurePivotEntryAsset(sess *pivot.Session, entry pivotEntry) (
 	port := entry.Port
 	service := ""
 	switch sess.Mode {
-	case pivot.ModeHTTPBridge:
+	case pivot.ModeHTTPBridge, pivot.ModeNeoreg:
 		raw := strings.TrimSpace(entry.BridgeURL)
 		u, err := url.Parse(raw)
 		if err != nil {
@@ -570,6 +571,20 @@ func (t *ToolSet) ensurePivotEntryAsset(sess *pivot.Session, entry pivotEntry) (
 			}
 		}
 		service = strings.ToLower(u.Scheme)
+		if service == "" {
+			service = "http"
+		}
+	case pivot.ModeChisel:
+		raw := strings.TrimSpace(entry.ChiselServer)
+		parsedHost, parsedPort, err := pivot.ParseChiselServer(raw)
+		if err != nil {
+			return 0, "", fmt.Errorf("chisel_server 无法解析：%w", err)
+		}
+		host, port = parsedHost, parsedPort
+		u, uerr := url.Parse(raw)
+		if uerr == nil {
+			service = strings.ToLower(u.Scheme)
+		}
 		if service == "" {
 			service = "http"
 		}
@@ -619,9 +634,9 @@ func (t *ToolSet) ensurePivotEntryAsset(sess *pivot.Session, entry pivotEntry) (
 func dbTaskFoothold(taskID, assetID int64, sess *pivot.Session, privilege, note string) db.TaskFoothold {
 	kind := sess.Mode
 	switch sess.Mode {
-	case pivot.ModeHTTPBridge:
+	case pivot.ModeHTTPBridge, pivot.ModeNeoreg:
 		kind = "webshell"
-	case pivot.ModePortForward:
+	case pivot.ModePortForward, pivot.ModeChisel:
 		kind = "rce_shell"
 	}
 	fingerprint := strings.TrimSpace(sess.EntryFingerprint)
@@ -882,24 +897,26 @@ func formatNullableTime(value *time.Time) string {
 
 func (t *ToolSet) pivotOpen() actool.CoreTool {
 	return writeTool("pivot_open",
-		"建立一个任务级跳板会话（ssh / http_bridge / port_forward），随后 pivot_env 给出外部 CLI 的 socks5 地址，net_probe / ssh_exec / db_inspect / tcp_send / http_request / python_exec 可传 pivot 复用同一出口。域名目标在本地解析后按实际地址检查，SOCKS5 拒绝由远端解析的域名。凭据只按 credential_id 从任务账本解密；未指定 asset_id 时按 host 或 bridge_url 自动解析入口资产并登记 task_footholds，无法解析时保留会话并返回未登记原因。",
+		"建立一个任务级跳板会话（ssh / http_bridge / port_forward / chisel / neoreg），随后 pivot_env 给出外部 CLI 的 socks5 地址，net_probe / ssh_exec / db_inspect / tcp_send / http_request / python_exec 可传 pivot 复用同一出口。域名目标在本地解析后按实际地址检查，SOCKS5 拒绝由远端解析的域名。chisel 模式通过本机 chisel client 连接目标侧已运行的 chisel server --socks5，服务端地址经出站检查，凭据只通过 AUTH 环境变量传递。neoreg 模式通过本机 neoreg.py 连接上传后的 Neo-reGeorg 隧道脚本，复用 bridge_url 作为脚本 URL、bridge_token 作为 -k key；脚本地址经出站检查并改用已检查 IP，必要时用 Host 头保留原始主机名，经上级跳板时通过 -x 使用上级 SOCKS5。凭据只按 credential_id 从任务账本解密；未指定 asset_id 时按 host、bridge_url 或 chisel_server 自动解析入口资产并登记 task_footholds，无法解析时保留会话并返回未登记原因。",
 		obj(map[string]any{
-			"name":          str("跳板名称，任务内唯一"),
-			"mode":          map[string]any{"type": "string", "enum": []string{pivot.ModeAuto, pivot.ModeSSH, pivot.ModeHTTPBridge, pivot.ModePortForward}, "description": "通道类型；auto 按可用输入依次尝试 ssh、http_bridge、port_forward"},
-			"via_pivot":     str("上级跳板名称（多级内网时填写）"),
-			"host":          str("跳板主机或端口转发目标"),
-			"port":          intp("跳板端口"),
-			"user":          str("SSH 用户名"),
-			"credential_id": idp("任务账本中的凭据 id（密码或私钥）；SSH 认证计入验证矩阵与单目标尝试上限"),
-			"network_zone":  str("可选：本次 SSH 认证记录使用的网络区；认证预算合并同一目标的所有网络区"),
-			"asset_id":      idp("该跳板对应的资产 id；填写后登记 task_footholds"),
-			"privilege":     str("立足点权限，默认 user"),
-			"bridge_url":    str("HTTP 桥接地址（mode=http_bridge）"),
-			"bridge_token":  str("桥接令牌（mode=http_bridge）"),
-			"bridge_lang":   str("桥接语言：php/jsp/aspx/node/python"),
-			"bridge_mode":   map[string]any{"type": "string", "enum": []string{pivot.BridgeModeAuto, pivot.BridgeModeFull, pivot.BridgeModeHalf, pivot.BridgeModeOneshot}, "description": "桥接传输模式；auto 按 full→half→oneshot 协商（未指定时同 auto），oneshot 仅 php 模板、HTTP 与短探测；half 为半双工有状态通道"},
-			"verify_target": str("会话建立后的隧道验证目标 host:port，默认 127.0.0.1:80"),
-			"target_hint":   str("目标侧提示，用于选择回连地址与登记说明"),
+			"name":               str("跳板名称，任务内唯一"),
+			"mode":               map[string]any{"type": "string", "enum": []string{pivot.ModeAuto, pivot.ModeSSH, pivot.ModeHTTPBridge, pivot.ModePortForward, pivot.ModeChisel, pivot.ModeNeoreg}, "description": "通道类型；auto 按可用输入依次尝试 ssh、http_bridge、port_forward（chisel 与 neoreg 需显式指定）"},
+			"via_pivot":          str("上级跳板名称（多级内网时填写；chisel 通过上级 SOCKS5 代理连接服务端，neoreg 通过上级 SOCKS5 代理访问隧道脚本）"),
+			"host":               str("跳板主机或端口转发目标"),
+			"port":               intp("跳板端口"),
+			"user":               str("SSH 用户名；chisel 模式为服务端认证用户名（无认证 server 留空）"),
+			"credential_id":      idp("任务账本中的凭据 id（密码或私钥）；SSH 认证计入验证矩阵与单目标尝试上限；chisel 只使用密码并通过 AUTH 环境变量传递"),
+			"network_zone":       str("可选：本次 SSH 认证记录使用的网络区；认证预算合并同一目标的所有网络区"),
+			"asset_id":           idp("该跳板对应的资产 id；填写后登记 task_footholds"),
+			"privilege":          str("立足点权限，默认 user"),
+			"bridge_url":         str("HTTP 桥接地址（mode=http_bridge）或上传后的 Neo-reGeorg 隧道脚本 URL（mode=neoreg，仅 http/https，禁止用户信息、查询参数、片段）"),
+			"bridge_token":       str("桥接令牌（mode=http_bridge）或 Neo-reGeorg key（mode=neoreg，禁止换行与控制字符）"),
+			"bridge_lang":        str("桥接语言：php/jsp/aspx/node/python（mode=http_bridge）"),
+			"bridge_mode":        map[string]any{"type": "string", "enum": []string{pivot.BridgeModeAuto, pivot.BridgeModeFull, pivot.BridgeModeHalf, pivot.BridgeModeOneshot}, "description": "桥接传输模式；auto 按 full→half→oneshot 协商（未指定时同 auto），oneshot 仅 php 模板、HTTP 与短探测；half 为半双工有状态通道"},
+			"chisel_server":      str("Chisel 服务端地址（mode=chisel，http/https URL，例如 http://10.0.0.5:8080）"),
+			"chisel_fingerprint": str("可选：Chisel 服务端公钥指纹（mode=chisel）"),
+			"verify_target":      str("会话建立后的隧道验证目标 host:port，默认 127.0.0.1:80"),
+			"target_hint":        str("目标侧提示，用于选择回连地址与登记说明"),
 		}, "name", "mode"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			if t.pivots == nil {
@@ -909,22 +926,24 @@ func (t *ToolSet) pivotOpen() actool.CoreTool {
 				return actool.Errorf("pivot_open 需要任务上下文"), nil
 			}
 			var a struct {
-				Name         string `json:"name"`
-				Mode         string `json:"mode"`
-				ViaPivot     string `json:"via_pivot"`
-				Host         string `json:"host"`
-				Port         int    `json:"port"`
-				User         string `json:"user"`
-				CredentialID int64  `json:"credential_id"`
-				NetworkZone  string `json:"network_zone"`
-				AssetID      int64  `json:"asset_id"`
-				Privilege    string `json:"privilege"`
-				BridgeURL    string `json:"bridge_url"`
-				BridgeToken  string `json:"bridge_token"`
-				BridgeLang   string `json:"bridge_lang"`
-				BridgeMode   string `json:"bridge_mode"`
-				VerifyTarget string `json:"verify_target"`
-				TargetHint   string `json:"target_hint"`
+				Name              string `json:"name"`
+				Mode              string `json:"mode"`
+				ViaPivot          string `json:"via_pivot"`
+				Host              string `json:"host"`
+				Port              int    `json:"port"`
+				User              string `json:"user"`
+				CredentialID      int64  `json:"credential_id"`
+				NetworkZone       string `json:"network_zone"`
+				AssetID           int64  `json:"asset_id"`
+				Privilege         string `json:"privilege"`
+				BridgeURL         string `json:"bridge_url"`
+				BridgeToken       string `json:"bridge_token"`
+				BridgeLang        string `json:"bridge_lang"`
+				BridgeMode        string `json:"bridge_mode"`
+				ChiselServer      string `json:"chisel_server"`
+				ChiselFingerprint string `json:"chisel_fingerprint"`
+				VerifyTarget      string `json:"verify_target"`
+				TargetHint        string `json:"target_hint"`
 			}
 			if err := json.Unmarshal(in, &a); err != nil {
 				return actool.Errorf("pivot_open 参数不是合法 JSON：" + err.Error()), nil
@@ -940,6 +959,22 @@ func (t *ToolSet) pivotOpen() actool.CoreTool {
 			mode := strings.TrimSpace(a.Mode)
 			host := strings.TrimSpace(a.Host)
 			port := a.Port
+			if mode == pivot.ModeChisel {
+				if strings.IndexFunc(a.ChiselServer, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
+					return actool.Errorf("chisel_server 不能包含控制字符"), nil
+				}
+				if strings.IndexFunc(a.ChiselFingerprint, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
+					return actool.Errorf("chisel_fingerprint 不能包含控制字符"), nil
+				}
+			}
+			if mode == pivot.ModeNeoreg {
+				if strings.IndexFunc(a.BridgeURL, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
+					return actool.Errorf("bridge_url 不能包含控制字符"), nil
+				}
+				if strings.IndexFunc(a.BridgeToken, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
+					return actool.Errorf("bridge_token 不能包含换行或控制字符"), nil
+				}
+			}
 			explicitVerifyTarget := strings.TrimSpace(a.VerifyTarget)
 			verifyTarget := explicitVerifyTarget
 			platformDefaultVerify := explicitVerifyTarget == ""
@@ -977,6 +1012,7 @@ func (t *ToolSet) pivotOpen() actool.CoreTool {
 				Name: name, ViaPivot: strings.TrimSpace(a.ViaPivot),
 				User: strings.TrimSpace(a.User), BridgeURL: strings.TrimSpace(a.BridgeURL),
 				BridgeToken: a.BridgeToken, BridgeLang: a.BridgeLang,
+				ChiselServer: strings.TrimSpace(a.ChiselServer), ChiselFingerprint: strings.TrimSpace(a.ChiselFingerprint),
 				TargetHint: a.TargetHint,
 			}
 			finish := func(sess *pivot.Session) (actool.Result, error) {
@@ -1017,6 +1053,7 @@ func (t *ToolSet) pivotOpen() actool.CoreTool {
 				}
 				outcome, err := t.recordPivotFoothold(sess, pivotEntry{
 					Host: host, Port: port, BridgeURL: strings.TrimSpace(a.BridgeURL),
+					ChiselServer: strings.TrimSpace(a.ChiselServer),
 				}, a.AssetID, a.Privilege, a.TargetHint)
 				if err != nil {
 					_, _ = t.pivots.Close(sess.Name)
@@ -1204,6 +1241,44 @@ func (t *ToolSet) pivotOpen() actool.CoreTool {
 				spec := base
 				spec.DialAddr = dialAddr
 				sess, err := t.openVerifiedBridge(ctx, spec, a.BridgeMode, verifyTarget, platformDefaultVerify, auth)
+				if err != nil {
+					return actool.Errorf("建立跳板失败：" + err.Error()), nil
+				}
+				return finish(sess)
+			case pivot.ModeChisel:
+				if strings.TrimSpace(base.ChiselServer) == "" {
+					return actool.Errorf("chisel 模式必须填写 chisel_server"), nil
+				}
+				serverHost, serverPort, err := pivot.ParseChiselServer(base.ChiselServer)
+				if err != nil {
+					return actool.Errorf(err.Error()), nil
+				}
+				dialAddr, err := t.checkedDialAddr(ctx, base.ViaPivot, serverHost, serverPort, base.ChiselServer)
+				if err != nil {
+					return actool.Errorf("pivot_open 被出站检查拒绝：" + err.Error()), nil
+				}
+				spec := base
+				spec.Mode, spec.DialAddr = pivot.ModeChisel, dialAddr
+				sess, err := open(spec)
+				if err != nil {
+					return actool.Errorf("建立跳板失败：" + err.Error()), nil
+				}
+				return finish(sess)
+			case pivot.ModeNeoreg:
+				neoregHost, neoregPort, err := pivot.ParseNeoregURL(base.BridgeURL)
+				if err != nil {
+					return actool.Errorf(err.Error()), nil
+				}
+				if err := pivot.ValidateNeoregKey(base.BridgeToken); err != nil {
+					return actool.Errorf(err.Error()), nil
+				}
+				dialAddr, err := t.checkedDialAddr(ctx, base.ViaPivot, neoregHost, neoregPort, base.BridgeURL)
+				if err != nil {
+					return actool.Errorf("pivot_open 被出站检查拒绝：" + err.Error()), nil
+				}
+				spec := base
+				spec.Mode, spec.DialAddr = pivot.ModeNeoreg, dialAddr
+				sess, err := open(spec)
 				if err != nil {
 					return actool.Errorf("建立跳板失败：" + err.Error()), nil
 				}
@@ -1596,8 +1671,9 @@ func (t *ToolSet) IntranetTools() []actool.CoreTool {
 		WrapUntrustedTool(t.sshExec(), "ssh_exec"),
 		WrapUntrustedTool(t.dbInspect(), "db_inspect"),
 		WrapUntrustedTool(t.tcpSend(), "tcp_send"),
+		WrapUntrustedTool(t.adAdapter(), "ad_adapter"),
 		t.listenerStart(), WrapUntrustedTool(t.listenerSessions(), "listener_sessions"), t.listenerStop(),
-		t.credentialList(), t.credentialAdd(), t.sessionLogin(), t.credentialVerify(),
+		t.credentialList(), t.credentialAdd(), t.credentialVerify(),
 		t.credentialMatrixTool(),
 		t.channelList(), t.channelRegister(), t.channelState(),
 		t.applicationModelSet(), t.applicationModelList(), t.businessHypotheses(),

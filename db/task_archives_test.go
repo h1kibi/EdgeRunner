@@ -216,6 +216,13 @@ VALUES($1,$2,0,'quota_exhausted','balance exhausted',$3,$4,$3)`, task.ID, llmPro
 	if _, err := d.Exec(`UPDATE findings SET case_id=$2 WHERE id=$1`, findingID, caseID); err != nil {
 		t.Fatal(err)
 	}
+	unifiedReport := "archived unified report"
+	if _, err := d.UpdateFindingCaseReport(caseID, FindingCaseReportUpdate{
+		ExpectedVersion: 0, Report: &unifiedReport, Status: FindingCaseReportCompleted,
+		Conclusion: new("archived conclusion"), Operator: "archive-test", Reason: "archive fixture",
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := d.Exec(`INSERT INTO finding_retests(finding_id,status,verdict,notes,snapshot,summary)
 VALUES($1,'pending','','archive retest','{}','pending retest')`, findingID); err != nil {
 		t.Fatal(err)
@@ -264,6 +271,14 @@ VALUES($1,'pending','','archive retest','{}','pending retest')`, findingID); err
 	if err != nil {
 		t.Fatal(err)
 	}
+	sessionExpires := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
+	operatorSession, err := d.UpsertTaskSessionWithAudit(TaskSession{
+		TaskID: task.ID, Name: "admin", Role: "admin", Tenant: "acme",
+		CredentialID: &credential.ID, ExpiresAt: &sessionExpires,
+	}, true, "archive-test", "归档操作者会话")
+	if err != nil {
+		t.Fatal(err)
+	}
 	reservation, err := d.ReserveCredentialAttempt(task.ID, credential.ID, "10.20.30.40", 5432, "postgres", CredentialCellKey{}, 3)
 	if err != nil || !reservation.Allowed {
 		t.Fatalf("archive reservation = %+v err=%v", reservation, err)
@@ -280,6 +295,27 @@ VALUES($1,'pending','','archive retest','{}','pending retest')`, findingID); err
 		BusinessHealthAnomaly, "状态码由 200 变为 503，需要复核", 900,
 		[]string{"activity:2", "artifact:health"})
 	if err != nil {
+		t.Fatal(err)
+	}
+	identityUser, _, err := d.UpsertIdentityEntity(IdentityEntityInput{
+		TaskID: task.ID, Kind: "user", Name: "archive-admin", Domain: "corp.local",
+		ObjectID: "S-1-5-21-archive-500", Attributes: map[string]any{"enabled": true},
+		Source: "archive-fixture", EvidenceRefs: []string{"artifact:identity.json"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	identityGroup, _, err := d.UpsertIdentityEntity(IdentityEntityInput{
+		TaskID: task.ID, Kind: "group", Name: "Domain Admins", Domain: "corp.local",
+		Source: "archive-fixture", EvidenceRefs: []string{"artifact:identity.json"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := d.UpsertIdentityRelation(IdentityRelationInput{
+		TaskID: task.ID, FromEntityID: identityUser.ID, ToEntityID: identityGroup.ID,
+		Relation: "member_of", Source: "archive-fixture", EvidenceRefs: []string{"artifact:identity.json"},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	archive, err := d.QueueTaskArchive(task.ID, testArchiveLabels)
@@ -310,6 +346,9 @@ VALUES($1,'pending','','archive retest','{}','pending retest')`, findingID); err
 	if rawRowCount(snapshot.Tables["finding_cases"]) != 1 || snapshot.DataCounts["finding_cases"] != 1 {
 		t.Fatalf("finding cases missing from archive: %#v", snapshot.DataCounts)
 	}
+	if rawRowCount(snapshot.Tables["finding_case_reports"]) != 1 || snapshot.DataCounts["finding_case_reports"] != 1 {
+		t.Fatalf("finding case reports missing from archive: %#v", snapshot.DataCounts)
+	}
 	if rawRowCount(snapshot.Tables["finding_retests"]) != 1 || snapshot.DataCounts["finding_retests"] != 1 {
 		t.Fatalf("finding retests missing from archive: %#v", snapshot.DataCounts)
 	}
@@ -328,6 +367,9 @@ VALUES($1,'pending','','archive retest','{}','pending retest')`, findingID); err
 	if rawRowCount(snapshot.Tables["application_models"]) != 1 || snapshot.DataCounts["application_models"] != 1 {
 		t.Fatalf("application models missing from archive: %#v", snapshot.DataCounts)
 	}
+	if rawRowCount(snapshot.Tables["task_sessions"]) != 1 || snapshot.DataCounts["task_sessions"] != 1 {
+		t.Fatalf("task sessions missing from archive: %#v", snapshot.DataCounts)
+	}
 	if rawRowCount(snapshot.Tables["credential_attempts"]) != 1 || snapshot.DataCounts["credential_attempts"] != 1 {
 		t.Fatalf("credential attempts missing from archive: %#v", snapshot.DataCounts)
 	}
@@ -337,6 +379,12 @@ VALUES($1,'pending','','archive retest','{}','pending retest')`, findingID); err
 	}
 	if rawRowCount(snapshot.Tables["task_business_health"]) != 2 || snapshot.DataCounts["task_business_health"] != 2 {
 		t.Fatalf("business health ledger missing from archive: %#v", snapshot.DataCounts)
+	}
+	if rawRowCount(snapshot.Tables["task_identity_entities"]) != 2 || snapshot.DataCounts["task_identity_entities"] != 2 {
+		t.Fatalf("identity entities missing from archive: %#v", snapshot.DataCounts)
+	}
+	if rawRowCount(snapshot.Tables["task_identity_relations"]) != 1 || snapshot.DataCounts["task_identity_relations"] != 1 {
+		t.Fatalf("identity relations missing from archive: %#v", snapshot.DataCounts)
 	}
 	if err := d.CompleteTaskArchive(archive.ID, snapshot, "/tmp/test-task.tar.zst", "abc", 100, 50); err != nil {
 		t.Fatal(err)
@@ -367,12 +415,29 @@ VALUES($1,'pending','','archive retest','{}','pending retest')`, findingID); err
 	if hotAttempts != 0 || hotReservations != 0 {
 		t.Fatalf("hot compaction left attempts=%d reservations=%d", hotAttempts, hotReservations)
 	}
+	var hotSessions int
+	if err := d.QueryRow(`SELECT count(*) FROM task_sessions WHERE task_id=$1`, task.ID).Scan(&hotSessions); err != nil {
+		t.Fatal(err)
+	}
+	if hotSessions != 0 {
+		t.Fatalf("hot compaction left %d task sessions", hotSessions)
+	}
 	var hotHealth int
 	if err := d.QueryRow(`SELECT count(*) FROM task_business_health WHERE task_id=$1`, task.ID).Scan(&hotHealth); err != nil {
 		t.Fatal(err)
 	}
 	if hotHealth != 0 {
 		t.Fatalf("hot compaction left %d business health rows", hotHealth)
+	}
+	var hotIdentityEntities, hotIdentityRelations int
+	if err := d.QueryRow(`SELECT
+ (SELECT count(*) FROM task_identity_entities WHERE task_id=$1),
+ (SELECT count(*) FROM task_identity_relations WHERE task_id=$1)`, task.ID).
+		Scan(&hotIdentityEntities, &hotIdentityRelations); err != nil {
+		t.Fatal(err)
+	}
+	if hotIdentityEntities != 0 || hotIdentityRelations != 0 {
+		t.Fatalf("hot compaction left identity entities=%d relations=%d", hotIdentityEntities, hotIdentityRelations)
 	}
 	ready, err := d.GetTaskArchive(archive.ID)
 	if err != nil || ready == nil || ready.State != ArchiveReady {
@@ -435,6 +500,12 @@ VALUES($1,'pending','','archive retest','{}','pending retest')`, findingID); err
 	}
 	if restoredCases != 1 || restoredRetests != 1 || restoredRetestStatus != "stopped" {
 		t.Fatalf("restored cases=%d retests=%d status=%q", restoredCases, restoredRetests, restoredRetestStatus)
+	}
+	restoredReport, err := d.GetFindingCaseReport(caseID)
+	if err != nil || restoredReport == nil || restoredReport.Report != "archived unified report" ||
+		restoredReport.Version != 1 || restoredReport.Status != FindingCaseReportCompleted ||
+		restoredReport.Conclusion != "archived conclusion" || restoredReport.Operator != "archive-test" {
+		t.Fatalf("restored unified case report = %+v, err=%v", restoredReport, err)
 	}
 	if _, _, _, err := d.CreateFindingRetest(t.Context(), findingID, "after restore"); err != nil {
 		t.Fatalf("restored pending retest locked the finding: %v", err)
@@ -510,10 +581,26 @@ WHERE r.id=$1 AND r.task_id=$2 AND r.credential_id=$3`,
 		restoredAnomaly.Reason != healthAnomaly.Reason {
 		t.Fatalf("restored business health anomaly = %+v (want checked_at %s)", restoredAnomaly, healthAnomaly.CheckedAt)
 	}
+	restoredIdentity, err := d.QueryIdentity(task.ID, IdentityQueryFilter{Relation: "member_of"})
+	if err != nil || len(restoredIdentity.Entities) != 2 || len(restoredIdentity.Relations) != 1 ||
+		restoredIdentity.Relations[0].Relation != "member_of" || restoredIdentity.Relations[0].From.Name != "archive-admin" ||
+		restoredIdentity.Relations[0].To.Name != "Domain Admins" {
+		t.Fatalf("restored identity graph = %+v err=%v", restoredIdentity, err)
+	}
 	restoredChannels, err := d.ListTaskChannels(task.ID, 10)
 	if err != nil || len(restoredChannels) != 1 || restoredChannels[0].Name != channelName ||
 		!restoredChannels[0].CleanupRequired {
 		t.Fatalf("restored task channels = %+v err=%v", restoredChannels, err)
+	}
+	restoredSessions, err := d.ListTaskSessions(task.ID)
+	if err != nil || len(restoredSessions) != 1 || restoredSessions[0].Name != operatorSession.Name ||
+		restoredSessions[0].Role != operatorSession.Role || restoredSessions[0].Tenant != operatorSession.Tenant ||
+		restoredSessions[0].State != TaskSessionStateActive ||
+		restoredSessions[0].CredentialID == nil || *restoredSessions[0].CredentialID != credential.ID ||
+		restoredSessions[0].ExpiresAt == nil || !restoredSessions[0].ExpiresAt.Equal(sessionExpires) ||
+		restoredSessions[0].CookieFile != "cookies/admin.cookies" ||
+		restoredSessions[0].Operator != "archive-test" || restoredSessions[0].Reason != "归档操作者会话" {
+		t.Fatalf("restored task sessions = %+v err=%v", restoredSessions, err)
 	}
 	restoredModels, err := d.ListApplicationModels(task.ID, 10)
 	if err != nil || len(restoredModels) != 1 || restoredModels[0].Name != modelName ||
@@ -625,6 +712,32 @@ func TestRestoreFindingEvidenceQuotesOldArchiveAndRows(t *testing.T) {
 	}
 	if len(quotes) != 1 || quotes[0].Ref != "artifact:old.txt" || quotes[0].MatchStatus != EvidenceQuoteMatched {
 		t.Fatalf("restored quote rows = %+v", quotes)
+	}
+}
+
+func TestRestoreFindingCaseReportsOldArchiveTableMissing(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer d.Close()
+	task := newEngagementTestTask(t, d, TaskCreateOptions{})
+	// An archive written before the table existed has no entry; restore treats
+	// that as an empty set instead of failing.
+	tx, err := d.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := insertArchiveRows(tx, "finding_case_reports", nil); err != nil {
+		tx.Rollback()
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := d.QueryRow(`SELECT count(*) FROM finding_case_reports WHERE task_id=$1`, task.ID).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("missing archive table should restore no case reports: count=%d err=%v", count, err)
 	}
 }
 

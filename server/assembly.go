@@ -3,6 +3,8 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"log"
 	"path/filepath"
 	"strconv"
@@ -192,6 +194,7 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool, m *Manager) {
 	agent.FindingTrafficBindingEnabled = func() bool { return pg.GetBool(settingAgentTrafficBinding, false) }
 	wireHTTPConfigFor(m)
 	wireTaskRuntimeFor(m)
+	sandboxRT := setupSandboxRuntime(m)
 	actool.ProcessBinder = func(pid int) (func(), error) {
 		return toolguard.BindProcess(pid, toolguard.Limits{MaxMemoryBytes: 2 << 30, MaxProcesses: 64})
 	}
@@ -236,10 +239,20 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool, m *Manager) {
 			if len(row.Schema) > 0 {
 				_ = json.Unmarshal(row.Schema, &schema)
 			}
-			return meterTool(agent.DecorateTool(t, row.Description, schema), pg, row.Key, agentKey, runInfo)
+			desc := row.Description
+			if sandboxEnabled(sandboxRT) && t.Name() == "Bash" && strings.TrimSpace(desc) != "" {
+				desc += sandboxBashDescriptionNote
+			}
+			return meterTool(agent.DecorateTool(t, desc, schema), pg, row.Key, agentKey, runInfo)
 		}
 		out := tools[:0:0]
 		for _, t := range tools {
+			t = sandboxBash(t, sandboxRT, m)
+			if sandboxRT != nil && t.Name() == "Bash" {
+				// Re-wrap the sandbox Bash at the outside so its output keeps the
+				// same untrusted-output framing as the original SDK Bash tool.
+				t = agent.WrapUntrustedTool(t, "Bash")
+			}
 			row, known := byKey[t.Name()]
 			if !known {
 				out = append(out, wrapUntrustedHostTool(t))
@@ -273,30 +286,33 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool, m *Manager) {
 		}
 		// local shell dialect: the server-level Bash tool runs the host shell, so
 		// every agent (planner/mainagent/pentest/auto) needs the same PowerShell note
-		// the worker gets in its system prompt. Later Bash addenda append to this.
-		if note := actool.ShellDialectNote(wslDialectActive()); note != "" {
-			for i, t := range out {
-				if t.Name() == "Bash" {
-					out[i] = agent.DecorateTool(t, t.Description()+note, t.InputSchema())
-					break
+		// the worker gets in its system prompt. Sandbox mode runs /bin/sh in the
+		// container, so host dialect and host tool hints do not apply.
+		if sandboxRT == nil {
+			if note := actool.ShellDialectNote(wslDialectActive()); note != "" {
+				for i, t := range out {
+					if t.Name() == "Bash" {
+						out[i] = agent.DecorateTool(t, t.Description()+note, t.InputSchema())
+						break
+					}
 				}
 			}
-		}
-		// shell hints: user-defined kind="shell" tools are not callable — they are
-		// environment declarations that tell the model which command-line tools are
-		// installed. Collect the ones bound to this agent and append to Bash's description.
-		var shellHints []string
-		for _, row := range rows {
-			if row.Kind == "shell" && row.Enabled && contains(row.Agents, agentKey) {
-				shellHints = append(shellHints, "- "+row.Key+": "+row.Description)
+			// shell hints: user-defined kind="shell" tools are not callable — they are
+			// environment declarations that tell the model which command-line tools are
+			// installed. Collect the ones bound to this agent and append to Bash's description.
+			var shellHints []string
+			for _, row := range rows {
+				if row.Kind == "shell" && row.Enabled && contains(row.Agents, agentKey) {
+					shellHints = append(shellHints, "- "+row.Key+": "+row.Description)
+				}
 			}
-		}
-		if len(shellHints) > 0 {
-			note := "\n\n以下工具已安装在此 bash 环境中，可直接通过 Bash 调用：\n" + strings.Join(shellHints, "\n")
-			for i, t := range out {
-				if t.Name() == "Bash" {
-					out[i] = agent.DecorateTool(t, t.Description()+note, t.InputSchema())
-					break
+			if len(shellHints) > 0 {
+				note := "\n\n以下工具已安装在此 bash 环境中，可直接通过 Bash 调用：\n" + strings.Join(shellHints, "\n")
+				for i, t := range out {
+					if t.Name() == "Bash" {
+						out[i] = agent.DecorateTool(t, t.Description()+note, t.InputSchema())
+						break
+					}
 				}
 			}
 		}
@@ -332,11 +348,36 @@ func wslDialectActive() bool {
 func wireHTTPConfigFor(m *Manager) {
 	if m == nil {
 		agent.HTTPConfigFor = nil
+		agent.SessionStateCheck = nil
 		return
+	}
+	agent.SessionStateCheck = func(taskID int64, session string) error {
+		if m.pg == nil || taskID <= 0 {
+			return nil
+		}
+		meta, err := m.pg.GetTaskSession(taskID, session)
+		if errors.Is(err, db.ErrTaskSessionNotFound) || errors.Is(err, db.ErrTaskSessionInvalid) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("检查会话状态失败：%w", err)
+		}
+		switch meta.State {
+		case db.TaskSessionStateInvalidated:
+			if meta.Reason != "" {
+				return fmt.Errorf("会话 %q 已失效：%s", session, meta.Reason)
+			}
+			return fmt.Errorf("会话 %q 已失效，操作者已将其标记为不可用", session)
+		case db.TaskSessionStateExpired:
+			return fmt.Errorf("会话 %q 已过期，请操作者重新注入 Cookie", session)
+		}
+		return nil
 	}
 	agent.HTTPConfigFor = func(ctx context.Context) agent.HTTPRequestConfig {
 		ri := agent.RunInfoFrom(ctx)
 		cfg := agent.HTTPRequestConfig{
+			TaskID:        ri.TaskID,
+			IntentID:      ri.IntentID,
 			RequireEgress: true,
 			Proxy:         traffic.ProxyURLWithTag(m.ProxyAddr(), ri.TaskID, ri.IntentID),
 			CACert:        m.ProxyCACert(),

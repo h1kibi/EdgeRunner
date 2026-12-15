@@ -8,9 +8,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime"
+	"mime/multipart"
 	"net"
 	"net/http"
 	"net/http/cookiejar"
+	"net/textproto"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -20,6 +23,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/internal/egress"
 	"github.com/Autumn-27/artex/internal/pivot"
 	"github.com/Autumn-27/artex/traffic"
@@ -54,6 +58,10 @@ type HTTPRequestConfig struct {
 	// OnResponse, when non-nil, is invoked after receiving a real HTTP service
 	// response so task-scoped callers can register newly discovered origins.
 	OnResponse func(finalURL *url.URL, statusCode int, headers http.Header, body []byte, pivot string)
+	// BeforeRedirect, when non-nil, is invoked for each followed redirect before
+	// the next request is sent. Task runs use it to acquire any additional host
+	// mutation lease required by a redirect target.
+	BeforeRedirect func(ctx context.Context, req *http.Request) error
 	// Intranet wiring for pivot routing and raw request-target mode. nil keeps
 	// ordinary direct HTTP; raw_path refuses without a guard and recorder.
 	TaskID      int64
@@ -87,6 +95,11 @@ type HTTPRequestConfig struct {
 // tool sets that carry no per-run config of their own (server-level domain
 // tools used by chat agents). nil = direct requests, no cookie persistence.
 var HTTPConfigFor func(context.Context) HTTPRequestConfig
+
+// SessionStateCheck, when set by the host, refuses expired or invalidated
+// operator session metadata before a stored cookie file is sent. nil keeps the
+// existing behavior for callers without a session ledger.
+var SessionStateCheck func(taskID int64, session string) error
 
 var localHostName = sync.OnceValues(os.Hostname)
 
@@ -138,16 +151,37 @@ func NewHTTPRequestToolDynamic(resolve func(context.Context) HTTPRequestConfig) 
 func newHTTPRequestTool(resolve func(context.Context) HTTPRequestConfig) actool.CoreTool {
 	return actool.Build(actool.Spec{
 		Name:        httpToolName,
-		Description: "发送一次 HTTP(S) 请求，返回状态码、最终 URL、Location、耗时、已保存的 Cookie 名、关键响应头和响应体。支持自定义方法、请求头、查询参数、原始请求体或 JSON 请求体；会话 Cookie 写入与 curl 共用的 Netscape cookies.txt，登录态可被后续调用和 Bash 复用。follow_redirects 默认关闭，保留 301/302/307、Location 与 Set-Cookie 现场；http_version 可设为 1.1 禁用 HTTP/2 以复现网关协议解析差异；响应体超过 8000 字符时截断展示，完整内容写入产物目录。",
+		Description: "发送一次 HTTP(S) 请求，返回状态码、最终 URL、Location、耗时、已保存的 Cookie 名、关键响应头和响应体。支持自定义方法、请求头、查询参数、原始请求体、JSON 请求体或 multipart 表单/文件上传；上传本地文件时路径限制在任务工作目录内。会话 Cookie 写入与 curl 共用的 Netscape cookies.txt，登录态可被后续调用和 Bash 复用。follow_redirects 默认关闭，保留 301/302/307、Location 与 Set-Cookie 现场；http_version 可设为 1.1 禁用 HTTP/2 以复现网关协议解析差异；响应体超过 8000 字符时截断展示，完整内容写入产物目录。",
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"url":               map[string]any{"type": "string", "description": "请求地址，必须以 http:// 或 https:// 开头"},
-				"method":            map[string]any{"type": "string", "default": "GET", "description": "HTTP 方法：GET/POST/PUT/DELETE/PATCH/HEAD/OPTIONS"},
-				"headers":           map[string]any{"type": "object", "description": "请求头；Host 会生效，Cookie 与 Authorization 按给定值发送"},
-				"query":             map[string]any{"type": "object", "description": "追加到 URL 的查询参数"},
-				"body":              map[string]any{"type": "string", "description": "原始请求体"},
-				"json":              map[string]any{"description": "请求体 JSON，可传对象或数组；body 为空时序列化为请求体，未显式设置 Content-Type 时自动使用 application/json"},
+				"url":     map[string]any{"type": "string", "description": "请求地址，必须以 http:// 或 https:// 开头"},
+				"method":  map[string]any{"type": "string", "description": "HTTP 方法：GET/POST/PUT/DELETE/PATCH/HEAD/OPTIONS；省略时 multipart 请求默认 POST，其他请求默认 GET"},
+				"headers": map[string]any{"type": "object", "description": "请求头；Host 会生效，Cookie 与 Authorization 按给定值发送"},
+				"query":   map[string]any{"type": "object", "description": "追加到 URL 的查询参数"},
+				"body":    map[string]any{"type": "string", "description": "原始请求体"},
+				"json":    map[string]any{"description": "请求体 JSON，可传对象或数组；body 为空时序列化为请求体，未显式设置 Content-Type 时自动使用 application/json"},
+				"multipart": map[string]any{
+					"type":        "object",
+					"description": "multipart/form-data 请求体，与 body/json 互斥；省略 method 时默认 POST。files 每项提供 field，且 content 与 path 二选一",
+					"properties": map[string]any{
+						"fields": map[string]any{"type": "object", "description": "普通表单字段（字符串或标量）"},
+						"files": map[string]any{
+							"type": "array", "description": "文件部分列表",
+							"items": map[string]any{
+								"type": "object",
+								"properties": map[string]any{
+									"field":        map[string]any{"type": "string", "description": "文件字段名"},
+									"filename":     map[string]any{"type": "string", "description": "上传文件名；path 模式省略时取文件基名"},
+									"content":      map[string]any{"type": "string", "description": "文件内容（文本或二进制字符串），与 path 二选一"},
+									"content_type": map[string]any{"type": "string", "description": "文件部分 Content-Type，默认 application/octet-stream"},
+									"path":         map[string]any{"type": "string", "description": "任务工作目录内相对路径，与 content 二选一；禁止绝对路径与 .. 穿越"},
+								},
+								"required": []any{"field"},
+							},
+						},
+					},
+				},
 				"session":           map[string]any{"type": "string", "default": "default", "description": "Cookie 会话名，仅支持字母、数字、下划线和连字符；传 none 表示不持久化 Cookie"},
 				"follow_redirects":  map[string]any{"type": "boolean", "default": false, "description": "是否跟随最多 5 次重定向；关闭时直接返回重定向响应"},
 				"insecure_tls":      map[string]any{"type": "boolean", "default": false, "description": "是否跳过 TLS 证书校验"},
@@ -184,6 +218,20 @@ type httpRequestInput struct {
 	RawPath          string          `json:"raw_path"`
 	CredentialID     int64           `json:"credential_id"`
 	CredentialHeader string          `json:"credential_header"`
+	Multipart        json.RawMessage `json:"multipart"`
+}
+
+type httpMultipartInput struct {
+	Fields map[string]any      `json:"fields"`
+	Files  []httpMultipartFile `json:"files"`
+}
+
+type httpMultipartFile struct {
+	Field       string  `json:"field"`
+	Filename    string  `json:"filename"`
+	Content     *string `json:"content"`
+	ContentType string  `json:"content_type"`
+	Path        string  `json:"path"`
 }
 
 func runHTTPRequest(ctx context.Context, raw json.RawMessage, cfg HTTPRequestConfig) (actool.Result, error) {
@@ -202,6 +250,9 @@ func runHTTPRequest(ctx context.Context, raw json.RawMessage, cfg HTTPRequestCon
 	if err != nil {
 		return actool.Errorf(err.Error()), nil
 	}
+	if strings.TrimSpace(in.Method) == "" && hasMultipart(&in) {
+		method = http.MethodPost
+	}
 	queryMap, err := parseObjectOrStringJSON(in.Query, "query")
 	if err != nil {
 		return actool.Errorf(err.Error()), nil
@@ -217,7 +268,7 @@ func runHTTPRequest(ctx context.Context, raw json.RawMessage, cfg HTTPRequestCon
 		return actool.Errorf(err.Error()), nil
 	}
 	target := buildRequestURL(u, queryMap)
-	bodyBytes, contentType, err := requestBody(&in)
+	bodyBytes, contentType, err := requestBody(&in, cfg)
 	if err != nil {
 		return actool.Errorf(err.Error()), nil
 	}
@@ -281,8 +332,8 @@ func runHTTPRequest(ctx context.Context, raw json.RawMessage, cfg HTTPRequestCon
 }
 
 // httpExchangeResult is one completed HTTP exchange. The http_request formatter
-// and response_diff share it so both paths keep the cookie jar, proxy recording,
-// outbound gate and asset callback behaviour identical.
+// and the internal response diff library share it so both paths keep the cookie
+// jar, proxy recording, outbound gate and asset callback behaviour identical.
 type httpExchangeResult struct {
 	StatusCode   int
 	Headers      http.Header
@@ -324,6 +375,11 @@ func executeHTTPExchange(ctx context.Context, cfg HTTPRequestConfig, in httpRequ
 	defer releaseDefense()
 
 	session := sanitizeSession(in.Session)
+	if cfg.CookieDir != "" && session != "none" && cfg.TaskID > 0 && SessionStateCheck != nil {
+		if err := SessionStateCheck(cfg.TaskID, session); err != nil {
+			return nil, err
+		}
+	}
 	cookiePath := ""
 	var jar *recordingCookieJar
 	var unlock func()
@@ -364,7 +420,13 @@ func executeHTTPExchange(ctx context.Context, cfg HTTPRequestConfig, in httpRequ
 
 	client := newHTTPClient(cfg, in.InsecureTLS, in.FollowRedirects, jar, httpVersion, func(next *http.Request) error {
 		_, err := checkHTTPEgress(ctx, cfg, next.URL, pivotName, mode, pivotEpoch)
-		return err
+		if err != nil {
+			return err
+		}
+		if cfg.BeforeRedirect != nil {
+			return cfg.BeforeRedirect(ctx, next)
+		}
+		return nil
 	})
 	start := time.Now()
 	resp, err := client.Do(req)
@@ -472,9 +534,28 @@ func buildRequestURL(u *url.URL, query map[string]any) *url.URL {
 	return u
 }
 
+const (
+	maxHTTPMultipartBytes     = 16 << 20
+	maxHTTPMultipartFileBytes = 8 << 20
+)
+
+func hasMultipart(in *httpRequestInput) bool {
+	return len(in.Multipart) > 0 && strings.TrimSpace(string(in.Multipart)) != "null"
+}
+
 // requestBody returns the body bytes and the Content-Type to apply when the
 // caller did not set one explicitly.
-func requestBody(in *httpRequestInput) ([]byte, string, error) {
+func requestBody(in *httpRequestInput, cfg HTTPRequestConfig) ([]byte, string, error) {
+	if hasMultipart(in) {
+		if in.Body != "" || (len(in.JSON) > 0 && string(in.JSON) != "null") {
+			return nil, "", fmt.Errorf("multipart 与 body/json 互斥，只能选择一种请求体")
+		}
+		var mp httpMultipartInput
+		if err := json.Unmarshal(in.Multipart, &mp); err != nil {
+			return nil, "", fmt.Errorf("multipart 入参不是合法 JSON: %v", err)
+		}
+		return buildHTTPMultipartBody(&mp, cfg)
+	}
 	if in.Body != "" {
 		return []byte(in.Body), "", nil
 	}
@@ -490,6 +571,143 @@ func requestBody(in *httpRequestInput) ([]byte, string, error) {
 		return encoded, "application/json", nil
 	}
 	return nil, "", nil
+}
+
+func httpMultipartRoot(cfg HTTPRequestConfig) string {
+	workDir := strings.TrimSpace(cfg.WorkDir)
+	if workDir == "" || cfg.TaskID <= 0 {
+		return ""
+	}
+	return filepath.Join(workDir, "tasks", strconv.FormatInt(cfg.TaskID, 10))
+}
+
+func readHTTPMultipartFile(cfg HTTPRequestConfig, rawPath string) ([]byte, error) {
+	root := httpMultipartRoot(cfg)
+	if root == "" {
+		return nil, fmt.Errorf("本地文件上传需要任务上下文与工作目录")
+	}
+	rel, err := db.ValidateArtifactPath(rawPath)
+	if err != nil {
+		return nil, err
+	}
+	dir, err := os.OpenRoot(root)
+	if err != nil {
+		return nil, fmt.Errorf("打开任务工作目录失败：%w", err)
+	}
+	defer dir.Close()
+	f, err := dir.Open(filepath.FromSlash(rel))
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("path 必须是任务工作目录内的普通文件")
+	}
+	if info.Size() > maxHTTPMultipartFileBytes {
+		return nil, fmt.Errorf("上传文件超过 8 MiB 上限")
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxHTTPMultipartFileBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxHTTPMultipartFileBytes {
+		return nil, fmt.Errorf("上传文件超过 8 MiB 上限")
+	}
+	return data, nil
+}
+
+func sanitizeMultipartFilename(name string) string {
+	name = strings.TrimSpace(name)
+	name = strings.NewReplacer("\r", "", "\n", "", "\x00", "").Replace(name)
+	return name
+}
+
+func buildHTTPMultipartBody(mp *httpMultipartInput, cfg HTTPRequestConfig) ([]byte, string, error) {
+	if len(mp.Fields) == 0 && len(mp.Files) == 0 {
+		return nil, "", fmt.Errorf("multipart 至少需要 fields 或 files 之一")
+	}
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	total := 0
+	keys := make([]string, 0, len(mp.Fields))
+	for key := range mp.Fields {
+		if strings.TrimSpace(key) == "" {
+			return nil, "", fmt.Errorf("multipart.fields 字段名不能为空")
+		}
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		value := scalarString(mp.Fields[key])
+		total += len(key) + len(value)
+		if total > maxHTTPMultipartBytes {
+			return nil, "", fmt.Errorf("multipart 请求体超过 16 MiB 上限")
+		}
+		if err := writer.WriteField(key, value); err != nil {
+			return nil, "", err
+		}
+	}
+	for index, file := range mp.Files {
+		field := strings.TrimSpace(file.Field)
+		if field == "" {
+			return nil, "", fmt.Errorf("multipart.files[%d].field 必填", index)
+		}
+		hasContent := file.Content != nil
+		hasPath := strings.TrimSpace(file.Path) != ""
+		if hasContent == hasPath {
+			return nil, "", fmt.Errorf("multipart.files[%d] 必须且只能提供 content 或 path", index)
+		}
+		var (
+			data     []byte
+			filename = sanitizeMultipartFilename(file.Filename)
+		)
+		if hasContent {
+			data = []byte(*file.Content)
+		} else {
+			loaded, err := readHTTPMultipartFile(cfg, file.Path)
+			if err != nil {
+				return nil, "", fmt.Errorf("multipart.files[%d] 读取文件失败：%s", index, err.Error())
+			}
+			data = loaded
+			if filename == "" {
+				filename = filepath.Base(strings.ReplaceAll(strings.TrimSpace(file.Path), "\\", "/"))
+			}
+		}
+		if filename == "" {
+			filename = "blob"
+		}
+		contentType := strings.TrimSpace(file.ContentType)
+		if contentType == "" {
+			contentType = "application/octet-stream"
+		}
+		if _, _, err := mime.ParseMediaType(contentType); err != nil {
+			return nil, "", fmt.Errorf("multipart.files[%d].content_type 无效：%s", index, contentType)
+		}
+		total += len(data)
+		if total > maxHTTPMultipartBytes {
+			return nil, "", fmt.Errorf("multipart 请求体超过 16 MiB 上限")
+		}
+		header := make(textproto.MIMEHeader)
+		header.Set("Content-Disposition", mime.FormatMediaType("form-data", map[string]string{
+			"name": field, "filename": filename,
+		}))
+		header.Set("Content-Type", contentType)
+		part, err := writer.CreatePart(header)
+		if err != nil {
+			return nil, "", err
+		}
+		if _, err := part.Write(data); err != nil {
+			return nil, "", err
+		}
+	}
+	if err := writer.Close(); err != nil {
+		return nil, "", err
+	}
+	return body.Bytes(), writer.FormDataContentType(), nil
 }
 
 func applyHeaders(req *http.Request, headers map[string]any) {

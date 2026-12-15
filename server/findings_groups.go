@@ -53,15 +53,17 @@ func (s *Server) findingAssetTree(w http.ResponseWriter, r *http.Request) {
 
 // caseGroupView is one root-cause bucket in the case view.
 type caseGroupView struct {
-	Key       string       `json:"key"`
-	CaseID    string       `json:"case_id,omitempty"`
-	VulnClass string       `json:"vulnclass"`
-	Count     int          `json:"count"`
-	Critical  int          `json:"critical"`
-	High      int          `json:"high"`
-	Medium    int          `json:"medium"`
-	Low       int          `json:"low"`
-	Items     []FindingDTO `json:"items"`
+	Key           string       `json:"key"`
+	CaseID        string       `json:"case_id,omitempty"`
+	VulnClass     string       `json:"vulnclass"`
+	Count         int          `json:"count"`
+	Critical      int          `json:"critical"`
+	High          int          `json:"high"`
+	Medium        int          `json:"medium"`
+	Low           int          `json:"low"`
+	ReportVersion int64        `json:"report_version,omitempty"`
+	ReportStatus  string       `json:"report_status,omitempty"`
+	Items         []FindingDTO `json:"items"`
 }
 
 // findingCaseView returns root-cause buckets for the current filter, one page at
@@ -89,6 +91,7 @@ func (s *Server) findingCaseView(w http.ResponseWriter, r *http.Request) {
 		view := caseGroupView{
 			Key: "ungrouped", VulnClass: group.VulnClass, Count: group.Count,
 			Critical: group.Critical, High: group.High, Medium: group.Medium, Low: group.Low,
+			ReportVersion: group.ReportVersion, ReportStatus: group.ReportStatus,
 		}
 		if group.CaseID != nil {
 			view.CaseID = fmt.Sprintf("%d", *group.CaseID)
