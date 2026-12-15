@@ -621,6 +621,9 @@ function UserRow({
   getDetail: (seq: number) => Promise<string>;
 }) {
   const Icon = intent ? CrosshairIcon : UserIcon;
+  const bubbleClassName = intent
+    ? "bg-primary text-primary-foreground"
+    : "bg-slate-900 text-white text-shadow-none ring-1 ring-primary/70";
   const [ref, inView] = useInView();
   // Optimistic echoes carry their detail inline; persisted rows lazy-load it on scroll.
   const inline = step.detail && step.detail.length > 0 ? step.detail : null;
@@ -660,7 +663,9 @@ function UserRow({
           </div>
         )}
         {text && (
-          <div className="min-w-0 max-w-full whitespace-pre-wrap rounded-lg rounded-tr-sm bg-primary px-3 py-1.5 text-primary-foreground text-sm [overflow-wrap:anywhere]">
+          <div
+            className={`min-w-0 max-w-full whitespace-pre-wrap rounded-lg rounded-tr-sm px-3 py-1.5 text-sm [overflow-wrap:anywhere] ${bubbleClassName}`}
+          >
             {text}
           </div>
         )}
