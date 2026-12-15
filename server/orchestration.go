@@ -44,7 +44,8 @@ func (s *Server) hostTools() ([]actool.CoreTool, map[string][]string) {
 	tools = append(tools, s.findingRetestTools()...)
 	tools = append(tools, s.findingCaseTools()...)             // 根因组读取/重复搜索/合并/统一报告/复核
 	tools = append(tools, s.platformTools()...)                // 平台操作工具(建改 skill/工具/MCP，给 Auto 用)
-	tools = append(tools, s.cyberMapTools()...)                // CyberMap 被动搜索工具(默认只给 planner/mainagent)
+	tools = append(tools, s.cyberMapTools()...)                // CyberMap 任务候选工具(默认只给 planner/mainagent)
+	tools = append(tools, s.cyberMapAgentTools()...)           // CyberMap 独立 agent 工具族(默认给 cybermap，agent_run 同时给 planner/mainagent)
 	tools = append(tools, s.applicationModelTrafficTools()...) // 本任务流量抽取应用模型候选(只读本地/可选本地保存)
 	tools = append(tools, s.identityTools()...)                // 本任务 AD/ADCS 身份图摄取与只读查询(仅本地)
 	custom, err := s.customTools()
@@ -476,6 +477,7 @@ func (s *Server) seedOrchestrationTools() {
 	s.seedHTTPRequestBindingsAndIntercept() // http_request 入表默认绑定 + 旧拦截开关补齐
 	s.seedMutationLeaseTools()              // lease_status / wait_for_lease 入表并补默认绑定（保留用户自定义绑定）
 	s.seedCyberMapTools()                   // cybermap_search 入表并补默认绑定（保留用户自定义绑定）
+	s.seedCyberMapAgentTools()              // CyberMap 独立 agent 工具入表并绑定 cybermap（一次性）
 	s.seedApplicationModelTrafficTools()    // application_model_from_traffic 入表并补 worker/planner 默认绑定
 	s.seedIdentityTools()                   // identity_ingest/identity_query 入表并补 worker/planner 默认绑定
 	s.refreshBuiltinToolSchemas()
@@ -553,6 +555,34 @@ func (s *Server) seedCyberMapTools() {
 	}
 	agents := []string{"planner", "mainagent"}
 	for _, t := range s.cyberMapTools() {
+		schema, _ := json.Marshal(t.InputSchema())
+		bindings, _ := json.Marshal(agents)
+		if err := s.m.pg.SeedTool(t.Name(), t.Description(), schema, bindings); err != nil {
+			log.Printf("[tools] seed %s 失败，下次启动重试: %v", t.Name(), err)
+			return
+		}
+		for _, ak := range agents {
+			if err := s.m.pg.AddAgentToToolBinding(ak, []string{t.Name()}); err != nil {
+				log.Printf("[tools] %s 绑定 %s 失败，下次启动重试: %v", t.Name(), ak, err)
+				return
+			}
+		}
+	}
+	s.markMigrationDone(flag)
+}
+
+// seedCyberMapAgentTools registers the standalone CyberMap agent tool family.
+// The existing cybermap_search task tool keeps its planner/mainagent binding;
+// these tools are bound to the built-in cybermap conversational agent, while
+// cybermap_agent_run is also exposed to planner/mainagent so tasks can invoke
+// CyberMap's own AI reconnaissance workflow.
+func (s *Server) seedCyberMapAgentTools() {
+	const flag = "cybermap_agent_tools_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	for _, t := range s.cyberMapAgentTools() {
+		agents := cyberMapAgentToolDefaultAgents(t.Name())
 		schema, _ := json.Marshal(t.InputSchema())
 		bindings, _ := json.Marshal(agents)
 		if err := s.m.pg.SeedTool(t.Name(), t.Description(), schema, bindings); err != nil {

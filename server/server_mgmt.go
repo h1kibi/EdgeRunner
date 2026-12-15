@@ -884,6 +884,21 @@ func (s *Server) pgResetTool(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"ok": true})
 		return
 	}
+	// CyberMap standalone agent tools. cybermap_agent_run also keeps the task
+	// planner/mainagent bindings defined by cyberMapAgentToolDefaultAgents.
+	for _, t := range s.cyberMapAgentTools() {
+		if t.Name() != key {
+			continue
+		}
+		defaultAgents, _ := json.Marshal(cyberMapAgentToolDefaultAgents(t.Name()))
+		schema, _ := json.Marshal(t.InputSchema())
+		if err := pg.UpsertToolForce(t.Name(), t.Description(), schema, defaultAgents); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true})
+		return
+	}
 	// 身份图工具 — default-bind to worker/planner.
 	identityAgents, _ := json.Marshal([]string{"worker", "planner"})
 	for _, t := range s.identityTools() {

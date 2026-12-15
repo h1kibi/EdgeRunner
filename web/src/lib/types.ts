@@ -2180,6 +2180,36 @@ export interface CyberspaceProvidersStatus {
   recent_queries?: CyberspaceQueryAttempt[];
 }
 
+// ── 独立 CyberMap 空间测绘 agent ─────────────────────────────────────────────
+export interface CyberMapEngineStatus {
+  engine: CyberspaceSource;
+  label: string;
+  configured: boolean;
+}
+
+export interface CyberMapStandaloneStatus {
+  configured: boolean;
+  base_url: string;
+  token_set?: boolean;
+  timeout_seconds?: number;
+  source?: "config" | "agent" | string;
+  engines: CyberMapEngineStatus[];
+}
+
+export interface CyberMapExport {
+  id: number;
+  job_id: string;
+  engine: CyberspaceSource;
+  format: string;
+  query: string;
+  filename: string;
+  status: string;
+  record_count: number;
+  error: string;
+  created_at: string;
+  updated_at: string;
+}
+
 // ConvTokenSummary — one conversation's token total (+ profile/date) for merging
 // chat usage into the dashboard token stats. GET /api/tokens/conversations.
 export interface ConvTokenSummary {

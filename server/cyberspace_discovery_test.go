@@ -49,7 +49,7 @@ func newCyberspaceTask(t *testing.T, m *Manager, pg *db.DB, name, root string) *
 }
 
 func configureCyberMap(s *Server, baseURL, token string, timeout time.Duration) {
-	s.cybermap = config.CyberMapSettings{BaseURL: baseURL, Token: token, Timeout: timeout}
+	s.setCyberMapSettings(config.CyberMapSettings{BaseURL: baseURL, Token: token, Timeout: timeout})
 }
 
 func callCyberspace(t *testing.T, handler func(http.ResponseWriter, *http.Request), body string, path map[string]string) *httptest.ResponseRecorder {

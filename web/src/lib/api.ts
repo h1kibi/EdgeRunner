@@ -29,6 +29,8 @@ import type {
   ConvTokenSummary,
   CoverageAssetRefs,
   CoverageGraphData,
+  CyberMapExport,
+  CyberMapStandaloneStatus,
   CyberspaceCandidate,
   CyberspaceCandidatePage,
   CyberspaceCandidateStatus,
@@ -147,6 +149,14 @@ function getToken(): string | null {
   return localStorage.getItem("artex_token");
 }
 
+function clearAuthAndRedirect() {
+  if (typeof window === "undefined") return;
+  localStorage.removeItem("artex_token");
+  // biome-ignore lint/suspicious/noDocumentCookie: keep the existing token cleanup mechanism
+  document.cookie = "artex_token=; path=/; max-age=0";
+  window.location.href = "/login";
+}
+
 export async function http<T>(path: string, init?: RequestInit): Promise<T> {
   if (MOCK) return mockHandle<T>(init?.method ?? "GET", path, init?.body ?? null);
   const token = getToken();
@@ -159,11 +169,7 @@ export async function http<T>(path: string, init?: RequestInit): Promise<T> {
     },
   });
   if (r.status === 401) {
-    if (typeof window !== "undefined") {
-      localStorage.removeItem("artex_token");
-      document.cookie = "artex_token=; path=/; max-age=0";
-      window.location.href = "/login";
-    }
+    clearAuthAndRedirect();
     throw new Error("未授权");
   }
   if (!r.ok) {
@@ -1387,6 +1393,45 @@ export const api = {
     }>("/sync/scopesentry/sync", body),
 
   // ---- 空间测绘候选 (CyberMap) ----
+  cybermapStatus: () => get<CyberMapStandaloneStatus>("/cybermap/status"),
+  saveCybermapConfig: (body: { base_url?: string; token?: string; timeout_seconds?: number }) =>
+    put<CyberMapStandaloneStatus>("/cybermap/config", body),
+  cybermapExports: () => get<{ items: CyberMapExport[] }>("/cybermap/exports").then((r) => ({ items: arr(r.items) })),
+  cybermapDownloadExport: async (jobId: string): Promise<{ blob: Blob; filename: string }> => {
+    if (MOCK) throw new Error("Mock 模式不支持下载导出文件");
+    const token = getToken();
+    const r = await fetch(`/api/cybermap/exports/${encodeURIComponent(jobId)}/artifact`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (r.status === 401) {
+      clearAuthAndRedirect();
+      throw new Error("未授权");
+    }
+    if (!r.ok) {
+      let message = `导出文件下载失败：HTTP ${r.status}`;
+      try {
+        const payload = (await r.json()) as { error?: unknown };
+        if (typeof payload.error === "string" && payload.error.trim()) message = payload.error.trim();
+      } catch {
+        // Keep the status-based fallback.
+      }
+      throw new Error(message);
+    }
+    const disposition = r.headers.get("Content-Disposition") ?? "";
+    const utf8 = /filename\*=UTF-8''([^;]+)/i.exec(disposition)?.[1];
+    const plain = /filename="?([^";]+)"?/i.exec(disposition)?.[1];
+    let filename = `${jobId}.bin`;
+    if (utf8) {
+      try {
+        filename = decodeURIComponent(utf8);
+      } catch {
+        filename = utf8;
+      }
+    } else if (plain) {
+      filename = plain;
+    }
+    return { blob: await r.blob(), filename };
+  },
   cyberspaceStatus: (taskId: string) => get<CyberspaceProvidersStatus>(`/tasks/${taskId}/cyberspace/status`),
   cyberspaceSearch: (
     taskId: string,

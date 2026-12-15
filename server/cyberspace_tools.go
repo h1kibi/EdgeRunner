@@ -71,7 +71,7 @@ func (s *Server) toolCyberMapSearch() actool.CoreTool {
 				PageSize: args.PageSize,
 			})
 			if err != nil {
-				return actool.Errorf("CyberMap 搜索失败：" + cyberMapSanitize(err.Error(), s.cybermap.Token)), nil
+				return actool.Errorf("CyberMap 搜索失败：" + cyberMapSanitize(err.Error(), s.cyberMapToken())), nil
 			}
 			const summaryLimit = 10
 			candidates := make([]map[string]any, 0, min(len(outcome.Candidates), summaryLimit))

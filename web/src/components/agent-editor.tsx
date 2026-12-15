@@ -78,6 +78,13 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
   const [ttWrapupDefault, setTtWrapupDefault] = React.useState("");
   const [ttTurns, setTtTurns] = React.useState("0");
   const [ttTurnsDefault, setTtTurnsDefault] = React.useState(5);
+  const [cybermapBaseURL, setCybermapBaseURL] = React.useState("");
+  const [cybermapToken, setCybermapToken] = React.useState("");
+  const [cybermapTimeout, setCybermapTimeout] = React.useState("20");
+  const [cybermapTokenSet, setCybermapTokenSet] = React.useState(false);
+  const [cybermapConfigured, setCybermapConfigured] = React.useState(false);
+  const [cybermapSource, setCybermapSource] = React.useState("config");
+  const [savingCybermap, setSavingCybermap] = React.useState(false);
   const [settings, setSettings] = React.useState<Settings | null>(null);
 
   React.useEffect(() => {
@@ -134,6 +141,57 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
   React.useEffect(() => {
     reload();
   }, [reload]);
+
+  const loadCyberMapConfig = React.useCallback(() => {
+    if (agentKey !== "cybermap") return;
+    api
+      .cybermapStatus()
+      .then((cfg) => {
+        setCybermapBaseURL(cfg.base_url ?? "");
+        setCybermapTimeout(String(cfg.timeout_seconds ?? 20));
+        setCybermapTokenSet(!!cfg.token_set);
+        setCybermapConfigured(!!cfg.configured);
+        setCybermapSource(cfg.source ?? "config");
+      })
+      .catch(() => undefined);
+  }, [agentKey]);
+
+  React.useEffect(() => {
+    loadCyberMapConfig();
+  }, [loadCyberMapConfig]);
+
+  async function saveCyberMapConfig() {
+    const baseURL = cybermapBaseURL.trim();
+    const timeout = Math.floor(Number(cybermapTimeout));
+    const token = cybermapToken.trim();
+    if (!baseURL) {
+      toast.error("请填写 CyberMap 服务地址");
+      return;
+    }
+    if (!Number.isInteger(timeout) || timeout < 1 || timeout > 300) {
+      toast.error("请求超时必须是 1 到 300 秒的整数");
+      return;
+    }
+    if (!token && !cybermapTokenSet) {
+      toast.error("请填写 CyberMap 服务 Token");
+      return;
+    }
+    setSavingCybermap(true);
+    try {
+      const cfg = await api.saveCybermapConfig({ base_url: baseURL, token, timeout_seconds: timeout });
+      setCybermapBaseURL(cfg.base_url ?? "");
+      setCybermapTimeout(String(cfg.timeout_seconds ?? timeout));
+      setCybermapTokenSet(!!cfg.token_set);
+      setCybermapConfigured(!!cfg.configured);
+      setCybermapSource(cfg.source ?? "agent");
+      setCybermapToken("");
+      toast.success("已保存 CyberMap 服务配置（立即生效）");
+    } catch (e) {
+      toast.error(`保存失败：${(e as Error).message}`);
+    } finally {
+      setSavingCybermap(false);
+    }
+  }
 
   async function doPreview() {
     try {
@@ -407,6 +465,68 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
                   </div>
                 </div>
               )}
+            </div>
+          )}
+
+          {agentKey === "cybermap" && (
+            <div className="grid gap-3 rounded-md border p-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <Label className="text-sm">CyberMap 服务</Label>
+                <Badge variant={cybermapConfigured ? "secondary" : "outline"}>
+                  {cybermapConfigured ? "已配置" : "未配置"}
+                </Badge>
+                <span className="text-muted-foreground text-xs">
+                  Agent 配置覆盖 config.json 与环境变量，保存后立即生效
+                </span>
+              </div>
+              <div className="grid gap-2 sm:grid-cols-[minmax(0,1fr)_12rem]">
+                <div className="grid gap-1.5">
+                  <Label htmlFor="cybermap-base-url" className="text-xs">
+                    服务地址
+                  </Label>
+                  <Input
+                    id="cybermap-base-url"
+                    value={cybermapBaseURL}
+                    placeholder="http://127.0.0.1:8000"
+                    onChange={(e) => setCybermapBaseURL(e.target.value)}
+                  />
+                </div>
+                <div className="grid gap-1.5">
+                  <Label htmlFor="cybermap-timeout" className="text-xs">
+                    请求超时（秒）
+                  </Label>
+                  <Input
+                    id="cybermap-timeout"
+                    type="number"
+                    min={1}
+                    max={300}
+                    value={cybermapTimeout}
+                    onChange={(e) => setCybermapTimeout(e.target.value)}
+                  />
+                </div>
+              </div>
+              <div className="grid gap-1.5">
+                <Label htmlFor="cybermap-token" className="text-xs">
+                  服务 Token
+                </Label>
+                <Input
+                  id="cybermap-token"
+                  type="password"
+                  autoComplete="off"
+                  value={cybermapToken}
+                  placeholder={cybermapTokenSet ? "已设置，留空保持不变" : "请输入 CyberMap 服务 Token"}
+                  onChange={(e) => setCybermapToken(e.target.value)}
+                />
+                <span className="text-muted-foreground text-xs">
+                  Token 使用凭据保险库加密保存，接口不返回明文。当前来源：
+                  {cybermapSource === "agent" ? "Agent 配置" : "config.json / 环境变量"}。
+                </span>
+              </div>
+              <div>
+                <Button size="sm" variant="outline" onClick={() => void saveCyberMapConfig()} disabled={savingCybermap}>
+                  <SaveIcon /> {savingCybermap ? "保存中…" : "保存 CyberMap 配置"}
+                </Button>
+              </div>
             </div>
           )}
 

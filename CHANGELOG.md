@@ -7,7 +7,7 @@
 #### 配置变更
 
 - **Docker 沙箱显式 opt-in 配置（12-15）**：`config.json` 新增 `sandbox` 配置块（`mode` 默认 `off`，可选 `docker`；`image` 在 docker 模式必填且不自动拉取；`network` 默认 `none`；`proxy_url` 可选且禁止明文用户名口令；`memory_mb`、`pids_limit`、`cpus`、`tmpfs_mb`、`timeout_seconds` 带默认值与范围校验），支持 `ARTEX_SANDBOX_MODE`、`ARTEX_SANDBOX_IMAGE`、`ARTEX_SANDBOX_NETWORK`、`ARTEX_SANDBOX_PROXY_URL`、`ARTEX_SANDBOX_MEMORY_MB`、`ARTEX_SANDBOX_PIDS_LIMIT`、`ARTEX_SANDBOX_CPUS`、`ARTEX_SANDBOX_TMPFS_MB`、`ARTEX_SANDBOX_TIMEOUT_SECONDS` 覆盖。未知 mode、缺少 image、非法 proxy_url、`network=none` 与 proxy_url 冲突以及越界数值均明确报错；默认 off 不检查 Docker，也不改变现有配置解析与运行行为。`config.example.json` 补充说明字段。
-- **空间测绘改为外部 CyberMap 服务（12-15）**：移除 `config.json` 中的 `cyberspace` 与 FOFA/Shodan 供应商密钥配置，新增 `cybermap.base_url`、`cybermap.token`、`cybermap.timeout_seconds`（默认 20），并支持环境变量 `CYBERMAP_BASE_URL`、`CYBERMAP_SERVICE_TOKEN`、`CYBERMAP_TIMEOUT_SECONDS` 覆盖配置文件；任一 `base_url` 或 `token` 为空时视为未配置，不发起请求。任务详情的空间测绘页改为通过 CyberMap REST 检索 FOFA、Shodan、Hunter、DayDayMap、Censys 五个引擎，仍只生成候选并保留范围判定与人工批准/拒绝，批准不创建资产、意图或执行权限；旧 `config.json`（无 `cybermap` 块）无需修改即可继续启动。已有 PostgreSQL 数据库启动时自动扩展 `task_cyberspace_candidates.source` 与 `task_cyberspace_queries.provider` 约束到五个引擎。
+- **空间测绘改为外部 CyberMap 服务（12-15）**：网络空间测绘改由外部 CyberMap 服务提供，可在「边缘行者 → CyberMap」Agent 配置页填写服务地址与 Token 并保存（立即生效，无需重启），也可通过 `config.json` 的 `cybermap.base_url`、`cybermap.token`、`cybermap.timeout_seconds`（默认 20）或环境变量 `CYBERMAP_BASE_URL`、`CYBERMAP_SERVICE_TOKEN`、`CYBERMAP_TIMEOUT_SECONDS` 配置；任一 `base_url` 或 `token` 为空时视为未配置，不发起查询。新增独立 CyberMap agent 与左侧栏「空间测绘」页面，支持被动资产发现、主机画像、统计与导出，「导出记录」可查看、刷新和下载导出文件；支持 FOFA、Shodan、Hunter、DayDayMap、Censys 五个引擎，供应商密钥只保存在 CyberMap 服务侧。任务中的空间测绘仍通过 CyberMap 检索并只生成候选，保留范围判定与人工批准/拒绝，批准不创建资产、意图或执行权限；旧 `config.json`（无 `cybermap` 块）无需修改即可继续启动。
 
 #### 新增的功能
 

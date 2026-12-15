@@ -2450,3 +2450,27 @@ CREATE TABLE IF NOT EXISTS mcp_call_audit (
 CREATE INDEX IF NOT EXISTS idx_mcp_call_audit_created ON mcp_call_audit(created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_mcp_call_audit_token ON mcp_call_audit(token_id, created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_mcp_call_audit_task ON mcp_call_audit(task_id, created_at DESC) WHERE task_id IS NOT NULL;
+
+-- =====================================================================
+-- Q. CyberMap 独立导出任务
+--
+-- 仅记录 EdgeRunner 提交到外部 CyberMap 服务的导出任务索引。产物仍由
+-- CyberMap 保存，下载时由后端代理 /v1/artifacts/{job_id}；不保存 Token。
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS cybermap_exports (
+    id           BIGSERIAL PRIMARY KEY,
+    job_id       TEXT NOT NULL UNIQUE,
+    engine       TEXT NOT NULL,
+    format       TEXT NOT NULL,
+    query        TEXT NOT NULL DEFAULT '',
+    filename     TEXT NOT NULL DEFAULT '',
+    status       TEXT NOT NULL DEFAULT 'pending',
+    record_count BIGINT NOT NULL DEFAULT 0,
+    error        TEXT NOT NULL DEFAULT '',
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_cybermap_exports_created ON cybermap_exports(created_at DESC, id DESC);
+DROP TRIGGER IF EXISTS trg_cybermap_exports_upd ON cybermap_exports;
+CREATE TRIGGER trg_cybermap_exports_upd BEFORE UPDATE ON cybermap_exports
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();

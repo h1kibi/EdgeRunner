@@ -49,7 +49,7 @@ const (
 	cyberspaceMaxProviderIDRunes = 128
 )
 
-const cyberMapNotConfiguredHint = "，请在 config.json 的 cybermap.base_url 与 cybermap.token 配置服务地址和 Token（或设置环境变量 CYBERMAP_BASE_URL、CYBERMAP_SERVICE_TOKEN）后重试"
+const cyberMapNotConfiguredHint = "，请在「边缘行者 → CyberMap」Agent 配置页填写服务地址与 Token 并保存（无需重启）；也可在 config.json 的 cybermap.base_url 与 cybermap.token 配置（或设置环境变量 CYBERMAP_BASE_URL、CYBERMAP_SERVICE_TOKEN）后重试"
 
 // cyberspaceInputError keeps the user-facing validation message while still
 // matching errCyberspaceInvalidQuery for HTTP/tool classification.
@@ -186,14 +186,16 @@ func providerLabel(provider string) string {
 }
 
 func (s *Server) cyberMapConfigured() bool {
-	return strings.TrimSpace(s.cybermap.BaseURL) != "" && strings.TrimSpace(s.cybermap.Token) != ""
+	cfg := s.cyberMapSettingsSnapshot()
+	return strings.TrimSpace(cfg.BaseURL) != "" && strings.TrimSpace(cfg.Token) != ""
 }
 
 func (s *Server) cyberMapTimeout() time.Duration {
-	if s.cybermap.Timeout <= 0 {
+	cfg := s.cyberMapSettingsSnapshot()
+	if cfg.Timeout <= 0 {
 		return 20 * time.Second
 	}
-	return s.cybermap.Timeout
+	return cfg.Timeout
 }
 
 // ---------- GET /api/tasks/{id}/cyberspace/status ----------
@@ -205,16 +207,17 @@ func (s *Server) cyberspaceStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	configured := s.cyberMapConfigured()
+	baseURL := strings.TrimSpace(s.cyberMapSettingsSnapshot().BaseURL)
 	providers := make(map[string]any, len(cyberspaceEngineOrder))
 	for _, engine := range cyberspaceEngineOrder {
 		providers[engine] = map[string]any{
 			"configured": configured,
-			"base_url":   strings.TrimSpace(s.cybermap.BaseURL),
+			"base_url":   baseURL,
 		}
 	}
 	payload := map[string]any{
 		"configured": configured,
-		"base_url":   strings.TrimSpace(s.cybermap.BaseURL),
+		"base_url":   baseURL,
 		"providers":  providers,
 	}
 	if pg := s.m.pg; pg != nil {
@@ -332,11 +335,12 @@ func (s *Server) executeCyberspaceSearch(ctx context.Context, pg *db.DB, taskID 
 		}
 	}
 
+	cfg := s.cyberMapSettingsSnapshot()
 	timeout := s.cyberMapTimeout()
 	searchCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	started := time.Now()
-	fetched, err := searchCyberMapWithSource(searchCtx, s.cybermap, provider, query, req.Page, req.PageSize)
+	fetched, err := searchCyberMapWithSource(searchCtx, cfg, provider, query, req.Page, req.PageSize)
 	queryStatus := "success"
 	resultCount := 0
 	if err != nil {
@@ -355,7 +359,7 @@ func (s *Server) executeCyberspaceSearch(ctx context.Context, pg *db.DB, taskID 
 	}
 	recordErr := ""
 	if err != nil {
-		recordErr = cyberMapSanitize(err.Error(), s.cybermap.Token)
+		recordErr = cyberMapSanitize(err.Error(), cfg.Token)
 	}
 	var source cyberspaceSearchSource
 	if err == nil {
@@ -413,14 +417,14 @@ func (s *Server) executeCyberspaceSearch(ctx context.Context, pg *db.DB, taskID 
 func (s *Server) writeCyberspaceSearchError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, errCyberspaceNotConfigured), errors.Is(err, errCyberspaceInvalidQuery):
-		writeErr(w, http.StatusBadRequest, cyberMapSanitize(err.Error(), s.cybermap.Token))
+		writeErr(w, http.StatusBadRequest, cyberMapSanitize(err.Error(), s.cyberMapToken()))
 	case errors.Is(err, errCyberspaceTimeout), errors.Is(err, errCyberspaceRateLimited),
 		errors.Is(err, errCyberspaceQuotaExhausted), errors.Is(err, errCyberspaceUnauthorized),
 		errors.Is(err, errCyberspaceBadResponse), errors.Is(err, errCyberspaceNetwork),
 		errors.Is(err, errCyberspaceProviderFail):
 		s.writeCyberspaceProviderError(w, err)
 	default:
-		writeErr(w, http.StatusInternalServerError, cyberMapSanitize(err.Error(), s.cybermap.Token))
+		writeErr(w, http.StatusInternalServerError, cyberMapSanitize(err.Error(), s.cyberMapToken()))
 	}
 }
 
@@ -430,7 +434,7 @@ func cyberspaceUsage(pg *db.DB, taskID int64) db.TaskCyberspaceUsage {
 }
 
 func (s *Server) writeCyberspaceProviderError(w http.ResponseWriter, err error) {
-	message := cyberMapSanitize(err.Error(), s.cybermap.Token)
+	message := cyberMapSanitize(err.Error(), s.cyberMapToken())
 	switch {
 	case errors.Is(err, errCyberspaceNotConfigured):
 		writeErr(w, http.StatusBadRequest, message)

@@ -262,7 +262,7 @@ CGO_ENABLED=0 go build -tags embedui -o edgerunner ./cmd/edgerunner
 
 **跳板与认证矩阵**：`pivot.idle_timeout_seconds` 控制无活动连接跳板的回收时间（默认 1800 秒）；`credentials.lockout_threshold`、`credentials.cooldown_seconds`、`credentials.max_attempts_per_target` 控制凭据熔断阈值、冷却时长与单凭据×单目标尝试上限（默认 2 次 / 1800 秒 / 5 次）。
 
-**空间测绘（CyberMap）**：网络空间测绘由外部 CyberMap 服务提供，在 `config.json` 配置 `cybermap.base_url`、`cybermap.token`、`cybermap.timeout_seconds`（默认 20），或设置环境变量 `CYBERMAP_BASE_URL`、`CYBERMAP_SERVICE_TOKEN`、`CYBERMAP_TIMEOUT_SECONDS`。FOFA、Shodan、Hunter、DayDayMap、Censys 的供应商密钥只保存在 CyberMap 服务侧；未配置时任务详情只展示提示，不发起检索。查询审计与候选会保存 CyberMap 返回的 provider job 标识和关联查询记录编号；Planner 与 MainAgent 默认可用原生薄工具 `cybermap_search` 发起被动查询，结果只进入候选列表，不自动加入任务范围或授权，也不创建资产、意图或漏洞。
+**空间测绘（CyberMap）**：网络空间测绘由外部 CyberMap 服务提供。可在「边缘行者」中的 CyberMap Agent 配置页填写服务地址与 Token 并保存（立即生效，无需重启），也可在 `config.json` 配置 `cybermap.base_url`、`cybermap.token`、`cybermap.timeout_seconds`（默认 20），或设置环境变量 `CYBERMAP_BASE_URL`、`CYBERMAP_SERVICE_TOKEN`、`CYBERMAP_TIMEOUT_SECONDS`。FOFA、Shodan、Hunter、DayDayMap、Censys 的供应商密钥只保存在 CyberMap 服务侧；未配置时不发起查询。左侧栏「空间测绘」提供独立的 CyberMap 对话测绘页面，支持被动资产发现、主机画像、统计与导出，「导出记录」可查看、刷新和下载导出文件；Agent 配置页可查看和调整 CyberMap 服务配置。任务中的空间测绘通过 CyberMap 检索并只生成候选，保留范围判定与人工批准/拒绝，批准不创建资产、意图或漏洞；查询审计与候选会保存 CyberMap 返回的 provider job 标识和关联查询记录编号，Planner 与 MainAgent 默认可用原生薄工具 `cybermap_search` 发起被动查询，结果只进入候选列表，不自动加入任务范围或授权，也不创建资产、意图或漏洞。
 
 **代理池与外部工具**：系统设置页支持多条上游代理、健康探测、按失败或定时轮换及任务暂停/恢复；存在激活条目时优先于全局代理，代理凭据加密保存并在 API 中掩码返回。任务内同一主机写操作使用修改租约，默认 TTL 900 秒，可由 `ARTEX_STATEFUL_LEASE_TTL_S` 调整。系统工具页的「外部工具体检」只读检查基础环境、网络/Web、内网/AD/隧道、白盒与辅助 CLI 是否可用，不安装或修改 PATH；规划者 `graph_overview` 以 60 秒缓存的 `host_tools` 精简摘要展示缺失与可用计数，仅作态势提示。
 

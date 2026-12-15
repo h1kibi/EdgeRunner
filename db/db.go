@@ -376,6 +376,8 @@ var builtinAgents = []builtinAgent{
 	{"auto", "Auto", "assistant", "平台操作助手：用工具管理任务(建/看/暂停/给提示)与资产，并可创建/修改 skill、自定义工具、MCP。", nil, false, nil, nil},
 	// 渗透测试:内置「独立渗透」agent。经对话页驱动,一人从侦察到收尾走完整条渗透链,自己规划自己执行自己验证。默认开启交互式 shell。
 	{"pentest", "渗透测试", "assistant", "独立渗透 agent：一人从侦察→找攻击面→深入利用→验证→收尾走完整条链，自己规划、自己执行、自己对抗式验证。", nil, true, intp(0), nil},
+	// CyberMap:独立网络空间测绘 agent。不绑定任务，通过对话页/空间测绘页驱动，使用外部 CyberMap 服务做被动检索、画像、统计、导出与 AI 测绘。
+	{"cybermap", "CyberMap", "assistant", "独立网络空间测绘 agent：通过外部 CyberMap 服务检索、画像、统计、AI 侦察与导出互联网资产，不绑定任务。", nil, false, nil, nil},
 	// Watchdog:独立判断运行中的 worker 是否仍在有效推进。只读工具、短预算、不进入聊天页；
 	// 它的输出由 Slow Path 服务解析成分类，执行动作仍由 Engine 完成。
 	{"watchdog", "看护", "assistant", "运行看护：读取 worker 健康状态、执行记录和工具输出，判断继续、终止、交给用户或供应商错误。", nil, false, intp(120), intp(6)},

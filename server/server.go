@@ -53,8 +53,10 @@ type Server struct {
 	skillDir string // root directory for skill subdirectories
 	jwtKey   []byte // HS256 signing key loaded from / generated into dataDir/jwt.key
 	// cybermap holds the external CyberMap service configuration resolved at
-	// startup. The token never leaves this struct.
-	cybermap config.CyberMapSettings
+	// startup and reloadable from the CyberMap Agent settings page. The token
+	// never leaves this struct or the encrypted vault entry.
+	cybermapMu sync.RWMutex
+	cybermap   config.CyberMapSettings
 
 	// concMu serializes concurrency-cap decisions (admission + reconcile) so a
 	// scheduler tick and an HTTP settings change / task creation can't both count
@@ -177,6 +179,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		provByProfile:  map[int64]*provEntry{}, llmHealth: newLLMHealthRegistry(m.pg),
 		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1),
 		cybermap: config.Load().CyberMapSettings()}
+	s.reloadCyberMapSettings()
 	s.initSideQuestions()
 	// One-time upgrade from the duplicated watchdog cycle settings; must run
 	// before the runtime reads its configuration. A failed migration must not
@@ -829,6 +832,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/tasks/{id}/sessions", s.taskSessions)
 	mux.HandleFunc("POST /api/tasks/{id}/sessions", s.upsertTaskSession)
 	mux.HandleFunc("POST /api/tasks/{id}/sessions/{session}/invalidate", s.invalidateTaskSession)
+	mux.HandleFunc("GET /api/cybermap/status", s.cyberMapStatus)
+	mux.HandleFunc("PUT /api/cybermap/config", s.putCyberMapConfig)
+	mux.HandleFunc("GET /api/cybermap/exports", s.cyberMapListExports)
+	mux.HandleFunc("GET /api/cybermap/exports/{job_id}/artifact", s.cyberMapDownloadExport)
 	mux.HandleFunc("GET /api/tasks/{id}/cyberspace/status", s.cyberspaceStatus)
 	mux.HandleFunc("POST /api/tasks/{id}/cyberspace/search", s.cyberspaceSearch)
 	mux.HandleFunc("GET /api/tasks/{id}/cyberspace/candidates", s.cyberspaceListCandidates)
