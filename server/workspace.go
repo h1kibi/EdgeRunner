@@ -14,20 +14,21 @@ import (
 )
 
 // Workspace file manager — browse / view / edit / download / upload / delete the
-// shared task artifact tree (data/tasks), where agents write their artifacts.
-// Every path is confined to that root (traversal via ".." is neutralised), and
-// system state beside it is refused by name. All routes sit behind requireAuth.
+// data directory (data), which contains task artifacts, sessions, transcripts and
+// other runtime files. Every path is confined to that root (traversal via ".." is
+// neutralised), and built-in system state is refused by name. All routes sit
+// behind requireAuth.
 
 const (
 	maxWorkspaceRead   = 2 << 20   // 2 MiB: files bigger than this aren't inlined for view/edit (download instead)
 	maxWorkspaceUpload = 512 << 20 // 512 MiB per upload request
 )
 
-// wsRoot is the shared artifact tree exposed through the workspace UI. Task
-// artifacts live under data/tasks/<task-id>; system state (traffic, _system,
-// keys) sits beside it and must never be reachable from this page.
+// wsRoot is the data directory exposed through the workspace UI. Task artifacts
+// live under data/tasks/<task-id>; built-in system state (traffic, _system,
+// keys) remains unreadable from this page.
 func (s *Server) wsRoot() string {
-	return filepath.Join(filepath.Clean(s.m.dir), "tasks")
+	return filepath.Clean(s.m.dir)
 }
 
 // wsReserved reports whether any path segment names protected system state.
@@ -107,6 +108,9 @@ func (s *Server) wsList(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]wsEntry, 0, len(ents))
 	for _, e := range ents {
+		if wsReserved(e.Name()) {
+			continue
+		}
 		info, err := e.Info()
 		if err != nil {
 			continue

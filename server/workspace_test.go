@@ -30,7 +30,8 @@ func workspaceRequest(method, target, body string) *http.Request {
 }
 
 func TestWorkspaceListEmptyRoot(t *testing.T) {
-	s := newWorkspaceTestServer(t)
+	root := filepath.Join(t.TempDir(), "data")
+	s := &Server{m: &Manager{dir: root}}
 	rec := httptest.NewRecorder()
 	s.wsList(rec, workspaceRequest(http.MethodGet, "/api/workspace/list", ""))
 	if rec.Code != http.StatusOK {
@@ -45,14 +46,14 @@ func TestWorkspaceListEmptyRoot(t *testing.T) {
 	if len(out.Entries) != 0 {
 		t.Fatalf("fresh workspace listed %d entries", len(out.Entries))
 	}
-	if _, err := os.Stat(filepath.Join(s.m.dir, "tasks")); err != nil {
+	if _, err := os.Stat(root); err != nil {
 		t.Fatalf("workspace root was not created: %v", err)
 	}
 }
 
-func TestWorkspaceWriteReadUnderTasks(t *testing.T) {
+func TestWorkspaceWriteReadUnderData(t *testing.T) {
 	s := newWorkspaceTestServer(t)
-	body := `{"path":"123/note.txt","content":"hello"}`
+	body := `{"path":"tasks/123/note.txt","content":"hello"}`
 
 	rec := httptest.NewRecorder()
 	s.wsWrite(rec, workspaceRequest(http.MethodPost, "/api/workspace/write", body))
@@ -66,7 +67,7 @@ func TestWorkspaceWriteReadUnderTasks(t *testing.T) {
 	}
 
 	rec = httptest.NewRecorder()
-	s.wsRead(rec, workspaceRequest(http.MethodGet, "/api/workspace/read?path=123/note.txt", ""))
+	s.wsRead(rec, workspaceRequest(http.MethodGet, "/api/workspace/read?path=tasks/123/note.txt", ""))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("read status=%d body=%s", rec.Code, rec.Body.String())
 	}
@@ -79,11 +80,63 @@ func TestWorkspaceWriteReadUnderTasks(t *testing.T) {
 	if out.Content != "hello" {
 		t.Fatalf("read content = %q", out.Content)
 	}
+
+	rec = httptest.NewRecorder()
+	s.wsWrite(rec, workspaceRequest(http.MethodPost, "/api/workspace/write", `{"path":"root-note.txt","content":"root"}`))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("root write status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	data, err = os.ReadFile(filepath.Join(s.m.dir, "root-note.txt"))
+	if err != nil || string(data) != "root" {
+		t.Fatalf("root file = %q, %v", data, err)
+	}
+}
+
+func TestWorkspaceListsDataDirectories(t *testing.T) {
+	s := newWorkspaceTestServer(t)
+	for _, rel := range []string{"tasks/1", "sessions/conv-1", "transcripts", "_system", "traffic"} {
+		if err := os.MkdirAll(filepath.Join(s.m.dir, filepath.FromSlash(rel)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(s.m.dir, "vault.key"), []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := httptest.NewRecorder()
+	s.wsList(rec, workspaceRequest(http.MethodGet, "/api/workspace/list", ""))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var out struct {
+		Path    string    `json:"path"`
+		Entries []wsEntry `json:"entries"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Path != "" {
+		t.Fatalf("root path = %q", out.Path)
+	}
+	got := map[string]bool{}
+	for _, entry := range out.Entries {
+		got[entry.Name] = true
+	}
+	for _, name := range []string{"tasks", "sessions", "transcripts"} {
+		if !got[name] {
+			t.Errorf("root listing missing %q", name)
+		}
+	}
+	for _, name := range []string{"_system", "traffic", "vault.key"} {
+		if got[name] {
+			t.Errorf("root listing exposed protected entry %q", name)
+		}
+	}
 }
 
 func TestWorkspaceRefusesProtectedPaths(t *testing.T) {
 	s := newWorkspaceTestServer(t)
-	root := filepath.Join(s.m.dir, "tasks")
+	root := s.m.dir
 	if err := os.MkdirAll(filepath.Join(root, "123"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -93,8 +146,8 @@ func TestWorkspaceRefusesProtectedPaths(t *testing.T) {
 
 	protected := []string{
 		"../jwt.key",
-		"../_system/vault.key",
-		"../traffic/_ca/mitmproxy-ca.pem",
+		"_system/vault.key",
+		"traffic/_ca/mitmproxy-ca.pem",
 		"123/../../jwt.key",
 	}
 	handlers := []struct {
