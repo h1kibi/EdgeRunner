@@ -328,7 +328,7 @@ func TestExtractBinaryFindsNestedEntry(t *testing.T) {
 	for name, body := range map[string]string{
 		"edgerunner-0.3.8-linux-amd64/README.md":           "readme",
 		"edgerunner-0.3.8-linux-amd64/skills/a.md":         "skill",
-		"edgerunner-0.3.8-linux-amd64/edgerunner":         "#!/bin/sh\nexit 0\n",
+		"edgerunner-0.3.8-linux-amd64/edgerunner":          "#!/bin/sh\nexit 0\n",
 		"edgerunner-0.3.8-linux-amd64/config.example.json": "{}",
 	} {
 		w, err := zw.Create(name)
