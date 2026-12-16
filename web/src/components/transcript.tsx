@@ -582,7 +582,8 @@ function MessageBlock({
 
 // UserRow renders a right-aligned chat bubble: either a human turn (the message you
 // sent the main agent) or, in a worker session, the LLM-generated intent that leads
-// it (intent=true) — same bubble, but a target icon instead of the human avatar.
+// it (intent=true) — same bubble and text style, with a target icon in place of the
+// human avatar.
 // summary is a truncated first line, so the full message is pulled from the detail
 // and shown in full (bubble is whitespace-pre-wrap, so long/multi-line text wraps).
 // fmtBytes renders a human file size for attachment chips.
@@ -621,9 +622,7 @@ function UserRow({
   getDetail: (seq: number) => Promise<string>;
 }) {
   const Icon = intent ? CrosshairIcon : UserIcon;
-  const bubbleClassName = intent
-    ? "bg-primary text-primary-foreground"
-    : "bg-slate-900 text-white text-shadow-none ring-1 ring-primary/70";
+  const bubbleClassName = "bg-slate-900 text-white text-shadow-none ring-1 ring-primary/70";
   const [ref, inView] = useInView();
   // Optimistic echoes carry their detail inline; persisted rows lazy-load it on scroll.
   const inline = step.detail && step.detail.length > 0 ? step.detail : null;
